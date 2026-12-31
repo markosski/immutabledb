@@ -89,15 +89,30 @@ cargo run --release --features cuda --bin immutabledb-phase2 -- \
   --rows 4000000 --segments 4 --vram-budget-mb 64
 ```
 
-### 6. Phase 3 Interactive SQL REPL, DDL, & CSV Loader (`immutabledb-sql`)
+### 6. Interactive SQL Engine, DDL, CSV Loading & Durable `--data-dir` (`immutabledb-sql`)
 
-Starts clean with zero hardcoded tables — define schemas with standard SQL `CREATE TABLE`, bulk-load CSVs with `COPY ... FROM`, publish with `OPTIMIZE`, and query with Tier 1 / Tier 2 `PREPARE` + `EXECUTE`:
+`immutabledb-sql` starts with an empty catalog (no hardcoded schemas or datasets). Pass `--data-dir ./mydb` to persist table schemas, compiled BSI `.seg` files, atomic `manifest.json` snapshots, and un-optimized staged mutations via `pwal` (ADR-0011):
 
 ```bash
-cargo run --release --features cuda --bin immutabledb-sql -- --segment-rows 1000000 --vram-budget-mb 4096
+# Durable mode on CUDA (drop `--features cuda` or pass `--cpu-only` on macOS/CPU-only):
+cargo run --release --features cuda --bin immutabledb-sql -- \
+  --data-dir ./mydb --segment-rows 1000000 --vram-budget-mb 4096
+
+# Non-interactive script execution:
+cargo run --release --bin immutabledb-sql -- --data-dir ./mydb -f init.sql
+cargo run --release --bin immutabledb-sql -- --data-dir ./mydb -e "SHOW TABLES; SELECT COUNT(*) FROM customers;"
 ```
 
-Example session (or pass `-f script.sql` / `-e "..."` to run non-interactively):
+#### Creating & Inspecting Tables
+
+Supported SQL column types:
+
+| SQL Types | Internal Representation | BSI Indexed |
+| --- | --- | --- |
+| `BOOLEAN`, `BOOL` | 1-bit packed bitmap | N/A (native bitmap) |
+| `TINYINT`, `UTINYINT`, `UINT8` | `u8` (0–255) | Yes |
+| `SMALLINT`, `USMALLINT`, `UINT16` | `u16` (0–65,535) | Yes |
+| `INT`, `INTEGER`, `UINT32`, `BIGINT` | `u32` (0–4,294,967,295) | Yes |
 
 ```sql
 CREATE TABLE customers (
@@ -109,18 +124,47 @@ CREATE TABLE customers (
     owns_house BOOLEAN
 );
 
-COPY customers FROM 'customers.csv' (FORMAT CSV, HEADER true);
-OPTIMIZE customers;
+-- Also supports `CREATE TABLE IF NOT EXISTS ...`, table-level `PRIMARY KEY (id)`,
+-- `SHOW TABLES;`, `DESCRIBE customers;`, and `DROP TABLE [IF EXISTS] customers;`.
+SHOW TABLES;
+DESCRIBE customers;
+```
 
--- Tier 1 pre-compiled primitives (0 ms compile):
-SELECT state, COUNT(*), SUM(income), MIN(age), MAX(age), AVG(income)
+#### Loading Data (CSV Bulk `COPY`, `INSERT`, `UPDATE`, `DELETE` + `OPTIMIZE`)
+
+All writes (`COPY`, `INSERT`, `UPDATE`, `DELETE`) are staged in the append log (`pwal` when `--data-dir` is set) and remain invisible to live queries until you run `OPTIMIZE <table>;` to compile immutable BSI segments and atomically publish a new `Manifest` (ADR-0009, ADR-0011):
+
+```sql
+-- Bulk-load from CSV (PostgreSQL / DuckDB compliant COPY syntax):
+COPY customers FROM 'customers.csv' (FORMAT CSV, HEADER true);
+
+-- Optional column list, custom delimiter, or headerless CSV:
+-- COPY customers (id, age, state, income, married, owns_house)
+--   FROM 'customers.tsv' (FORMAT CSV, HEADER false, DELIMITER '	');
+
+-- Row-level DML (also staged until OPTIMIZE):
+INSERT INTO customers VALUES (1000001, 34, 12, 125000, true, true);
+UPDATE customers SET income = 150000 WHERE id = 1000001;
+DELETE FROM customers WHERE id = 42;
+
+-- Compile staged data into immutable BSI segments and publish atomically:
+OPTIMIZE customers;
+```
+
+> **Restart durability:** With `--data-dir ./mydb`, restarting `immutabledb-sql` reloads compiled `.seg` files directly (no CSV re-parsing or BSI recompilation) and automatically replays any un-optimized `pwal` mutations back into the staging log.
+
+#### Querying (Tier 1 Pre-Compiled Primitives & Tier 2 `PREPARE` / `EXECUTE`)
+
+```sql
+-- Tier 1 pre-compiled primitives (0 ms compile time):
+SELECT state, COUNT(*) AS cnt, SUM(income) AS total, MIN(age), MAX(age), AVG(income)
 FROM customers
 WHERE age >= 30 AND married = true
 GROUP BY state
-ORDER BY state
+ORDER BY total DESC
 LIMIT 10;
 
--- Tier 2 NVRTC JIT with zero cold-start via PREPARE / EXECUTE:
+-- Tier 2 NVRTC JIT for arbitrary cross-column arithmetic with zero cold-start via PREPARE / EXECUTE:
 PREPARE weighted AS
     SELECT SUM(income * ($1 - age)) AS score
     FROM customers

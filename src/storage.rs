@@ -121,7 +121,7 @@ impl TableSchema {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
 pub enum ScalarValue {
     Bool(bool),
     U8(u8),
@@ -140,7 +140,7 @@ impl ScalarValue {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
 pub struct Row {
     pub values: Vec<ScalarValue>,
 }
@@ -154,7 +154,7 @@ impl Row {
 /// Append-only staged mutation (ADR-0009 Option A).
 /// Staged mutations are completely orthogonal to live queries and are only
 /// reconciled into new immutable BSI segments during an explicit `OPTIMIZE`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
 pub enum StagedMutation {
     Insert { key: u64, row: Row },
     Update { key: u64, row: Row },
@@ -179,7 +179,7 @@ impl StagedMutation {
 
 /// Columnar batch used by bulk loaders (`COPY ... FROM`) so millions of rows can be
 /// staged without per-row `Vec<ScalarValue>` heap allocations (ADR-0009 Option A).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
 pub enum ColumnBuffer {
     Bool(Vec<bool>),
     U8(Vec<u8>),
@@ -209,9 +209,18 @@ impl ColumnBuffer {
             ColumnBuffer::U32(v) => ScalarValue::U32(v[row]),
         }
     }
+
+    pub fn slice(&self, start: usize, end: usize) -> Self {
+        match self {
+            ColumnBuffer::Bool(v) => ColumnBuffer::Bool(v[start..end].to_vec()),
+            ColumnBuffer::U8(v) => ColumnBuffer::U8(v[start..end].to_vec()),
+            ColumnBuffer::U16(v) => ColumnBuffer::U16(v[start..end].to_vec()),
+            ColumnBuffer::U32(v) => ColumnBuffer::U32(v[start..end].to_vec()),
+        }
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
 pub struct ColumnarBatch {
     pub num_rows: usize,
     pub columns: Vec<ColumnBuffer>,
@@ -373,6 +382,11 @@ impl StagingLog {
     pub fn append_delete(&self, key: u64) {
         let mut guard = self.entries.lock().unwrap();
         guard.push(StagedMutation::Delete { key });
+    }
+
+    /// Re-insert an already-validated mutation (used during `pwal` crash recovery).
+    pub fn append_raw_mutation(&self, mutation: StagedMutation) {
+        self.entries.lock().unwrap().push(mutation);
     }
 
     pub fn append_bulk_batch(&self, batch: ColumnarBatch) {

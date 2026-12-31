@@ -13,6 +13,10 @@ use std::path::PathBuf;
     about = "immutabledb SQL REPL & script runner — CREATE TABLE, COPY FROM CSV, OPTIMIZE, Two-Tier SQL"
 )]
 struct Args {
+    /// Optional durable database directory (persists catalog, segments, manifests, and pwal).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
     /// Target rows per compiled immutable segment during OPTIMIZE.
     #[arg(long, default_value_t = 1_000_000)]
     segment_rows: usize,
@@ -171,7 +175,25 @@ fn main() -> Result<(), String> {
         cold_dir: None,
     };
 
-    let mut catalog = Catalog::new(config);
+    let mut catalog = match &args.data_dir {
+        Some(dir) => {
+            let cat = Catalog::open(dir.clone(), config)?;
+            let tables = cat.table_summaries();
+            println!(
+                "Opened durable database at '{}' ({} table(s) loaded)",
+                dir.display(),
+                tables.len()
+            );
+            for t in &tables {
+                println!(
+                    "  - {}: {} rows, {} segments, manifest v{}, {} pending WAL mutation(s)",
+                    t.name, t.rows, t.segments, t.manifest_version, t.pending_mutations
+                );
+            }
+            cat
+        }
+        None => Catalog::new(config),
+    };
 
     if let Some(path) = &args.file {
         let contents =

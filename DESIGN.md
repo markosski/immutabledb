@@ -24,6 +24,7 @@ Initial design discussion was captured here: https://chatgpt.com/share/6b36830c-
 | [ADR-0008](docs/adr/0008-tiered-residency-and-hybrid-gpu-cpu-spilling.md) | Tiered Residency and Hybrid GPU/CPU Spilling Model | Accepted |
 | [ADR-0009](docs/adr/0009-staged-append-log-mutations-and-manual-optimize.md) | Staged Append-Log Mutations and Manual `OPTIMIZE` Publish (Option A) | Accepted |
 | [ADR-0010](docs/adr/0010-two-tier-sql-query-engine-and-prepared-statements.md) | Two-Tier SQL Query Engine and Prepared Statements | Accepted |
+| [ADR-0011](docs/adr/0011-durable-data-dir-persistence-and-pwal-staging-wal.md) | Durable `--data-dir` Persistence with Atomic Manifests and `pwal` Staging WAL | Accepted |
 
 ## Benchmarks
 

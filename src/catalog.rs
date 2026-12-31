@@ -1,14 +1,19 @@
 use crate::backend::Strategy;
 use crate::engine::{EngineConfig, ImmutableDb, OptimizeReport, SqlResponse};
+use crate::persist::{
+    read_json_optional, write_json_atomic, PersistedCatalog, PersistedTableMeta, StagingWal,
+    TablePersistence, DEFAULT_WAL_SEGMENT_BYTES,
+};
 use crate::sql::{
     parse_catalog_sql, CatalogStatement, CopyFromSpec, ExecutionTier, PreparedQuery, SqlQueryResult,
 };
 use crate::storage::{ColumnBuffer, ColumnType, ColumnarBatch, TableSchema};
+use pwal::WalPartitionId;
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::BufReader;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -63,9 +68,14 @@ pub struct TableSummary {
 }
 
 /// Multi-table SQL catalog owning named `ImmutableDb` instances with zero
-/// hardcoded schemas or datasets.
+/// hardcoded schemas or datasets. Supports both pure in-memory mode (`Catalog::new`)
+/// and durable `--data-dir` mode (`Catalog::open`, ADR-0011).
 pub struct Catalog {
     default_config: EngineConfig,
+    data_dir: Option<PathBuf>,
+    wal: Option<Arc<StagingWal>>,
+    next_partition_id: u16,
+    partition_ids: BTreeMap<String, u16>,
     tables: BTreeMap<String, ImmutableDb>,
     prepared: Mutex<BTreeMap<String, (String, PreparedQuery)>>,
 }
@@ -74,9 +84,77 @@ impl Catalog {
     pub fn new(default_config: EngineConfig) -> Self {
         Self {
             default_config,
+            data_dir: None,
+            wal: None,
+            next_partition_id: 1,
+            partition_ids: BTreeMap::new(),
             tables: BTreeMap::new(),
             prepared: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Open (or initialize) a durable `Catalog` in `data_dir` (ADR-0011):
+    /// reloads `catalog.json`, compiled `.seg` files, and replays un-optimized `pwal` records.
+    pub fn open(data_dir: PathBuf, default_config: EngineConfig) -> Result<Self, String> {
+        fs::create_dir_all(&data_dir)
+            .map_err(|e| format!("failed to create data_dir {:?}: {e}", data_dir))?;
+        let wal = Arc::new(StagingWal::open(
+            data_dir.join("wal"),
+            DEFAULT_WAL_SEGMENT_BYTES,
+        )?);
+        let catalog_path = data_dir.join("catalog.json");
+
+        let mut cat = Self {
+            default_config: default_config.clone(),
+            data_dir: Some(data_dir.clone()),
+            wal: Some(Arc::clone(&wal)),
+            next_partition_id: 1,
+            partition_ids: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            prepared: Mutex::new(BTreeMap::new()),
+        };
+
+        if let Some(pc) = read_json_optional::<PersistedCatalog>(&catalog_path)? {
+            cat.next_partition_id = pc.next_partition_id.max(1);
+            for meta in pc.tables {
+                let key = meta.name.to_ascii_lowercase();
+                let persist = TablePersistence::new(
+                    &data_dir,
+                    &key,
+                    WalPartitionId(meta.partition_id),
+                    Arc::clone(&wal),
+                )?;
+                let db = ImmutableDb::open_persistent(
+                    meta.schema,
+                    default_config.clone(),
+                    persist,
+                )?;
+                cat.partition_ids.insert(key.clone(), meta.partition_id);
+                cat.tables.insert(key, db);
+            }
+        }
+
+        Ok(cat)
+    }
+
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    pub fn table_summaries(&self) -> Vec<TableSummary> {
+        self.tables
+            .iter()
+            .map(|(name, db)| {
+                let m = db.manifest();
+                TableSummary {
+                    name: name.clone(),
+                    rows: m.total_rows(),
+                    segments: m.segments.len(),
+                    pending_mutations: db.pending_mutations(),
+                    manifest_version: m.version,
+                }
+            })
+            .collect()
     }
 
     pub fn table(&self, name: &str) -> Option<&ImmutableDb> {
@@ -96,9 +174,42 @@ impl Catalog {
             }
             return Err(format!("table '{name}' already exists"));
         }
-        let db = ImmutableDb::new(schema, self.default_config.clone())?;
+
+        let db = if let (Some(dir), Some(wal)) = (&self.data_dir, &self.wal) {
+            let pid = self.next_partition_id;
+            self.next_partition_id = self.next_partition_id.saturating_add(1);
+            let persist =
+                TablePersistence::new(dir, &key, WalPartitionId(pid), Arc::clone(wal))?;
+            let db = ImmutableDb::open_persistent(schema, self.default_config.clone(), persist)?;
+            self.partition_ids.insert(key.clone(), pid);
+            db
+        } else {
+            ImmutableDb::new(schema, self.default_config.clone())?
+        };
+
         self.tables.insert(key, db);
+        self.persist_catalog_json()?;
         Ok(())
+    }
+
+    fn persist_catalog_json(&self) -> Result<(), String> {
+        let Some(dir) = &self.data_dir else {
+            return Ok(());
+        };
+        let tables: Vec<PersistedTableMeta> = self
+            .tables
+            .iter()
+            .map(|(name, db)| PersistedTableMeta {
+                name: name.clone(),
+                partition_id: *self.partition_ids.get(name).unwrap_or(&0),
+                schema: db.schema().clone(),
+            })
+            .collect();
+        let pc = PersistedCatalog {
+            next_partition_id: self.next_partition_id,
+            tables,
+        };
+        write_json_atomic(&dir.join("catalog.json"), &pc)
     }
 
     /// Execute any compliant SQL DDL, `COPY`, DML, `OPTIMIZE`, `PREPARE`, `EXECUTE`,
@@ -128,26 +239,15 @@ impl Catalog {
                 if self.tables.remove(&key).is_none() && !if_exists {
                     return Err(format!("table '{name}' does not exist"));
                 }
+                self.partition_ids.remove(&key);
                 self.prepared.lock().unwrap().retain(|_, (t, _)| t != &key);
+                if let Some(dir) = &self.data_dir {
+                    let _ = fs::remove_dir_all(dir.join("tables").join(&key));
+                    self.persist_catalog_json()?;
+                }
                 Ok(CatalogResponse::DroppedTable { name })
             }
-            CatalogStatement::ShowTables => {
-                let list = self
-                    .tables
-                    .iter()
-                    .map(|(name, db)| {
-                        let m = db.manifest();
-                        TableSummary {
-                            name: name.clone(),
-                            rows: m.total_rows(),
-                            segments: m.segments.len(),
-                            pending_mutations: db.pending_mutations(),
-                            manifest_version: m.version,
-                        }
-                    })
-                    .collect();
-                Ok(CatalogResponse::Tables(list))
-            }
+            CatalogStatement::ShowTables => Ok(CatalogResponse::Tables(self.table_summaries())),
             CatalogStatement::DescribeTable { name } => {
                 let db = self.get_table(&name)?;
                 Ok(CatalogResponse::Schema {
@@ -160,7 +260,7 @@ impl Catalog {
                 let db = self.get_table(&spec.table)?;
                 let batch = load_csv_columnar_batch(&spec, db.schema())?;
                 let rows_staged = batch.num_rows;
-                db.stage_bulk_batch(batch);
+                db.stage_bulk_batch(batch)?;
                 let pending_total = db.pending_mutations();
                 Ok(CatalogResponse::CopiedCsv {
                     table: spec.table,
@@ -538,5 +638,102 @@ mod tests {
         assert_eq!(q2.rows[0][0], AggValue::Int(14_750_000));
 
         let _ = std::fs::remove_file(&csv_path);
+    }
+
+    #[test]
+    fn durable_data_dir_persists_segments_and_recovers_unoptimized_pwal_mutations() {
+        let data_dir = std::env::temp_dir().join("immutabledb_persist_wal_test");
+        let csv_path = std::env::temp_dir().join("immutabledb_persist_wal_test.csv");
+        let _ = fs::remove_dir_all(&data_dir);
+        {
+            let mut f = File::create(&csv_path).unwrap();
+            writeln!(f, "id,age,income,active").unwrap();
+            writeln!(f, "1,20,100,true").unwrap();
+            writeln!(f, "2,30,200,true").unwrap();
+            writeln!(f, "3,40,300,false").unwrap();
+        }
+
+        let cfg = EngineConfig {
+            target_segment_rows: 100,
+            enable_cuda: false,
+            ..Default::default()
+        };
+
+        // Session 1: CREATE TABLE + COPY + OPTIMIZE, then stage 3 DML mutations WITHOUT OPTIMIZE.
+        {
+            let mut cat = Catalog::open(data_dir.clone(), cfg.clone()).unwrap();
+            cat.execute_sql(
+                "CREATE TABLE users (id INT PRIMARY KEY, age TINYINT, income INT, active BOOLEAN)",
+                Strategy::BsiWithCache,
+            )
+            .unwrap();
+            cat.execute_sql(
+                &format!("COPY users FROM '{}' (FORMAT CSV, HEADER true)", csv_path.display()),
+                Strategy::BsiWithCache,
+            )
+            .unwrap();
+            cat.execute_sql("OPTIMIZE users", Strategy::BsiWithCache)
+                .unwrap();
+
+            // Stage UPDATE, DELETE, INSERT without OPTIMIZE -> durable in pwal!
+            cat.execute_sql(
+                "UPDATE users SET income = 500 WHERE id = 2",
+                Strategy::BsiWithCache,
+            )
+            .unwrap();
+            cat.execute_sql("DELETE FROM users WHERE id = 1", Strategy::BsiWithCache)
+                .unwrap();
+            cat.execute_sql(
+                "INSERT INTO users VALUES (4, 50, 400, true)",
+                Strategy::BsiWithCache,
+            )
+            .unwrap();
+        }
+
+        // Session 2: Restart from data_dir (CSV file deleted to prove zero re-ingestion!)
+        let _ = fs::remove_file(&csv_path);
+        {
+            let mut cat = Catalog::open(data_dir.clone(), cfg.clone()).unwrap();
+            let summary = cat.table_summaries();
+            assert_eq!(summary.len(), 1);
+            assert_eq!(summary[0].rows, 3);
+            assert_eq!(summary[0].pending_mutations, 3);
+
+            // Published snapshot before OPTIMIZE still shows original 100+200+300 = 600.
+            let CatalogResponse::Query(pre) = cat
+                .execute_sql("SELECT SUM(income) FROM users", Strategy::BsiWithCache)
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(pre.rows[0][0], AggValue::Int(600));
+
+            // OPTIMIZE publishes the pwal-recovered mutations!
+            cat.execute_sql("OPTIMIZE users", Strategy::BsiWithCache)
+                .unwrap();
+            let CatalogResponse::Query(post) = cat
+                .execute_sql("SELECT SUM(income) FROM users", Strategy::BsiWithCache)
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            // Surviving: id=2 (500), id=3 (300), id=4 (400) -> 1200
+            assert_eq!(post.rows[0][0], AggValue::Int(1200));
+        }
+
+        // Session 3: Second restart confirms no duplicate WAL replay (pending == 0) & exact state.
+        {
+            let mut cat = Catalog::open(data_dir.clone(), cfg).unwrap();
+            assert_eq!(cat.table_summaries()[0].pending_mutations, 0);
+            let CatalogResponse::Query(final_q) = cat
+                .execute_sql("SELECT COUNT(*), SUM(income) FROM users", Strategy::BsiWithCache)
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(final_q.rows[0], vec![AggValue::Int(3), AggValue::Int(1200)]);
+        }
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

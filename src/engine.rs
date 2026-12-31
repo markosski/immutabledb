@@ -4,6 +4,9 @@ use crate::backend::cuda::{CudaBackend, CudaResidentSegment};
 use crate::backend::{AggPlanItem, ExecutionBackend, SegmentAggOutput, Strategy};
 use crate::cache::CachePolicy;
 use crate::expr::{AggValue, PartialAggState};
+use crate::persist::{
+    PersistedManifest, TablePersistence, WalEntry, DEFAULT_WAL_BULK_CHUNK_ROWS,
+};
 use crate::query::{Aggregation, Filter, Predicate, Query};
 use crate::segment::Segment;
 use crate::sql::{
@@ -188,6 +191,9 @@ pub struct ImmutableDb {
     next_segment_id: AtomicU64,
     optimize_lock: Mutex<()>,
     prepared_store: Mutex<HashMap<String, PreparedQuery>>,
+    persistence: Option<TablePersistence>,
+    staged_max_lsn: Mutex<Option<u64>>,
+    checkpoint_lsn: Mutex<Option<u64>>,
     cpu: Mutex<CpuBackend>,
     #[cfg(feature = "cuda")]
     cuda: Option<Mutex<CudaBackend>>,
@@ -216,6 +222,9 @@ impl ImmutableDb {
             next_segment_id: AtomicU64::new(1),
             optimize_lock: Mutex::new(()),
             prepared_store: Mutex::new(HashMap::new()),
+            persistence: None,
+            staged_max_lsn: Mutex::new(None),
+            checkpoint_lsn: Mutex::new(None),
             cpu: Mutex::new(cpu),
             #[cfg(feature = "cuda")]
             cuda,
@@ -263,6 +272,66 @@ impl ImmutableDb {
         Ok(db)
     }
 
+    /// Open (or create) a durable `ImmutableDb` backed by `TablePersistence` (ADR-0011):
+    /// 1. Reloads `manifest.json` + compiled `.seg` files directly (instant restart).
+    /// 2. Cleans up any orphan `.seg` files from interrupted `OPTIMIZE` runs.
+    /// 3. Replays un-optimized `pwal` records strictly after `checkpoint_lsn` into `StagingLog`.
+    pub fn open_persistent(
+        schema: TableSchema,
+        config: EngineConfig,
+        persist: TablePersistence,
+    ) -> Result<Self, String> {
+        let mut db = Self::new(schema, config)?;
+        let mut checkpoint_lsn = None;
+
+        if let Some(pm) = persist.read_manifest()? {
+            let mut entries = Vec::with_capacity(pm.segment_ids.len());
+            let mut vram_used = 0usize;
+            for seg_id in &pm.segment_ids {
+                let seg = Arc::new(persist.load_segment(*seg_id)?);
+                let zm = SegmentZoneMap::from_segment(&seg);
+                let seg_bytes = seg.memory_breakdown().total_bytes;
+                let (tier, vram_bytes) = db.try_place_in_vram(&seg, seg_bytes, &mut vram_used)?;
+                entries.push(Arc::new(SegmentEntry {
+                    id: seg.id,
+                    num_rows: seg.num_rows,
+                    zone_map: zm,
+                    tier,
+                    segment: Some(seg),
+                    disk_path: Some(persist.segment_path(*seg_id)),
+                    vram_bytes,
+                    heat: Arc::new(AtomicU64::new(0)),
+                }));
+            }
+            db.next_segment_id
+                .store(pm.next_segment_id, Ordering::Relaxed);
+            db.manifest.store(Arc::new(Manifest {
+                version: pm.version,
+                segments: entries,
+            }));
+            checkpoint_lsn = pm.checkpoint_lsn;
+            persist.cleanup_orphan_segments(&pm.segment_ids);
+        } else {
+            persist.cleanup_orphan_segments(&[]);
+        }
+
+        // Replay un-optimized staged records from pwal strictly after checkpoint_lsn.
+        let (replayed, max_lsn) = persist.wal.replay_after(persist.partition_id, checkpoint_lsn)?;
+        for entry in replayed {
+            match entry {
+                WalEntry::Mutation(m) => db.staging.append_raw_mutation(m),
+                WalEntry::BulkChunk(b) => db.staging.append_bulk_batch(b),
+            }
+        }
+
+        *db.checkpoint_lsn.lock().unwrap() = checkpoint_lsn;
+        if max_lsn != checkpoint_lsn {
+            *db.staged_max_lsn.lock().unwrap() = max_lsn;
+        }
+        db.persistence = Some(persist);
+        Ok(db)
+    }
+
     pub fn schema(&self) -> &TableSchema {
         &self.schema
     }
@@ -292,30 +361,116 @@ impl ImmutableDb {
         self.staging.pending_count()
     }
 
+    fn record_staged_lsn(&self, lsn: u64) {
+        let mut guard = self.staged_max_lsn.lock().unwrap();
+        *guard = Some(guard.map_or(lsn, |cur| cur.max(lsn)));
+    }
+
     /// Stage an `INSERT` (orthogonal to live queries until `OPTIMIZE`).
     pub fn insert(&self, row: Row) -> Result<u64, String> {
-        self.staging.append_insert(&self.schema, row)
+        let key = self.schema.validate_row(&row)?;
+        if let Some(p) = &self.persistence {
+            let lsn = p.wal.append_and_sync(
+                p.partition_id,
+                WalEntry::Mutation(StagedMutation::Insert {
+                    key,
+                    row: row.clone(),
+                }),
+            )?;
+            self.record_staged_lsn(lsn);
+        }
+        self.staging.append_raw_mutation(StagedMutation::Insert { key, row });
+        Ok(key)
     }
 
     /// Stage an `UPDATE` (orthogonal to live queries until `OPTIMIZE`).
     pub fn update(&self, row: Row) -> Result<u64, String> {
-        self.staging.append_update(&self.schema, row)
+        let key = self.schema.validate_row(&row)?;
+        if let Some(p) = &self.persistence {
+            let lsn = p.wal.append_and_sync(
+                p.partition_id,
+                WalEntry::Mutation(StagedMutation::Update {
+                    key,
+                    row: row.clone(),
+                }),
+            )?;
+            self.record_staged_lsn(lsn);
+        }
+        self.staging.append_raw_mutation(StagedMutation::Update { key, row });
+        Ok(key)
     }
 
     /// Stage a partial-column `UPDATE` (orthogonal to live queries until `OPTIMIZE`).
     pub fn patch(&self, primary_key: u64, updates: Vec<(usize, ScalarValue)>) -> Result<(), String> {
-        self.staging.append_patch(&self.schema, primary_key, updates)
+        // Validate types before persisting to WAL.
+        for &(col_idx, val) in &updates {
+            let spec = self
+                .schema
+                .columns
+                .get(col_idx)
+                .ok_or_else(|| format!("column index {col_idx} out of bounds"))?;
+            let ok = matches!(
+                (spec.col_type, val),
+                (crate::storage::ColumnType::Bool, ScalarValue::Bool(_))
+                    | (crate::storage::ColumnType::U8, ScalarValue::U8(_))
+                    | (crate::storage::ColumnType::U16, ScalarValue::U16(_))
+                    | (crate::storage::ColumnType::U32, ScalarValue::U32(_))
+            );
+            if !ok {
+                return Err(format!(
+                    "type mismatch for column '{}': expected {:?}",
+                    spec.name, spec.col_type
+                ));
+            }
+        }
+        if let Some(p) = &self.persistence {
+            let lsn = p.wal.append_and_sync(
+                p.partition_id,
+                WalEntry::Mutation(StagedMutation::Patch {
+                    key: primary_key,
+                    updates: updates.clone(),
+                }),
+            )?;
+            self.record_staged_lsn(lsn);
+        }
+        self.staging.append_raw_mutation(StagedMutation::Patch {
+            key: primary_key,
+            updates,
+        });
+        Ok(())
     }
 
     /// Stage a `DELETE` tombstone by primary key (orthogonal to live queries until `OPTIMIZE`).
     pub fn delete(&self, primary_key: u64) {
+        if let Some(p) = &self.persistence {
+            if let Ok(lsn) = p.wal.append_and_sync(
+                p.partition_id,
+                WalEntry::Mutation(StagedMutation::Delete { key: primary_key }),
+            ) {
+                self.record_staged_lsn(lsn);
+            }
+        }
         self.staging.append_delete(primary_key);
     }
 
     /// Stage a columnar bulk batch (from `COPY ... FROM`) without per-row allocations.
     /// Remains completely invisible to live queries until `OPTIMIZE` (ADR-0009 Option A).
-    pub fn stage_bulk_batch(&self, batch: ColumnarBatch) {
+    pub fn stage_bulk_batch(&self, batch: ColumnarBatch) -> Result<(), String> {
+        if batch.num_rows == 0 {
+            return Ok(());
+        }
+        if let Some(p) = &self.persistence {
+            if let Some(lsn) = p.wal.append_bulk_chunks(
+                p.partition_id,
+                &batch,
+                self.schema.pk_index(),
+                DEFAULT_WAL_BULK_CHUNK_ROWS,
+            )? {
+                self.record_staged_lsn(lsn);
+            }
+        }
         self.staging.append_bulk_batch(batch);
+        Ok(())
     }
 
     /// Execute an analytical query against the current published `Manifest`:
@@ -406,6 +561,7 @@ impl ImmutableDb {
         let _opt_guard = self.optimize_lock.lock().unwrap();
         let t_total = Instant::now();
 
+        let drained_lsn = self.staged_max_lsn.lock().unwrap().take();
         let mut mutations = self.staging.take_batch();
         let bulk_batches = self.staging.take_bulk_batches();
         let bulk_rows: usize = bulk_batches.iter().map(|b| b.num_rows).sum();
@@ -530,13 +686,19 @@ impl ImmutableDb {
                 prewarmed_predicates += self.prewarm_segment(&seg, tier, &hot_predicates)?;
             }
 
+            let disk_path = if let Some(p) = &self.persistence {
+                Some(p.save_segment(&seg)?)
+            } else {
+                None
+            };
+
             new_entries.push(Arc::new(SegmentEntry {
                 id: seg.id,
                 num_rows: seg.num_rows,
                 zone_map: zm,
                 tier,
                 segment: Some(seg),
-                disk_path: None,
+                disk_path,
                 vram_bytes,
                 heat: Arc::new(AtomicU64::new(0)),
             }));
@@ -553,14 +715,36 @@ impl ImmutableDb {
         next_segments.sort_by_key(|e| e.id);
 
         let next_version = current.version + 1;
+        let new_checkpoint_lsn = drained_lsn.or(*self.checkpoint_lsn.lock().unwrap());
+
+        // Persist manifest.json atomically BEFORE swapping in-memory Manifest (ADR-0011).
+        if let Some(p) = &self.persistence {
+            let pm = PersistedManifest {
+                version: next_version,
+                next_segment_id: self.next_segment_id.load(Ordering::Relaxed),
+                checkpoint_lsn: new_checkpoint_lsn,
+                segment_ids: next_segments.iter().map(|s| s.id).collect(),
+            };
+            p.write_manifest_atomic(&pm)?;
+        }
+
         self.manifest.store(Arc::new(Manifest {
             version: next_version,
             segments: next_segments,
         }));
 
-        // Reclaim retired segments' caches and VRAM allocations after atomic swap.
+        // Reclaim retired segments' caches, VRAM, on-disk .seg files, and purge old WAL segments.
         for retired in &affected_entries {
             self.reclaim_retired_segment(retired.id);
+            if let Some(p) = &self.persistence {
+                p.remove_segment(retired.id);
+            }
+        }
+        if let Some(p) = &self.persistence {
+            *self.checkpoint_lsn.lock().unwrap() = new_checkpoint_lsn;
+            if let Some(ck) = new_checkpoint_lsn {
+                let _ = p.wal.purge_before(p.partition_id, ck);
+            }
         }
 
         Ok(OptimizeReport {
