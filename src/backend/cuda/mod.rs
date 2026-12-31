@@ -137,6 +137,14 @@ impl CudaBackend {
         }
     }
 
+    fn grid_for_tpch_q1() -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: (512, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        }
+    }
+
     fn op_code(op: CompareOp) -> i32 {
         match op {
             CompareOp::Eq => 0,
@@ -1407,7 +1415,7 @@ impl ExecutionBackend for CudaBackend {
                 .arg(&max_d)
                 .arg(&mut out_groups)
                 .arg(&num_rows);
-            unsafe { bld.launch(Self::grid_for_words(num_rows)) }
+            unsafe { bld.launch(Self::grid_for_tpch_q1()) }
                 .map_err(|e| format!("fused_tpch_q1 failed: {e}"))?;
         } else {
             let use_cache = matches!(strategy, Strategy::BsiWithCache | Strategy::CachedBitmaps);
@@ -1435,7 +1443,7 @@ impl ExecutionBackend for CudaBackend {
                 .arg(linestatus)
                 .arg(&mut out_groups)
                 .arg(&num_rows);
-            unsafe { bld.launch(Self::grid_for_words(num_rows)) }
+            unsafe { bld.launch(Self::grid_for_tpch_q1()) }
                 .map_err(|e| format!("masked_tpch_q1 failed: {e}"))?;
         }
 

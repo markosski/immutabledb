@@ -43,6 +43,7 @@ __device__ __forceinline__ void block_reduce_atomic_add(unsigned long long val, 
             atomicAdd(out_sum, block_sum);
         }
     }
+    __syncthreads();
 }
 
 // ---------------------------------------------------------------------------
@@ -449,6 +450,44 @@ extern "C" __global__ void masked_sum_mul_u32_u8(
 
 // 6 groups (returnflag 0..2 * 2 + linestatus 0..1) x 6 u64 accumulators = 36 u64s
 // Layout per group g: [count, sum_qty, sum_base, sum_disc_price, sum_charge, sum_disc_pct]
+// Uses per-thread register accumulators (zero atomics in the inner loop) + one block reduction at the end.
+#define TPCH_Q1_DECL_REGS() \
+    unsigned long long c0=0,q0=0,p0=0,dp0=0,ch0=0,d0=0; \
+    unsigned long long c1=0,q1=0,p1=0,dp1=0,ch1=0,d1=0; \
+    unsigned long long c2=0,q2=0,p2=0,dp2=0,ch2=0,d2=0; \
+    unsigned long long c3=0,q3=0,p3=0,dp3=0,ch3=0,d3=0; \
+    unsigned long long c4=0,q4=0,p4=0,dp4=0,ch4=0,d4=0; \
+    unsigned long long c5=0,q5=0,p5=0,dp5=0,ch5=0,d5=0;
+
+#define TPCH_Q1_ACC_ROW(g, qty, price, disc, tx) do { \
+    unsigned long long _dp = (price) * (100ULL - (disc)); \
+    unsigned long long _ch = _dp * (100ULL + (tx)); \
+    switch (g) { \
+        case 0: c0 += 1ULL; q0 += (qty); p0 += (price); dp0 += _dp; ch0 += _ch; d0 += (disc); break; \
+        case 1: c1 += 1ULL; q1 += (qty); p1 += (price); dp1 += _dp; ch1 += _ch; d1 += (disc); break; \
+        case 2: c2 += 1ULL; q2 += (qty); p2 += (price); dp2 += _dp; ch2 += _ch; d2 += (disc); break; \
+        case 3: c3 += 1ULL; q3 += (qty); p3 += (price); dp3 += _dp; ch3 += _ch; d3 += (disc); break; \
+        case 4: c4 += 1ULL; q4 += (qty); p4 += (price); dp4 += _dp; ch4 += _ch; d4 += (disc); break; \
+        case 5: c5 += 1ULL; q5 += (qty); p5 += (price); dp5 += _dp; ch5 += _ch; d5 += (disc); break; \
+    } \
+} while (0)
+
+#define TPCH_Q1_REDUCE_GROUP(G, out_groups) \
+    block_reduce_atomic_add(c##G, &(out_groups)[(G)*6 + 0]); \
+    block_reduce_atomic_add(q##G, &(out_groups)[(G)*6 + 1]); \
+    block_reduce_atomic_add(p##G, &(out_groups)[(G)*6 + 2]); \
+    block_reduce_atomic_add(dp##G, &(out_groups)[(G)*6 + 3]); \
+    block_reduce_atomic_add(ch##G, &(out_groups)[(G)*6 + 4]); \
+    block_reduce_atomic_add(d##G, &(out_groups)[(G)*6 + 5]);
+
+#define TPCH_Q1_FLUSH(out_groups) \
+    TPCH_Q1_REDUCE_GROUP(0, out_groups) \
+    TPCH_Q1_REDUCE_GROUP(1, out_groups) \
+    TPCH_Q1_REDUCE_GROUP(2, out_groups) \
+    TPCH_Q1_REDUCE_GROUP(3, out_groups) \
+    TPCH_Q1_REDUCE_GROUP(4, out_groups) \
+    TPCH_Q1_REDUCE_GROUP(5, out_groups)
+
 extern "C" __global__ void fused_tpch_q1(
     const unsigned short* __restrict__ shipdate,
     const uint8_t* __restrict__ quantity,
@@ -461,38 +500,24 @@ extern "C" __global__ void fused_tpch_q1(
     unsigned long long* __restrict__ out_groups,
     size_t num_rows
 ) {
-    __shared__ unsigned long long s_acc[36];
-    if (threadIdx.x < 36) {
-        s_acc[threadIdx.x] = 0ULL;
-    }
-    __syncthreads();
+    TPCH_Q1_DECL_REGS();
 
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t r = idx; r < num_rows; r += stride) {
         if (shipdate[r] <= max_shipdate) {
             int g = (int)returnflag[r] * 2 + (int)linestatus[r];
-            unsigned long long qty = (unsigned long long)quantity[r];
-            unsigned long long price = (unsigned long long)extendedprice[r];
-            unsigned long long disc = (unsigned long long)discount[r];
-            unsigned long long tx = (unsigned long long)tax[r];
-            unsigned long long disc_price = price * (100ULL - disc);
-            unsigned long long charge = disc_price * (100ULL + tx);
-
-            int base = g * 6;
-            atomicAdd(&s_acc[base + 0], 1ULL);
-            atomicAdd(&s_acc[base + 1], qty);
-            atomicAdd(&s_acc[base + 2], price);
-            atomicAdd(&s_acc[base + 3], disc_price);
-            atomicAdd(&s_acc[base + 4], charge);
-            atomicAdd(&s_acc[base + 5], disc);
+            TPCH_Q1_ACC_ROW(
+                g,
+                (unsigned long long)quantity[r],
+                (unsigned long long)extendedprice[r],
+                (unsigned long long)discount[r],
+                (unsigned long long)tax[r]
+            );
         }
     }
-    __syncthreads();
 
-    if (threadIdx.x < 36 && s_acc[threadIdx.x] != 0ULL) {
-        atomicAdd(&out_groups[threadIdx.x], s_acc[threadIdx.x]);
-    }
+    TPCH_Q1_FLUSH(out_groups);
 }
 
 extern "C" __global__ void masked_tpch_q1(
@@ -506,36 +531,22 @@ extern "C" __global__ void masked_tpch_q1(
     unsigned long long* __restrict__ out_groups,
     size_t num_rows
 ) {
-    __shared__ unsigned long long s_acc[36];
-    if (threadIdx.x < 36) {
-        s_acc[threadIdx.x] = 0ULL;
-    }
-    __syncthreads();
+    TPCH_Q1_DECL_REGS();
 
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t r = idx; r < num_rows; r += stride) {
         if ((mask[r >> 6] >> (r & 63)) & 1ULL) {
             int g = (int)returnflag[r] * 2 + (int)linestatus[r];
-            unsigned long long qty = (unsigned long long)quantity[r];
-            unsigned long long price = (unsigned long long)extendedprice[r];
-            unsigned long long disc = (unsigned long long)discount[r];
-            unsigned long long tx = (unsigned long long)tax[r];
-            unsigned long long disc_price = price * (100ULL - disc);
-            unsigned long long charge = disc_price * (100ULL + tx);
-
-            int base = g * 6;
-            atomicAdd(&s_acc[base + 0], 1ULL);
-            atomicAdd(&s_acc[base + 1], qty);
-            atomicAdd(&s_acc[base + 2], price);
-            atomicAdd(&s_acc[base + 3], disc_price);
-            atomicAdd(&s_acc[base + 4], charge);
-            atomicAdd(&s_acc[base + 5], disc);
+            TPCH_Q1_ACC_ROW(
+                g,
+                (unsigned long long)quantity[r],
+                (unsigned long long)extendedprice[r],
+                (unsigned long long)discount[r],
+                (unsigned long long)tax[r]
+            );
         }
     }
-    __syncthreads();
 
-    if (threadIdx.x < 36 && s_acc[threadIdx.x] != 0ULL) {
-        atomicAdd(&out_groups[threadIdx.x], s_acc[threadIdx.x]);
-    }
+    TPCH_Q1_FLUSH(out_groups);
 }
