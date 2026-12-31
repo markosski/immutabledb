@@ -582,111 +582,159 @@ impl ExecutionBackend for CpuBackend {
     }
 }
 
-#[inline]
-fn eval_int_op(v: u64, op: CompareOp, target: u64, high: Option<u64>) -> bool {
-    match op {
-        CompareOp::Eq => v == target,
-        CompareOp::Ne => v != target,
-        CompareOp::Lt => v < target,
-        CompareOp::LtEq => v <= target,
-        CompareOp::Gt => v > target,
-        CompareOp::GtEq => v >= target,
-        CompareOp::Between => v >= target && v <= high.unwrap_or(target),
+/// Pre-resolved raw predicate referencing column slice directly (avoids per-word HashMap lookup).
+enum BoundRawPred<'a> {
+    Bool { words: &'a [u64], value: bool, num_rows: usize },
+    U8 { raw: &'a [u8], op: CompareOp, value: u64, high: Option<u64> },
+    U16 { raw: &'a [u16], op: CompareOp, value: u64, high: Option<u64> },
+    U32 { raw: &'a [u32], op: CompareOp, value: u64, high: Option<u64> },
+}
+
+impl<'a> BoundRawPred<'a> {
+    fn bind(seg: &'a Segment, pred: &Predicate) -> Self {
+        match pred {
+            Predicate::Bool { column, value } => {
+                let Some(ColumnData::Bool { bitmap }) = seg.column(column) else {
+                    panic!("missing bool column: {column}");
+                };
+                BoundRawPred::Bool {
+                    words: bitmap.words(),
+                    value: *value,
+                    num_rows: seg.num_rows,
+                }
+            }
+            Predicate::Int {
+                column,
+                op,
+                value,
+                high,
+            } => match seg.column(column) {
+                Some(ColumnData::U8 { raw, .. }) => BoundRawPred::U8 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value,
+                    high: *high,
+                },
+                Some(ColumnData::U16 { raw, .. }) => BoundRawPred::U16 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value,
+                    high: *high,
+                },
+                Some(ColumnData::U32 { raw, .. }) => BoundRawPred::U32 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value,
+                    high: *high,
+                },
+                _ => panic!("missing int column: {column}"),
+            },
+        }
+    }
+
+    #[inline]
+    fn eval_word(&self, w: usize) -> u64 {
+        let row_start = w * 64;
+        match self {
+            BoundRawPred::Bool {
+                words,
+                value,
+                num_rows,
+            } => {
+                let word = words[w];
+                if *value {
+                    word
+                } else {
+                    let mut inv = !word;
+                    if row_start + 64 > *num_rows {
+                        inv &= Bitmap::tail_mask(*num_rows);
+                    }
+                    inv
+                }
+            }
+            BoundRawPred::U8 {
+                raw,
+                op,
+                value,
+                high,
+            } => {
+                let row_end = (row_start + 64).min(raw.len());
+                crate::simd::eval_pred_u8_64(&raw[row_start..row_end], *op, *value, *high)
+            }
+            BoundRawPred::U16 {
+                raw,
+                op,
+                value,
+                high,
+            } => {
+                let row_end = (row_start + 64).min(raw.len());
+                crate::simd::eval_pred_u16_64(&raw[row_start..row_end], *op, *value, *high)
+            }
+            BoundRawPred::U32 {
+                raw,
+                op,
+                value,
+                high,
+            } => {
+                let row_end = (row_start + 64).min(raw.len());
+                crate::simd::eval_pred_u32_64(&raw[row_start..row_end], *op, *value, *high)
+            }
+        }
     }
 }
 
-/// Evaluate a single atomic predicate over a 64-row word `w` from raw column data.
-#[inline]
-fn eval_pred_word_raw(seg: &Segment, pred: &Predicate, w: usize) -> u64 {
-    let row_start = w * 64;
-    let row_end = (row_start + 64).min(seg.num_rows);
-    match pred {
-        Predicate::Bool { column, value } => {
-            let Some(ColumnData::Bool { bitmap }) = seg.column(column) else {
-                panic!("missing bool column: {column}");
-            };
-            let word = bitmap.words()[w];
-            if *value {
-                word
-            } else {
-                let mut inv = !word;
-                if row_end - row_start < 64 {
-                    inv &= Bitmap::tail_mask(seg.num_rows);
+enum BoundRawFilter<'a> {
+    Pred(BoundRawPred<'a>),
+    And(Vec<BoundRawFilter<'a>>, usize),
+    Or(Vec<BoundRawFilter<'a>>),
+    Not(Box<BoundRawFilter<'a>>, usize),
+}
+
+impl<'a> BoundRawFilter<'a> {
+    fn bind(seg: &'a Segment, filter: &Filter) -> Self {
+        match filter {
+            Filter::Pred(p) => BoundRawFilter::Pred(BoundRawPred::bind(seg, p)),
+            Filter::And(cs) => {
+                BoundRawFilter::And(cs.iter().map(|c| Self::bind(seg, c)).collect(), seg.num_rows)
+            }
+            Filter::Or(cs) => BoundRawFilter::Or(cs.iter().map(|c| Self::bind(seg, c)).collect()),
+            Filter::Not(inner) => {
+                BoundRawFilter::Not(Box::new(Self::bind(seg, inner)), seg.num_rows)
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_word(&self, w: usize) -> u64 {
+        match self {
+            BoundRawFilter::Pred(p) => p.eval_word(w),
+            BoundRawFilter::And(children, num_rows) => {
+                let mut acc = u64::MAX;
+                for c in children {
+                    acc &= c.eval_word(w);
+                    if acc == 0 {
+                        return 0;
+                    }
+                }
+                if (w + 1) * 64 > *num_rows {
+                    acc &= Bitmap::tail_mask(*num_rows);
+                }
+                acc
+            }
+            BoundRawFilter::Or(children) => {
+                let mut acc = 0u64;
+                for c in children {
+                    acc |= c.eval_word(w);
+                }
+                acc
+            }
+            BoundRawFilter::Not(inner, num_rows) => {
+                let mut inv = !inner.eval_word(w);
+                if (w + 1) * 64 > *num_rows {
+                    inv &= Bitmap::tail_mask(*num_rows);
                 }
                 inv
             }
-        }
-        Predicate::Int {
-            column,
-            op,
-            value,
-            high,
-        } => match seg.column(column) {
-            Some(ColumnData::U8 { raw, .. }) => {
-                let mut mask = 0u64;
-                let slice = &raw[row_start..row_end];
-                for (bit, &v) in slice.iter().enumerate() {
-                    if eval_int_op(v as u64, *op, *value, *high) {
-                        mask |= 1u64 << bit;
-                    }
-                }
-                mask
-            }
-            Some(ColumnData::U16 { raw, .. }) => {
-                let mut mask = 0u64;
-                let slice = &raw[row_start..row_end];
-                for (bit, &v) in slice.iter().enumerate() {
-                    if eval_int_op(v as u64, *op, *value, *high) {
-                        mask |= 1u64 << bit;
-                    }
-                }
-                mask
-            }
-            Some(ColumnData::U32 { raw, .. }) => {
-                let mut mask = 0u64;
-                let slice = &raw[row_start..row_end];
-                for (bit, &v) in slice.iter().enumerate() {
-                    if eval_int_op(v as u64, *op, *value, *high) {
-                        mask |= 1u64 << bit;
-                    }
-                }
-                mask
-            }
-            _ => panic!("missing int column: {column}"),
-        },
-    }
-}
-
-#[inline]
-fn eval_filter_word_raw(seg: &Segment, filter: &Filter, w: usize) -> u64 {
-    match filter {
-        Filter::Pred(p) => eval_pred_word_raw(seg, p, w),
-        Filter::And(children) => {
-            let mut acc = u64::MAX;
-            for c in children {
-                acc &= eval_filter_word_raw(seg, c, w);
-                if acc == 0 {
-                    return 0;
-                }
-            }
-            if (w + 1) * 64 > seg.num_rows {
-                acc &= Bitmap::tail_mask(seg.num_rows);
-            }
-            acc
-        }
-        Filter::Or(children) => {
-            let mut acc = 0u64;
-            for c in children {
-                acc |= eval_filter_word_raw(seg, c, w);
-            }
-            acc
-        }
-        Filter::Not(inner) => {
-            let mut inv = !eval_filter_word_raw(seg, inner, w);
-            if (w + 1) * 64 > seg.num_rows {
-                inv &= Bitmap::tail_mask(seg.num_rows);
-            }
-            inv
         }
     }
 }
@@ -701,15 +749,16 @@ fn collect_filter_raw_bytes(seg: &Segment, filter: &Filter) -> usize {
     }
 }
 
-/// Strategy 1: Fused scan over raw columns — evaluates 64 rows at a time in registers
+/// Strategy 1: Fused scan over raw columns — evaluates 64 rows at a time in SIMD registers
 /// and accumulates COUNT or SUM without writing any intermediate bitmap to RAM.
 fn execute_raw_fused(seg: &Segment, query: &Query) -> Result<ExecutionResult, String> {
     let num_words = Bitmap::word_count_for(seg.num_rows);
     let mut bytes_accessed = collect_filter_raw_bytes(seg, &query.filter);
+    let bound_filter = BoundRawFilter::bind(seg, &query.filter);
 
     let value = match &query.agg {
         Aggregation::Count => {
-            let eval_w = |w: usize| eval_filter_word_raw(seg, &query.filter, w).count_ones() as u64;
+            let eval_w = |w: usize| bound_filter.eval_word(w).count_ones() as u64;
             if num_words >= PARALLEL_WORD_THRESHOLD {
                 (0..num_words).into_par_iter().map(eval_w).sum()
             } else {
@@ -725,15 +774,13 @@ fn execute_raw_fused(seg: &Segment, query: &Query) -> Result<ExecutionResult, St
                 ColumnData::U32 { raw, .. } => {
                     let raw_slice = raw.as_slice();
                     let eval_w = |w: usize| -> u64 {
-                        let mut m = eval_filter_word_raw(seg, &query.filter, w);
-                        let base = w * 64;
-                        let mut sum = 0u64;
-                        while m != 0 {
-                            let tz = m.trailing_zeros() as usize;
-                            sum += raw_slice[base + tz] as u64;
-                            m &= m - 1;
+                        let m = bound_filter.eval_word(w);
+                        if m == 0 {
+                            return 0;
                         }
-                        sum
+                        let base = w * 64;
+                        let end = (base + 64).min(raw_slice.len());
+                        crate::simd::masked_sum_u32_word(&raw_slice[base..end], m)
                     };
                     if num_words >= PARALLEL_WORD_THRESHOLD {
                         (0..num_words).into_par_iter().map(eval_w).sum()
@@ -744,15 +791,13 @@ fn execute_raw_fused(seg: &Segment, query: &Query) -> Result<ExecutionResult, St
                 ColumnData::U8 { raw, .. } => {
                     let raw_slice = raw.as_slice();
                     let eval_w = |w: usize| -> u64 {
-                        let mut m = eval_filter_word_raw(seg, &query.filter, w);
-                        let base = w * 64;
-                        let mut sum = 0u64;
-                        while m != 0 {
-                            let tz = m.trailing_zeros() as usize;
-                            sum += raw_slice[base + tz] as u64;
-                            m &= m - 1;
+                        let m = bound_filter.eval_word(w);
+                        if m == 0 {
+                            return 0;
                         }
-                        sum
+                        let base = w * 64;
+                        let end = (base + 64).min(raw_slice.len());
+                        crate::simd::masked_sum_u8_word(&raw_slice[base..end], m)
                     };
                     if num_words >= PARALLEL_WORD_THRESHOLD {
                         (0..num_words).into_par_iter().map(eval_w).sum()
@@ -782,14 +827,15 @@ fn execute_raw_fused(seg: &Segment, query: &Query) -> Result<ExecutionResult, St
 fn eval_pred_to_bitmap_raw(seg: &Segment, pred: &Predicate) -> Bitmap {
     let num_words = Bitmap::word_count_for(seg.num_rows);
     let mut out = AlignedVec::<u64>::new_zeroed(num_words);
+    let bound = BoundRawPred::bind(seg, pred);
     if num_words >= PARALLEL_WORD_THRESHOLD {
         out.as_mut_slice()
             .par_iter_mut()
             .enumerate()
-            .for_each(|(w, dst)| *dst = eval_pred_word_raw(seg, pred, w));
+            .for_each(|(w, dst)| *dst = bound.eval_word(w));
     } else {
         for (w, dst) in out.as_mut_slice().iter_mut().enumerate() {
-            *dst = eval_pred_word_raw(seg, pred, w);
+            *dst = bound.eval_word(w);
         }
     }
     Bitmap::from_words(seg.num_rows, out)
@@ -806,15 +852,12 @@ fn masked_sum_raw(seg: &Segment, col_name: &str, mask: &Bitmap) -> Result<(u64, 
         ColumnData::U32 { raw, .. } => {
             let slice = raw.as_slice();
             let eval_w = |(w, &m): (usize, &u64)| -> u64 {
-                let mut m = m;
-                let base = w * 64;
-                let mut s = 0u64;
-                while m != 0 {
-                    let tz = m.trailing_zeros() as usize;
-                    s += slice[base + tz] as u64;
-                    m &= m - 1;
+                if m == 0 {
+                    return 0;
                 }
-                s
+                let base = w * 64;
+                let end = (base + 64).min(slice.len());
+                crate::simd::masked_sum_u32_word(&slice[base..end], m)
             };
             if m_words.len() >= PARALLEL_WORD_THRESHOLD {
                 m_words.par_iter().enumerate().map(eval_w).sum()
@@ -825,15 +868,12 @@ fn masked_sum_raw(seg: &Segment, col_name: &str, mask: &Bitmap) -> Result<(u64, 
         ColumnData::U8 { raw, .. } => {
             let slice = raw.as_slice();
             let eval_w = |(w, &m): (usize, &u64)| -> u64 {
-                let mut m = m;
-                let base = w * 64;
-                let mut s = 0u64;
-                while m != 0 {
-                    let tz = m.trailing_zeros() as usize;
-                    s += slice[base + tz] as u64;
-                    m &= m - 1;
+                if m == 0 {
+                    return 0;
                 }
-                s
+                let base = w * 64;
+                let end = (base + 64).min(slice.len());
+                crate::simd::masked_sum_u8_word(&slice[base..end], m)
             };
             if m_words.len() >= PARALLEL_WORD_THRESHOLD {
                 m_words.par_iter().enumerate().map(eval_w).sum()
@@ -916,21 +956,22 @@ impl CpuBackend {
         for (idx, &(pred, admit, _)) in uncached_preds.iter().enumerate() {
             if admit {
                 let buf = persist_bufs[idx].as_mut().unwrap();
+                let bound = BoundRawPred::bind(seg, pred);
                 if num_words >= PARALLEL_WORD_THRESHOLD {
                     buf.as_mut_slice()
                         .par_iter_mut()
                         .enumerate()
-                        .for_each(|(w, dst)| *dst = eval_pred_word_raw(seg, pred, w));
+                        .for_each(|(w, dst)| *dst = bound.eval_word(w));
                 } else {
                     for (w, dst) in buf.as_mut_slice().iter_mut().enumerate() {
-                        *dst = eval_pred_word_raw(seg, pred, w);
+                        *dst = bound.eval_word(w);
                     }
                 }
             }
         }
 
         // Insert newly persisted bitmaps into cache and collect them into `all_bms`.
-        let mut non_admitted: Vec<&Predicate> = Vec::new();
+        let mut non_admitted: Vec<BoundRawPred<'_>> = Vec::new();
         for ((pred, admit, raw_bytes), buf_opt) in
             uncached_preds.into_iter().zip(persist_bufs.into_iter())
         {
@@ -944,7 +985,7 @@ impl CpuBackend {
                     .insert(key, Arc::clone(&bm), bm.byte_len(), raw_bytes);
                 cached_bms.push(bm);
             } else {
-                non_admitted.push(pred);
+                non_admitted.push(BoundRawPred::bind(seg, pred));
             }
         }
         let all_slices: Vec<&[u64]> = cached_bms.iter().map(|b| b.words()).collect();
@@ -957,8 +998,8 @@ impl CpuBackend {
                     return 0;
                 }
             }
-            for &p in &non_admitted {
-                acc &= eval_pred_word_raw(seg, p, w);
+            for p in &non_admitted {
+                acc &= p.eval_word(w);
                 if acc == 0 {
                     return 0;
                 }
@@ -971,7 +1012,23 @@ impl CpuBackend {
 
         let value = match &query.agg {
             Aggregation::Count => {
-                if num_words >= PARALLEL_WORD_THRESHOLD {
+                if non_admitted.is_empty() && !all_slices.is_empty() {
+                    if num_words >= PARALLEL_WORD_THRESHOLD {
+                        let chunk = 8192;
+                        (0..num_words.div_ceil(chunk))
+                            .into_par_iter()
+                            .map(|c| {
+                                let s = c * chunk;
+                                let e = (s + chunk).min(num_words);
+                                let sub: Vec<&[u64]> =
+                                    all_slices.iter().map(|sl| &sl[s..e]).collect();
+                                crate::simd::and_all_popcount_words(&sub)
+                            })
+                            .sum()
+                    } else {
+                        crate::simd::and_all_popcount_words(&all_slices)
+                    }
+                } else if num_words >= PARALLEL_WORD_THRESHOLD {
                     (0..num_words)
                         .into_par_iter()
                         .map(|w| eval_mask_word(w).count_ones() as u64)
@@ -991,15 +1048,13 @@ impl CpuBackend {
                     ColumnData::U32 { raw, .. } => {
                         let slice = raw.as_slice();
                         let eval_w = |w: usize| -> u64 {
-                            let mut m = eval_mask_word(w);
-                            let base = w * 64;
-                            let mut s = 0u64;
-                            while m != 0 {
-                                let tz = m.trailing_zeros() as usize;
-                                s += slice[base + tz] as u64;
-                                m &= m - 1;
+                            let m = eval_mask_word(w);
+                            if m == 0 {
+                                return 0;
                             }
-                            s
+                            let base = w * 64;
+                            let end = (base + 64).min(slice.len());
+                            crate::simd::masked_sum_u32_word(&slice[base..end], m)
                         };
                         if num_words >= PARALLEL_WORD_THRESHOLD {
                             (0..num_words).into_par_iter().map(eval_w).sum()
@@ -1010,15 +1065,13 @@ impl CpuBackend {
                     ColumnData::U8 { raw, .. } => {
                         let slice = raw.as_slice();
                         let eval_w = |w: usize| -> u64 {
-                            let mut m = eval_mask_word(w);
-                            let base = w * 64;
-                            let mut s = 0u64;
-                            while m != 0 {
-                                let tz = m.trailing_zeros() as usize;
-                                s += slice[base + tz] as u64;
-                                m &= m - 1;
+                            let m = eval_mask_word(w);
+                            if m == 0 {
+                                return 0;
                             }
-                            s
+                            let base = w * 64;
+                            let end = (base + 64).min(slice.len());
+                            crate::simd::masked_sum_u8_word(&slice[base..end], m)
                         };
                         if num_words >= PARALLEL_WORD_THRESHOLD {
                             (0..num_words).into_par_iter().map(eval_w).sum()

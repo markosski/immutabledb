@@ -43,15 +43,24 @@ impl BitSlicedIndex {
                 let w_end = (w_start + chunk_words).min(num_words);
                 let len = w_end - w_start;
                 let mut local = vec![vec![0u64; len]; bit_width];
+                let mut planes = [0u64; 8];
                 for (offset, w) in (w_start..w_end).enumerate() {
                     let row_start = w * 64;
                     let row_end = (row_start + 64).min(num_rows);
-                    for r in row_start..row_end {
-                        let v = values[r] as u64;
-                        let bit_pos = 1u64 << (r - row_start);
+                    if row_end - row_start == 64 {
+                        let block: &[u8; 64] = values[row_start..row_end].try_into().unwrap();
+                        crate::simd::transpose_u8_64(block, bit_width, &mut planes);
                         for k in 0..bit_width {
-                            if (v >> k) & 1 != 0 {
-                                local[k][offset] |= bit_pos;
+                            local[k][offset] = planes[k];
+                        }
+                    } else {
+                        for r in row_start..row_end {
+                            let v = values[r] as u64;
+                            let bit_pos = 1u64 << (r - row_start);
+                            for k in 0..bit_width {
+                                if (v >> k) & 1 != 0 {
+                                    local[k][offset] |= bit_pos;
+                                }
                             }
                         }
                     }
@@ -96,15 +105,24 @@ impl BitSlicedIndex {
                 let w_end = (w_start + chunk_words).min(num_words);
                 let len = w_end - w_start;
                 let mut local = vec![vec![0u64; len]; bit_width];
+                let mut planes = [0u64; 16];
                 for (offset, w) in (w_start..w_end).enumerate() {
                     let row_start = w * 64;
                     let row_end = (row_start + 64).min(num_rows);
-                    for r in row_start..row_end {
-                        let v = values[r] as u64;
-                        let bit_pos = 1u64 << (r - row_start);
+                    if row_end - row_start == 64 {
+                        let block: &[u16; 64] = values[row_start..row_end].try_into().unwrap();
+                        crate::simd::transpose_u16_64(block, bit_width, &mut planes);
                         for k in 0..bit_width {
-                            if (v >> k) & 1 != 0 {
-                                local[k][offset] |= bit_pos;
+                            local[k][offset] = planes[k];
+                        }
+                    } else {
+                        for r in row_start..row_end {
+                            let v = values[r] as u64;
+                            let bit_pos = 1u64 << (r - row_start);
+                            for k in 0..bit_width {
+                                if (v >> k) & 1 != 0 {
+                                    local[k][offset] |= bit_pos;
+                                }
                             }
                         }
                     }
@@ -149,15 +167,24 @@ impl BitSlicedIndex {
                 let w_end = (w_start + chunk_words).min(num_words);
                 let len = w_end - w_start;
                 let mut local = vec![vec![0u64; len]; bit_width];
+                let mut planes = [0u64; 32];
                 for (offset, w) in (w_start..w_end).enumerate() {
                     let row_start = w * 64;
                     let row_end = (row_start + 64).min(num_rows);
-                    for r in row_start..row_end {
-                        let v = values[r] as u64;
-                        let bit_pos = 1u64 << (r - row_start);
+                    if row_end - row_start == 64 {
+                        let block: &[u32; 64] = values[row_start..row_end].try_into().unwrap();
+                        crate::simd::transpose_u32_64(block, bit_width, &mut planes);
                         for k in 0..bit_width {
-                            if (v >> k) & 1 != 0 {
-                                local[k][offset] |= bit_pos;
+                            local[k][offset] = planes[k];
+                        }
+                    } else {
+                        for r in row_start..row_end {
+                            let v = values[r] as u64;
+                            let bit_pos = 1u64 << (r - row_start);
+                            for k in 0..bit_width {
+                                if (v >> k) & 1 != 0 {
+                                    local[k][offset] |= bit_pos;
+                                }
                             }
                         }
                     }
@@ -227,32 +254,16 @@ impl BitSlicedIndex {
         let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
         let mut out = AlignedVec::new_zeroed(num_words);
 
-        let eval_word = |w: usize| -> u64 {
-            let mut gt = 0u64;
-            let mut eq = u64::MAX;
-            for k in (low_bit..self.bit_width).rev() {
-                let b = slice_refs[k][w];
-                if (threshold >> k) & 1 != 0 {
-                    // Must have b == 1 to remain equal; cannot become strictly greater here.
-                    eq &= b;
-                } else {
-                    // If b == 1 and previously equal, row is strictly greater.
-                    gt |= eq & b;
-                    eq &= !b;
-                }
-            }
-            gt | eq
-        };
-
         if num_words >= PARALLEL_WORD_THRESHOLD {
+            let chunk = 4096;
             out.as_mut_slice()
-                .par_iter_mut()
+                .par_chunks_mut(chunk)
                 .enumerate()
-                .for_each(|(w, dst)| *dst = eval_word(w));
+                .for_each(|(c, dst)| {
+                    crate::simd::bsi_gte_range(&slice_refs, low_bit, threshold, c * chunk, dst);
+                });
         } else {
-            for (w, dst) in out.as_mut_slice().iter_mut().enumerate() {
-                *dst = eval_word(w);
-            }
+            crate::simd::bsi_gte_range(&slice_refs, low_bit, threshold, 0, out.as_mut_slice());
         }
         Bitmap::from_words(self.num_rows, out)
     }
@@ -280,28 +291,16 @@ impl BitSlicedIndex {
         let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
         let mut out = AlignedVec::new_zeroed(num_words);
 
-        let eval_word = |w: usize| -> u64 {
-            let mut eq = u64::MAX;
-            for k in (0..self.bit_width).rev() {
-                let b = slice_refs[k][w];
-                if (value >> k) & 1 != 0 {
-                    eq &= b;
-                } else {
-                    eq &= !b;
-                }
-            }
-            eq
-        };
-
         if num_words >= PARALLEL_WORD_THRESHOLD {
+            let chunk = 4096;
             out.as_mut_slice()
-                .par_iter_mut()
+                .par_chunks_mut(chunk)
                 .enumerate()
-                .for_each(|(w, dst)| *dst = eval_word(w));
+                .for_each(|(c, dst)| {
+                    crate::simd::bsi_eq_range(&slice_refs, value, c * chunk, dst);
+                });
         } else {
-            for (w, dst) in out.as_mut_slice().iter_mut().enumerate() {
-                *dst = eval_word(w);
-            }
+            crate::simd::bsi_eq_range(&slice_refs, value, 0, out.as_mut_slice());
         }
         Bitmap::from_words(self.num_rows, out)
     }
@@ -310,28 +309,41 @@ impl BitSlicedIndex {
         self.eq(value).not()
     }
 
-    /// Inclusive range: `low <= value <= high`.
+    /// Inclusive range: `low <= value <= high` (fused single-pass SIMD).
     pub fn between(&self, low: u64, high: u64) -> Bitmap {
         if low > high || low > self.max_representable() {
             return Bitmap::new_zeroed(self.num_rows);
         }
-        let ge_low = self.gte(low);
         if high >= self.max_representable() {
-            return ge_low;
+            return self.gte(low);
         }
-        let gt_high = self.gt(high);
-        let mut out = AlignedVec::new_zeroed(ge_low.num_words());
-        let a = ge_low.words();
-        let b = gt_high.words();
-        if a.len() >= PARALLEL_WORD_THRESHOLD {
+        let high_plus_one = high + 1;
+        let num_words = Bitmap::word_count_for(self.num_rows);
+        let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
+        let mut out = AlignedVec::new_zeroed(num_words);
+
+        if num_words >= PARALLEL_WORD_THRESHOLD {
+            let chunk = 4096;
             out.as_mut_slice()
-                .par_iter_mut()
+                .par_chunks_mut(chunk)
                 .enumerate()
-                .for_each(|(i, dst)| *dst = a[i] & !b[i]);
+                .for_each(|(c, dst)| {
+                    crate::simd::bsi_between_range(
+                        &slice_refs,
+                        low,
+                        high_plus_one,
+                        c * chunk,
+                        dst,
+                    );
+                });
         } else {
-            for (dst, (&x, &y)) in out.as_mut_slice().iter_mut().zip(a.iter().zip(b.iter())) {
-                *dst = x & !y;
-            }
+            crate::simd::bsi_between_range(
+                &slice_refs,
+                low,
+                high_plus_one,
+                0,
+                out.as_mut_slice(),
+            );
         }
         Bitmap::from_words(self.num_rows, out)
     }
@@ -343,34 +355,19 @@ impl BitSlicedIndex {
         assert_eq!(mask.num_rows(), self.num_rows);
         let m_words = mask.words();
         let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
-        let bw = self.bit_width;
 
         if m_words.len() >= PARALLEL_WORD_THRESHOLD {
-            m_words
-                .par_iter()
-                .enumerate()
-                .map(|(w, &m)| {
-                    if m == 0 {
-                        return 0u64;
-                    }
-                    let mut acc = 0u64;
-                    for k in 0..bw {
-                        acc += ((m & slice_refs[k][w]).count_ones() as u64) << k;
-                    }
-                    acc
+            let chunk = 4096;
+            (0..m_words.len().div_ceil(chunk))
+                .into_par_iter()
+                .map(|c| {
+                    let s = c * chunk;
+                    let e = (s + chunk).min(m_words.len());
+                    crate::simd::bsi_sum_masked_range(&slice_refs, m_words, s, e)
                 })
                 .sum()
         } else {
-            let mut total = 0u64;
-            for (w, &m) in m_words.iter().enumerate() {
-                if m == 0 {
-                    continue;
-                }
-                for k in 0..bw {
-                    total += ((m & slice_refs[k][w]).count_ones() as u64) << k;
-                }
-            }
-            total
+            crate::simd::bsi_sum_masked_range(&slice_refs, m_words, 0, m_words.len())
         }
     }
 

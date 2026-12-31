@@ -229,9 +229,9 @@ impl Bitmap {
     pub fn count_ones(&self) -> u64 {
         let w = self.words.as_slice();
         if w.len() >= PARALLEL_WORD_THRESHOLD {
-            w.par_iter().map(|&x| x.count_ones() as u64).sum()
+            w.par_chunks(8192).map(crate::simd::popcount_words).sum()
         } else {
-            w.iter().map(|&x| x.count_ones() as u64).sum()
+            crate::simd::popcount_words(w)
         }
     }
 
@@ -303,15 +303,12 @@ impl Bitmap {
         let a = self.words.as_slice();
         let b = other.words.as_slice();
         if a.len() >= PARALLEL_WORD_THRESHOLD {
-            a.par_iter()
-                .zip(b.par_iter())
-                .map(|(&x, &y)| (x & y).count_ones() as u64)
+            a.par_chunks(8192)
+                .zip(b.par_chunks(8192))
+                .map(|(ca, cb)| crate::simd::and_popcount_words(ca, cb))
                 .sum()
         } else {
-            a.iter()
-                .zip(b.iter())
-                .map(|(&x, &y)| (x & y).count_ones() as u64)
-                .sum()
+            crate::simd::and_popcount_words(a, b)
         }
     }
 
@@ -322,27 +319,20 @@ impl Bitmap {
         for bm in bitmaps {
             assert_eq!(bm.num_rows, bitmaps[0].num_rows);
         }
+        let slices: Vec<&[u64]> = bitmaps.iter().map(|b| b.words()).collect();
         if n_words >= PARALLEL_WORD_THRESHOLD {
-            (0..n_words)
+            let chunk = 8192;
+            (0..n_words.div_ceil(chunk))
                 .into_par_iter()
-                .map(|w| {
-                    let mut acc = bitmaps[0].words[w];
-                    for bm in &bitmaps[1..] {
-                        acc &= bm.words[w];
-                    }
-                    acc.count_ones() as u64
+                .map(|c| {
+                    let s = c * chunk;
+                    let e = (s + chunk).min(n_words);
+                    let sub: Vec<&[u64]> = slices.iter().map(|sl| &sl[s..e]).collect();
+                    crate::simd::and_all_popcount_words(&sub)
                 })
                 .sum()
         } else {
-            let mut total = 0u64;
-            for w in 0..n_words {
-                let mut acc = bitmaps[0].words[w];
-                for bm in &bitmaps[1..] {
-                    acc &= bm.words[w];
-                }
-                total += acc.count_ones() as u64;
-            }
-            total
+            crate::simd::and_all_popcount_words(&slices)
         }
     }
 }

@@ -9,6 +9,7 @@ pub mod expr;
 pub mod persist;
 pub mod query;
 pub mod segment;
+pub mod simd;
 pub mod sql;
 pub mod storage;
 pub mod tpch;
