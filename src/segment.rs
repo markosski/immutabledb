@@ -18,6 +18,10 @@ pub enum ColumnData {
         bsi: Option<BitSlicedIndex>,
         eq_bitmaps: Option<Vec<Bitmap>>,
     },
+    U16 {
+        raw: AlignedVec<u16>,
+        bsi: Option<BitSlicedIndex>,
+    },
     U32 {
         raw: AlignedVec<u32>,
         bsi: Option<BitSlicedIndex>,
@@ -30,6 +34,7 @@ impl ColumnData {
         match self {
             ColumnData::Bool { bitmap } => bitmap.byte_len(),
             ColumnData::U8 { raw, .. } => raw.byte_len(),
+            ColumnData::U16 { raw, .. } => raw.byte_len(),
             ColumnData::U32 { raw, .. } => raw.byte_len(),
         }
     }
@@ -37,9 +42,9 @@ impl ColumnData {
     pub fn bsi_byte_len(&self) -> usize {
         match self {
             ColumnData::Bool { .. } => 0,
-            ColumnData::U8 { bsi, .. } | ColumnData::U32 { bsi, .. } => {
-                bsi.as_ref().map(|b| b.byte_len()).unwrap_or(0)
-            }
+            ColumnData::U8 { bsi, .. }
+            | ColumnData::U16 { bsi, .. }
+            | ColumnData::U32 { bsi, .. } => bsi.as_ref().map(|b| b.byte_len()).unwrap_or(0),
         }
     }
 
@@ -125,6 +130,12 @@ impl Segment {
                     bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
                     eq_count: eq_bitmaps.as_ref().map(|v| v.len()).unwrap_or(0),
                 },
+                ColumnData::U16 { bsi, .. } => ColumnMeta {
+                    name: name.clone(),
+                    kind: ColumnKind::U16,
+                    bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
+                    eq_count: 0,
+                },
                 ColumnData::U32 { bsi, .. } => ColumnMeta {
                     name: name.clone(),
                     kind: ColumnKind::U32,
@@ -166,6 +177,14 @@ impl Segment {
                     if let Some(eqs) = eq_bitmaps {
                         for bm in eqs {
                             write_u64_slice(&mut w, bm.words())?;
+                        }
+                    }
+                }
+                ColumnData::U16 { raw, bsi } => {
+                    w.write_all(raw.as_bytes())?;
+                    if let Some(b) = bsi {
+                        for s in b.slices() {
+                            write_u64_slice(&mut w, s.words())?;
                         }
                     }
                 }
@@ -245,6 +264,20 @@ impl Segment {
                         eq_bitmaps,
                     }
                 }
+                ColumnKind::U16 => {
+                    let raw = read_u16_aligned(&mut r, num_rows)?;
+                    let bsi = if cm.bsi_width > 0 {
+                        let mut slices = Vec::with_capacity(cm.bsi_width);
+                        for _ in 0..cm.bsi_width {
+                            let words = read_u64_aligned(&mut r, num_words)?;
+                            slices.push(Bitmap::from_words(num_rows, words));
+                        }
+                        Some(BitSlicedIndex::from_parts(num_rows, slices))
+                    } else {
+                        None
+                    };
+                    ColumnData::U16 { raw, bsi }
+                }
                 ColumnKind::U32 => {
                     let raw = read_u32_aligned(&mut r, num_rows)?;
                     let bsi = if cm.bsi_width > 0 {
@@ -271,6 +304,7 @@ impl Segment {
 enum ColumnKind {
     Bool,
     U8,
+    U16,
     U32,
 }
 
@@ -300,6 +334,18 @@ fn read_u64_aligned<R: Read>(r: &mut R, len: usize) -> io::Result<AlignedVec<u64
     let mut out = AlignedVec::<u64>::new_zeroed(len);
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * std::mem::size_of::<u64>())
+    };
+    r.read_exact(bytes)?;
+    Ok(out)
+}
+
+fn read_u16_aligned<R: Read>(r: &mut R, len: usize) -> io::Result<AlignedVec<u16>> {
+    let mut out = AlignedVec::<u16>::new_zeroed(len);
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            out.as_mut_ptr() as *mut u8,
+            len * std::mem::size_of::<u16>(),
+        )
     };
     r.read_exact(bytes)?;
     Ok(out)

@@ -3,6 +3,7 @@ use crate::bitmap::Bitmap;
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
+use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtrMut, LaunchConfig,
     PushKernelArg,
@@ -31,6 +32,10 @@ const KERNEL_NAMES: &[&str] = &[
     "bsi_gte",
     "bsi_eq",
     "bsi_sum_masked",
+    "fused_tpch_q6",
+    "masked_sum_mul_u32_u8",
+    "fused_tpch_q1",
+    "masked_tpch_q1",
 ];
 
 pub struct CudaBsi {
@@ -50,6 +55,11 @@ pub enum CudaColumn {
         raw_bytes: usize,
         bsi: Option<CudaBsi>,
         eq_bitmaps: Option<Vec<Arc<CudaSlice<u64>>>>,
+    },
+    U16 {
+        raw: CudaSlice<u16>,
+        raw_bytes: usize,
+        bsi: Option<CudaBsi>,
     },
     U32 {
         raw: CudaSlice<u32>,
@@ -328,6 +338,7 @@ impl CudaBackend {
             } => {
                 let bsi = match res.columns.get(column) {
                     Some(CudaColumn::U8 { bsi: Some(b), .. })
+                    | Some(CudaColumn::U16 { bsi: Some(b), .. })
                     | Some(CudaColumn::U32 { bsi: Some(b), .. }) => b,
                     _ => return Err(format!("missing BSI on GPU for column: {column}")),
                 };
@@ -473,6 +484,7 @@ impl CudaBackend {
     ) -> Result<(u64, usize), String> {
         let bsi = match res.columns.get(col_name) {
             Some(CudaColumn::U8 { bsi: Some(b), .. })
+            | Some(CudaColumn::U16 { bsi: Some(b), .. })
             | Some(CudaColumn::U32 { bsi: Some(b), .. }) => b,
             _ => return Err(format!("missing BSI for sum column on GPU: {col_name}")),
         };
@@ -947,6 +959,26 @@ impl ExecutionBackend for CudaBackend {
                         eq_bitmaps: dev_eq,
                     }
                 }
+                ColumnData::U16 { raw, bsi } => {
+                    let dev_raw = self
+                        .stream
+                        .clone_htod(raw.as_slice())
+                        .map_err(|e| format!("htod u16 {name} failed: {e}"))?;
+                    vram_bytes += raw.byte_len();
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::U16 {
+                        raw: dev_raw,
+                        raw_bytes: raw.byte_len(),
+                        bsi: dev_bsi,
+                    }
+                }
                 ColumnData::U32 { raw, bsi } => {
                     let dev_raw = self
                         .stream
@@ -1203,5 +1235,233 @@ impl ExecutionBackend for CudaBackend {
                 })
             }
         }
+    }
+
+    fn execute_tpch_q6(
+        &mut self,
+        res: &Self::Resident,
+        strategy: Strategy,
+    ) -> Result<ExecutionResult, String> {
+        let num_rows = res.num_rows;
+        let Some(CudaColumn::U16 {
+            raw: shipdate,
+            raw_bytes: sd_bytes,
+            ..
+        }) = res.columns.get("l_shipdate")
+        else {
+            return Err("missing GPU u16 l_shipdate".into());
+        };
+        let Some(CudaColumn::U8 {
+            raw: discount,
+            raw_bytes: disc_bytes,
+            ..
+        }) = res.columns.get("l_discount")
+        else {
+            return Err("missing GPU u8 l_discount".into());
+        };
+        let Some(CudaColumn::U8 {
+            raw: quantity,
+            raw_bytes: qty_bytes,
+            ..
+        }) = res.columns.get("l_quantity")
+        else {
+            return Err("missing GPU u8 l_quantity".into());
+        };
+        let Some(CudaColumn::U32 {
+            raw: price,
+            raw_bytes: price_bytes,
+            ..
+        }) = res.columns.get("l_extendedprice")
+        else {
+            return Err("missing GPU u32 l_extendedprice".into());
+        };
+
+        if strategy == Strategy::RawFusedScan {
+            let mut out = self
+                .stream
+                .alloc_zeros::<u64>(1)
+                .map_err(|e| format!("alloc scalar failed: {e}"))?;
+            let d_lo = DATE_1994_01_01;
+            let d_hi = DATE_1995_01_01;
+            let disc_lo = 5u8;
+            let disc_hi = 7u8;
+            let qty_hi = 24u8;
+            let f = self.func("fused_tpch_q6");
+            let mut bld = self.stream.launch_builder(f);
+            bld.arg(shipdate)
+                .arg(discount)
+                .arg(quantity)
+                .arg(price)
+                .arg(&d_lo)
+                .arg(&d_hi)
+                .arg(&disc_lo)
+                .arg(&disc_hi)
+                .arg(&qty_hi)
+                .arg(&mut out)
+                .arg(&num_rows);
+            unsafe { bld.launch(Self::grid_for_words(num_rows)) }
+                .map_err(|e| format!("fused_tpch_q6 failed: {e}"))?;
+            let value = self.read_u64_scalar(&out)?;
+            return Ok(ExecutionResult {
+                value,
+                bytes_accessed: *sd_bytes + *disc_bytes + *qty_bytes + *price_bytes,
+                cache_hits: 0,
+                cache_misses: 0,
+            });
+        }
+
+        let use_cache = matches!(strategy, Strategy::BsiWithCache | Strategy::CachedBitmaps);
+        let filter = Filter::and(vec![
+            crate::query::col("l_shipdate")
+                .between(DATE_1994_01_01 as u64, (DATE_1995_01_01 - 1) as u64),
+            crate::query::col("l_discount").between(5, 7),
+            crate::query::col("l_quantity").lt(24),
+        ]);
+        let mut bytes = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mask = self.eval_filter_gpu(
+            res,
+            &filter,
+            true,
+            use_cache,
+            &mut bytes,
+            &mut hits,
+            &mut misses,
+        )?;
+
+        let mut out = self
+            .stream
+            .alloc_zeros::<u64>(1)
+            .map_err(|e| format!("alloc scalar failed: {e}"))?;
+        let f = self.func("masked_sum_mul_u32_u8");
+        let mut bld = self.stream.launch_builder(f);
+        bld.arg(price)
+            .arg(discount)
+            .arg(mask.as_ref())
+            .arg(&mut out)
+            .arg(&num_rows);
+        unsafe { bld.launch(Self::grid_for_words(num_rows)) }
+            .map_err(|e| format!("masked_sum_mul_u32_u8 failed: {e}"))?;
+        let value = self.read_u64_scalar(&out)?;
+        bytes += res.num_words * 8 + *price_bytes + *disc_bytes;
+
+        Ok(ExecutionResult {
+            value,
+            bytes_accessed: bytes,
+            cache_hits: hits,
+            cache_misses: misses,
+        })
+    }
+
+    fn execute_tpch_q1(
+        &mut self,
+        res: &Self::Resident,
+        strategy: Strategy,
+    ) -> Result<TpchQ1Result, String> {
+        let num_rows = res.num_rows;
+        let Some(CudaColumn::U16 { raw: shipdate, .. }) = res.columns.get("l_shipdate") else {
+            return Err("missing GPU u16 l_shipdate".into());
+        };
+        let Some(CudaColumn::U8 { raw: quantity, .. }) = res.columns.get("l_quantity") else {
+            return Err("missing GPU u8 l_quantity".into());
+        };
+        let Some(CudaColumn::U32 { raw: price, .. }) = res.columns.get("l_extendedprice") else {
+            return Err("missing GPU u32 l_extendedprice".into());
+        };
+        let Some(CudaColumn::U8 { raw: discount, .. }) = res.columns.get("l_discount") else {
+            return Err("missing GPU u8 l_discount".into());
+        };
+        let Some(CudaColumn::U8 { raw: tax, .. }) = res.columns.get("l_tax") else {
+            return Err("missing GPU u8 l_tax".into());
+        };
+        let Some(CudaColumn::U8 {
+            raw: returnflag, ..
+        }) = res.columns.get("l_returnflag")
+        else {
+            return Err("missing GPU u8 l_returnflag".into());
+        };
+        let Some(CudaColumn::U8 {
+            raw: linestatus, ..
+        }) = res.columns.get("l_linestatus")
+        else {
+            return Err("missing GPU u8 l_linestatus".into());
+        };
+
+        let mut out_groups = self
+            .stream
+            .alloc_zeros::<u64>(36)
+            .map_err(|e| format!("alloc q1 groups failed: {e}"))?;
+
+        if strategy == Strategy::RawFusedScan {
+            let max_d = DATE_1998_09_02;
+            let f = self.func("fused_tpch_q1");
+            let mut bld = self.stream.launch_builder(f);
+            bld.arg(shipdate)
+                .arg(quantity)
+                .arg(price)
+                .arg(discount)
+                .arg(tax)
+                .arg(returnflag)
+                .arg(linestatus)
+                .arg(&max_d)
+                .arg(&mut out_groups)
+                .arg(&num_rows);
+            unsafe { bld.launch(Self::grid_for_words(num_rows)) }
+                .map_err(|e| format!("fused_tpch_q1 failed: {e}"))?;
+        } else {
+            let use_cache = matches!(strategy, Strategy::BsiWithCache | Strategy::CachedBitmaps);
+            let filter = crate::query::col("l_shipdate").lte(DATE_1998_09_02 as u64);
+            let mut bytes = 0usize;
+            let mut hits = 0u64;
+            let mut misses = 0u64;
+            let mask = self.eval_filter_gpu(
+                res,
+                &filter,
+                true,
+                use_cache,
+                &mut bytes,
+                &mut hits,
+                &mut misses,
+            )?;
+            let f = self.func("masked_tpch_q1");
+            let mut bld = self.stream.launch_builder(f);
+            bld.arg(mask.as_ref())
+                .arg(quantity)
+                .arg(price)
+                .arg(discount)
+                .arg(tax)
+                .arg(returnflag)
+                .arg(linestatus)
+                .arg(&mut out_groups)
+                .arg(&num_rows);
+            unsafe { bld.launch(Self::grid_for_words(num_rows)) }
+                .map_err(|e| format!("masked_tpch_q1 failed: {e}"))?;
+        }
+
+        let host = self
+            .stream
+            .clone_dtoh(&out_groups)
+            .map_err(|e| format!("clone_dtoh q1 groups failed: {e}"))?;
+
+        let mut groups = Vec::new();
+        for rf in 0..3u8 {
+            for ls in 0..2u8 {
+                let base = ((rf as usize) * 2 + (ls as usize)) * 6;
+                if host[base] > 0 {
+                    groups.push(TpchQ1Group {
+                        returnflag: rf,
+                        linestatus: ls,
+                        count_order: host[base],
+                        sum_qty: host[base + 1],
+                        sum_base_price_cents: host[base + 2],
+                        sum_disc_price_e4: host[base + 3],
+                        sum_charge_e6: host[base + 4],
+                        sum_disc_pct: host[base + 5],
+                    });
+                }
+            }
+        }
+        Ok(TpchQ1Result { groups })
     }
 }

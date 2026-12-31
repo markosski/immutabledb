@@ -79,6 +79,59 @@ impl BitSlicedIndex {
         }
     }
 
+    pub fn from_u16(values: &[u16], bit_width: usize) -> Self {
+        assert!(bit_width <= 16);
+        let num_rows = values.len();
+        let num_words = Bitmap::word_count_for(num_rows);
+        let mut raw_slices: Vec<AlignedVec<u64>> = (0..bit_width)
+            .map(|_| AlignedVec::new_zeroed(num_words))
+            .collect();
+
+        let chunk_words = 4096;
+        let num_chunks = num_words.div_ceil(chunk_words);
+        let chunk_results: Vec<Vec<Vec<u64>>> = (0..num_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let w_start = c * chunk_words;
+                let w_end = (w_start + chunk_words).min(num_words);
+                let len = w_end - w_start;
+                let mut local = vec![vec![0u64; len]; bit_width];
+                for (offset, w) in (w_start..w_end).enumerate() {
+                    let row_start = w * 64;
+                    let row_end = (row_start + 64).min(num_rows);
+                    for r in row_start..row_end {
+                        let v = values[r] as u64;
+                        let bit_pos = 1u64 << (r - row_start);
+                        for k in 0..bit_width {
+                            if (v >> k) & 1 != 0 {
+                                local[k][offset] |= bit_pos;
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+
+        for (c, local) in chunk_results.into_iter().enumerate() {
+            let w_start = c * chunk_words;
+            for k in 0..bit_width {
+                let dst = &mut raw_slices[k][w_start..w_start + local[k].len()];
+                dst.copy_from_slice(&local[k]);
+            }
+        }
+
+        let slices = raw_slices
+            .into_iter()
+            .map(|w| Bitmap::from_words(num_rows, w))
+            .collect();
+        Self {
+            num_rows,
+            bit_width,
+            slices,
+        }
+    }
+
     pub fn from_u32(values: &[u32], bit_width: usize) -> Self {
         assert!(bit_width <= 32);
         let num_rows = values.len();

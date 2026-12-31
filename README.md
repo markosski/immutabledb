@@ -58,3 +58,18 @@ uv run --with duckdb python3 scripts/bench_duckdb.py customers_100m.csv --iters 
 ```
 
 Both `immutabledb-bench` and `scripts/bench_duckdb.py` report data load time separately and time **only** in-memory / VRAM-resident query execution (cold, warm p50, warm p99).
+
+### 4. Official TPC-H Benchmarks (Q6 & Q1)
+
+Generate official TPC-H `lineitem` data via DuckDB (`--sf 10` ≈ 60M rows, `--sf 20` ≈ 120M rows) and benchmark DuckDB:
+
+```bash
+uv run --with duckdb --with numpy python3 scripts/bench_tpch.py --sf 10 --export lineitem_sf10.bin --iters 20
+```
+
+Run `immutabledb-tpch` on the exact same dataset (verifying bit-exact CUDA vs CPU results):
+
+```bash
+cargo run --release --features cuda --bin immutabledb-tpch -- \
+  --input lineitem_sf10.bin --iters 20 --backend both
+```

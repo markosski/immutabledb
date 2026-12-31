@@ -396,3 +396,146 @@ extern "C" __global__ void bsi_sum_masked(
     }
     block_reduce_atomic_add(local, out_sum);
 }
+
+
+// ---------------------------------------------------------------------------
+// 6. TPC-H Q6 & Q1 kernels (cross-column arithmetic & low-cardinality GROUP BY)
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void fused_tpch_q6(
+    const unsigned short* __restrict__ shipdate,
+    const uint8_t* __restrict__ discount,
+    const uint8_t* __restrict__ quantity,
+    const uint32_t* __restrict__ extendedprice,
+    unsigned short date_lo,
+    unsigned short date_hi_excl,
+    uint8_t disc_lo,
+    uint8_t disc_hi,
+    uint8_t qty_hi_excl,
+    unsigned long long* __restrict__ out_revenue,
+    size_t num_rows
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    unsigned long long local = 0ULL;
+    for (size_t r = idx; r < num_rows; r += stride) {
+        unsigned short d = shipdate[r];
+        uint8_t disc = discount[r];
+        uint8_t qty = quantity[r];
+        if (d >= date_lo && d < date_hi_excl && disc >= disc_lo && disc <= disc_hi && qty < qty_hi_excl) {
+            local += (unsigned long long)extendedprice[r] * (unsigned long long)disc;
+        }
+    }
+    block_reduce_atomic_add(local, out_revenue);
+}
+
+extern "C" __global__ void masked_sum_mul_u32_u8(
+    const uint32_t* __restrict__ a,
+    const uint8_t* __restrict__ b,
+    const uint64_t* __restrict__ mask,
+    unsigned long long* __restrict__ out_sum,
+    size_t num_rows
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    unsigned long long local = 0ULL;
+    for (size_t r = idx; r < num_rows; r += stride) {
+        if ((mask[r >> 6] >> (r & 63)) & 1ULL) {
+            local += (unsigned long long)a[r] * (unsigned long long)b[r];
+        }
+    }
+    block_reduce_atomic_add(local, out_sum);
+}
+
+// 6 groups (returnflag 0..2 * 2 + linestatus 0..1) x 6 u64 accumulators = 36 u64s
+// Layout per group g: [count, sum_qty, sum_base, sum_disc_price, sum_charge, sum_disc_pct]
+extern "C" __global__ void fused_tpch_q1(
+    const unsigned short* __restrict__ shipdate,
+    const uint8_t* __restrict__ quantity,
+    const uint32_t* __restrict__ extendedprice,
+    const uint8_t* __restrict__ discount,
+    const uint8_t* __restrict__ tax,
+    const uint8_t* __restrict__ returnflag,
+    const uint8_t* __restrict__ linestatus,
+    unsigned short max_shipdate,
+    unsigned long long* __restrict__ out_groups,
+    size_t num_rows
+) {
+    __shared__ unsigned long long s_acc[36];
+    if (threadIdx.x < 36) {
+        s_acc[threadIdx.x] = 0ULL;
+    }
+    __syncthreads();
+
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t r = idx; r < num_rows; r += stride) {
+        if (shipdate[r] <= max_shipdate) {
+            int g = (int)returnflag[r] * 2 + (int)linestatus[r];
+            unsigned long long qty = (unsigned long long)quantity[r];
+            unsigned long long price = (unsigned long long)extendedprice[r];
+            unsigned long long disc = (unsigned long long)discount[r];
+            unsigned long long tx = (unsigned long long)tax[r];
+            unsigned long long disc_price = price * (100ULL - disc);
+            unsigned long long charge = disc_price * (100ULL + tx);
+
+            int base = g * 6;
+            atomicAdd(&s_acc[base + 0], 1ULL);
+            atomicAdd(&s_acc[base + 1], qty);
+            atomicAdd(&s_acc[base + 2], price);
+            atomicAdd(&s_acc[base + 3], disc_price);
+            atomicAdd(&s_acc[base + 4], charge);
+            atomicAdd(&s_acc[base + 5], disc);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 36 && s_acc[threadIdx.x] != 0ULL) {
+        atomicAdd(&out_groups[threadIdx.x], s_acc[threadIdx.x]);
+    }
+}
+
+extern "C" __global__ void masked_tpch_q1(
+    const uint64_t* __restrict__ mask,
+    const uint8_t* __restrict__ quantity,
+    const uint32_t* __restrict__ extendedprice,
+    const uint8_t* __restrict__ discount,
+    const uint8_t* __restrict__ tax,
+    const uint8_t* __restrict__ returnflag,
+    const uint8_t* __restrict__ linestatus,
+    unsigned long long* __restrict__ out_groups,
+    size_t num_rows
+) {
+    __shared__ unsigned long long s_acc[36];
+    if (threadIdx.x < 36) {
+        s_acc[threadIdx.x] = 0ULL;
+    }
+    __syncthreads();
+
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t r = idx; r < num_rows; r += stride) {
+        if ((mask[r >> 6] >> (r & 63)) & 1ULL) {
+            int g = (int)returnflag[r] * 2 + (int)linestatus[r];
+            unsigned long long qty = (unsigned long long)quantity[r];
+            unsigned long long price = (unsigned long long)extendedprice[r];
+            unsigned long long disc = (unsigned long long)discount[r];
+            unsigned long long tx = (unsigned long long)tax[r];
+            unsigned long long disc_price = price * (100ULL - disc);
+            unsigned long long charge = disc_price * (100ULL + tx);
+
+            int base = g * 6;
+            atomicAdd(&s_acc[base + 0], 1ULL);
+            atomicAdd(&s_acc[base + 1], qty);
+            atomicAdd(&s_acc[base + 2], price);
+            atomicAdd(&s_acc[base + 3], disc_price);
+            atomicAdd(&s_acc[base + 4], charge);
+            atomicAdd(&s_acc[base + 5], disc);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 36 && s_acc[threadIdx.x] != 0ULL) {
+        atomicAdd(&out_groups[threadIdx.x], s_acc[threadIdx.x]);
+    }
+}

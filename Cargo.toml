@@ -18,3 +18,7 @@ serde_json = "1"
 [[bin]]
 name = "immutabledb-bench"
 path = "src/bin/bench.rs"
+
+[[bin]]
+name = "immutabledb-tpch"
+path = "src/bin/tpch.rs"

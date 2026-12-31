@@ -1,5 +1,6 @@
 /target
 *.seg
+*.bin
 *.csv
 *.parquet
 .DS_Store

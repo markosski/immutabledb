@@ -3,6 +3,7 @@ use crate::bitmap::{AlignedVec, Bitmap};
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
+use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -64,6 +65,261 @@ impl ExecutionBackend for CpuBackend {
             Strategy::BsiWithCache => self.execute_bsi_with_cache(seg, query),
         }
     }
+
+    fn execute_tpch_q6(
+        &mut self,
+        resident: &Self::Resident,
+        strategy: Strategy,
+    ) -> Result<ExecutionResult, String> {
+        let seg = &resident.segment;
+        let shipdate = match seg.column("l_shipdate") {
+            Some(ColumnData::U16 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u16 l_shipdate".into()),
+        };
+        let discount = match seg.column("l_discount") {
+            Some(ColumnData::U8 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u8 l_discount".into()),
+        };
+        let quantity = match seg.column("l_quantity") {
+            Some(ColumnData::U8 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u8 l_quantity".into()),
+        };
+        let price = match seg.column("l_extendedprice") {
+            Some(ColumnData::U32 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u32 l_extendedprice".into()),
+        };
+
+        let raw_bytes =
+            shipdate.len() * 2 + discount.len() + quantity.len() + price.len() * 4;
+
+        if strategy == Strategy::RawFusedScan {
+            let chunk = 65_536;
+            let value: u64 = (0..seg.num_rows.div_ceil(chunk))
+                .into_par_iter()
+                .map(|c| {
+                    let s = c * chunk;
+                    let e = (s + chunk).min(seg.num_rows);
+                    let mut acc = 0u64;
+                    for r in s..e {
+                        let d = shipdate[r];
+                        let disc = discount[r];
+                        let qty = quantity[r];
+                        if d >= DATE_1994_01_01
+                            && d < DATE_1995_01_01
+                            && (5..=7).contains(&disc)
+                            && qty < 24
+                        {
+                            acc += price[r] as u64 * disc as u64;
+                        }
+                    }
+                    acc
+                })
+                .sum();
+            return Ok(ExecutionResult {
+                value,
+                bytes_accessed: raw_bytes,
+                cache_hits: 0,
+                cache_misses: 0,
+            });
+        }
+
+        let filter = Filter::and(vec![
+            crate::query::col("l_shipdate")
+                .between(DATE_1994_01_01 as u64, (DATE_1995_01_01 - 1) as u64),
+            crate::query::col("l_discount").between(5, 7),
+            crate::query::col("l_quantity").lt(24),
+        ]);
+        let mut bytes = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mask = match strategy {
+            Strategy::Bsi => Arc::new(eval_filter_bsi(seg, &filter, &mut bytes)?),
+            Strategy::BsiWithCache => {
+                self.eval_filter_bitmap(seg, &filter, true, &mut bytes, &mut hits, &mut misses)?
+            }
+            _ => {
+                self.eval_filter_bitmap(seg, &filter, false, &mut bytes, &mut hits, &mut misses)?
+            }
+        };
+
+        let m_words = mask.words();
+        bytes += mask.byte_len() + price.len() * 4 + discount.len();
+        let value: u64 = m_words
+            .par_iter()
+            .enumerate()
+            .map(|(w, &word)| {
+                let mut m = word;
+                let base = w * 64;
+                let mut acc = 0u64;
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let r = base + tz;
+                    acc += price[r] as u64 * discount[r] as u64;
+                    m &= m - 1;
+                }
+                acc
+            })
+            .sum();
+
+        Ok(ExecutionResult {
+            value,
+            bytes_accessed: bytes,
+            cache_hits: hits,
+            cache_misses: misses,
+        })
+    }
+
+    fn execute_tpch_q1(
+        &mut self,
+        resident: &Self::Resident,
+        strategy: Strategy,
+    ) -> Result<TpchQ1Result, String> {
+        let seg = &resident.segment;
+        let shipdate = match seg.column("l_shipdate") {
+            Some(ColumnData::U16 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u16 l_shipdate".into()),
+        };
+        let quantity = match seg.column("l_quantity") {
+            Some(ColumnData::U8 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u8 l_quantity".into()),
+        };
+        let price = match seg.column("l_extendedprice") {
+            Some(ColumnData::U32 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u32 l_extendedprice".into()),
+        };
+        let discount = match seg.column("l_discount") {
+            Some(ColumnData::U8 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u8 l_discount".into()),
+        };
+        let tax = match seg.column("l_tax") {
+            Some(ColumnData::U8 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u8 l_tax".into()),
+        };
+        let returnflag = match seg.column("l_returnflag") {
+            Some(ColumnData::U8 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u8 l_returnflag".into()),
+        };
+        let linestatus = match seg.column("l_linestatus") {
+            Some(ColumnData::U8 { raw, .. }) => raw.as_slice(),
+            _ => return Err("missing u8 l_linestatus".into()),
+        };
+
+        let merge_acc = |mut a: [[u64; 6]; 6], b: [[u64; 6]; 6]| -> [[u64; 6]; 6] {
+            for g in 0..6 {
+                for j in 0..6 {
+                    a[g][j] += b[g][j];
+                }
+            }
+            a
+        };
+
+        let totals = if strategy == Strategy::RawFusedScan {
+            let chunk = 65_536;
+            (0..seg.num_rows.div_ceil(chunk))
+                .into_par_iter()
+                .map(|c| {
+                    let mut local = [[0u64; 6]; 6];
+                    let s = c * chunk;
+                    let e = (s + chunk).min(seg.num_rows);
+                    for r in s..e {
+                        if shipdate[r] <= DATE_1998_09_02 {
+                            let g = (returnflag[r] as usize) * 2 + (linestatus[r] as usize);
+                            let qty = quantity[r] as u64;
+                            let p = price[r] as u64;
+                            let d = discount[r] as u64;
+                            let t = tax[r] as u64;
+                            let dp = p * (100 - d);
+                            let ch = dp * (100 + t);
+                            local[g][0] += 1;
+                            local[g][1] += qty;
+                            local[g][2] += p;
+                            local[g][3] += dp;
+                            local[g][4] += ch;
+                            local[g][5] += d;
+                        }
+                    }
+                    local
+                })
+                .reduce(|| [[0u64; 6]; 6], merge_acc)
+        } else {
+            let filter = crate::query::col("l_shipdate").lte(DATE_1998_09_02 as u64);
+            let mut bytes = 0usize;
+            let mut hits = 0u64;
+            let mut misses = 0u64;
+            let mask = match strategy {
+                Strategy::Bsi => Arc::new(eval_filter_bsi(seg, &filter, &mut bytes)?),
+                Strategy::BsiWithCache => self.eval_filter_bitmap(
+                    seg,
+                    &filter,
+                    true,
+                    &mut bytes,
+                    &mut hits,
+                    &mut misses,
+                )?,
+                _ => self.eval_filter_bitmap(
+                    seg,
+                    &filter,
+                    false,
+                    &mut bytes,
+                    &mut hits,
+                    &mut misses,
+                )?,
+            };
+            let m_words = mask.words();
+            let chunk_w = 1024;
+            (0..m_words.len().div_ceil(chunk_w))
+                .into_par_iter()
+                .map(|c| {
+                    let mut local = [[0u64; 6]; 6];
+                    let ws = c * chunk_w;
+                    let we = (ws + chunk_w).min(m_words.len());
+                    for w in ws..we {
+                        let mut m = m_words[w];
+                        let base = w * 64;
+                        while m != 0 {
+                            let tz = m.trailing_zeros() as usize;
+                            let r = base + tz;
+                            let g = (returnflag[r] as usize) * 2 + (linestatus[r] as usize);
+                            let qty = quantity[r] as u64;
+                            let p = price[r] as u64;
+                            let d = discount[r] as u64;
+                            let t = tax[r] as u64;
+                            let dp = p * (100 - d);
+                            let ch = dp * (100 + t);
+                            local[g][0] += 1;
+                            local[g][1] += qty;
+                            local[g][2] += p;
+                            local[g][3] += dp;
+                            local[g][4] += ch;
+                            local[g][5] += d;
+                            m &= m - 1;
+                        }
+                    }
+                    local
+                })
+                .reduce(|| [[0u64; 6]; 6], merge_acc)
+        };
+
+        let mut groups = Vec::new();
+        for rf in 0..3u8 {
+            for ls in 0..2u8 {
+                let g = (rf as usize) * 2 + (ls as usize);
+                if totals[g][0] > 0 {
+                    groups.push(TpchQ1Group {
+                        returnflag: rf,
+                        linestatus: ls,
+                        count_order: totals[g][0],
+                        sum_qty: totals[g][1],
+                        sum_base_price_cents: totals[g][2],
+                        sum_disc_price_e4: totals[g][3],
+                        sum_charge_e6: totals[g][4],
+                        sum_disc_pct: totals[g][5],
+                    });
+                }
+            }
+        }
+        Ok(TpchQ1Result { groups })
+    }
 }
 
 #[inline]
@@ -107,6 +363,16 @@ fn eval_pred_word_raw(seg: &Segment, pred: &Predicate, w: usize) -> u64 {
             high,
         } => match seg.column(column) {
             Some(ColumnData::U8 { raw, .. }) => {
+                let mut mask = 0u64;
+                let slice = &raw[row_start..row_end];
+                for (bit, &v) in slice.iter().enumerate() {
+                    if eval_int_op(v as u64, *op, *value, *high) {
+                        mask |= 1u64 << bit;
+                    }
+                }
+                mask
+            }
+            Some(ColumnData::U16 { raw, .. }) => {
                 let mut mask = 0u64;
                 let slice = &raw[row_start..row_end];
                 for (bit, &v) in slice.iter().enumerate() {
@@ -234,6 +500,9 @@ fn execute_raw_fused(seg: &Segment, query: &Query) -> Result<ExecutionResult, St
                         (0..num_words).map(eval_w).sum()
                     }
                 }
+                ColumnData::U16 { .. } => {
+                    return Err(format!("u16 SUM not implemented in raw-fused: {col_name}"))
+                }
                 ColumnData::Bool { .. } => {
                     return Err(format!("cannot SUM bool column: {col_name}"))
                 }
@@ -311,6 +580,9 @@ fn masked_sum_raw(seg: &Segment, col_name: &str, mask: &Bitmap) -> Result<(u64, 
             } else {
                 m_words.iter().enumerate().map(eval_w).sum()
             }
+        }
+        ColumnData::U16 { .. } => {
+            return Err(format!("u16 SUM not implemented in masked_sum_raw: {col_name}"))
         }
         ColumnData::Bool { .. } => return Err(format!("cannot SUM bool column: {col_name}")),
     };
@@ -493,6 +765,9 @@ impl CpuBackend {
                         } else {
                             (0..num_words).map(eval_w).sum()
                         }
+                    }
+                    ColumnData::U16 { .. } => {
+                        return Err(format!("u16 SUM not implemented in fused-persist: {col_name}"))
                     }
                     ColumnData::Bool { .. } => {
                         return Err(format!("cannot SUM bool column: {col_name}"))
@@ -783,6 +1058,7 @@ fn eval_pred_bsi(seg: &Segment, pred: &Predicate) -> Result<(Bitmap, usize), Str
         } => {
             let bsi = match seg.column(column) {
                 Some(ColumnData::U8 { bsi: Some(b), .. })
+                | Some(ColumnData::U16 { bsi: Some(b), .. })
                 | Some(ColumnData::U32 { bsi: Some(b), .. }) => b,
                 _ => return Err(format!("missing BSI for column: {column}")),
             };
@@ -837,9 +1113,9 @@ fn eval_filter_bsi(
 
 fn masked_sum_bsi(seg: &Segment, col_name: &str, mask: &Bitmap) -> Result<(u64, usize), String> {
     let bsi = match seg.column(col_name) {
-        Some(ColumnData::U8 { bsi: Some(b), .. }) | Some(ColumnData::U32 { bsi: Some(b), .. }) => {
-            b
-        }
+        Some(ColumnData::U8 { bsi: Some(b), .. })
+        | Some(ColumnData::U16 { bsi: Some(b), .. })
+        | Some(ColumnData::U32 { bsi: Some(b), .. }) => b,
         _ => return Err(format!("missing BSI for sum column: {col_name}")),
     };
     let sum = bsi.sum_masked(mask);

@@ -20,6 +20,7 @@ Initial design discussion was captured here: https://chatgpt.com/share/6b36830c-
 | [ADR-0004](docs/adr/0004-execution-model-query-interface-and-persistence.md) | Execution Model, Query Interface, and Phase 1 Persistence | Accepted |
 | [ADR-0005](docs/adr/0005-predicate-bitmap-cache-layout-and-benchmarks.md) | Predicate Bitmap Caching, Project Layout, and Benchmark Matrix | Accepted |
 | [ADR-0006](docs/adr/0006-bsi-plus-predicate-cache-as-primary-gpu-strategy.md) | Adopt BSI + Predicate Bitmap Cache as Primary GPU Execution Strategy | Accepted |
+| [ADR-0007](docs/adr/0007-tpch-validation-and-hybrid-bsi-raw-execution.md) | TPC-H Validation and Hybrid BSI + Raw Expression Execution | Accepted |
 
 ## Benchmarks
 

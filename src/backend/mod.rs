@@ -5,6 +5,7 @@ pub mod cuda;
 use crate::cache::CacheStats;
 use crate::query::Query;
 use crate::segment::Segment;
+use crate::tpch::TpchQ1Result;
 use std::fmt;
 use std::sync::Arc;
 
@@ -66,6 +67,18 @@ pub trait ExecutionBackend {
         query: &Query,
         strategy: Strategy,
     ) -> Result<ExecutionResult, String>;
+
+    fn execute_tpch_q6(
+        &mut self,
+        resident: &Self::Resident,
+        strategy: Strategy,
+    ) -> Result<ExecutionResult, String>;
+
+    fn execute_tpch_q1(
+        &mut self,
+        resident: &Self::Resident,
+        strategy: Strategy,
+    ) -> Result<TpchQ1Result, String>;
 
     fn clear_cache(&mut self);
 
