@@ -1,1 +1,60 @@
 # immutabledb
+
+Experimental GPU-native analytical query engine built around **immutable data segments**, Bit-Sliced Indexes (BSIs), and predicate bitmap caching.
+
+See [DESIGN.md](DESIGN.md) for the architecture overview and Architecture Decision Records ([docs/adr/](docs/adr/)).
+
+## Prerequisites
+
+- Rust toolchain (`rustc` / `cargo`)
+- **For CUDA benchmarks:** NVIDIA CUDA toolkit (for `cudarc` / NVRTC) on a CUDA-capable GPU
+- **For DuckDB baseline:** [`uv`](https://docs.astral.sh/uv/) (or Python 3 with `duckdb` installed)
+
+## Running Tests
+
+```bash
+cargo test
+```
+
+## Benchmarking
+
+### 1. CPU-Only (macOS / Linux)
+
+```bash
+cargo run --release --bin immutabledb-bench -- --rows 10000000 --iters 10 --backend cpu
+```
+
+### 2. CUDA + CPU Bit-Exact Verification & Shootout (Linux / NVIDIA GPU)
+
+Quick 10M-row sanity check (verifies CUDA matches CPU bit-for-bit across all queries and strategies):
+
+```bash
+cargo run --release --features cuda --bin immutabledb-bench -- \
+  --rows 10000000 --iters 10 --backend both
+```
+
+Full 100M-row benchmark (saves compiled binary segment for fast reruns and exports CSV for DuckDB):
+
+```bash
+cargo run --release --features cuda --bin immutabledb-bench -- \
+  --rows 100000000 --iters 20 --backend both \
+  --save-segment customers_100m.seg \
+  --export-csv customers_100m.csv
+```
+
+Subsequent runs can reload the prebuilt segment directly:
+
+```bash
+cargo run --release --features cuda --bin immutabledb-bench -- \
+  --load-segment customers_100m.seg --iters 20 --backend cuda
+```
+
+> **VRAM note:** On 100M rows with all indexes enabled (`raw + BSI + state_eq`), segment VRAM footprint is ~1.55 GB plus the predicate bitmap cache (`--cache-mb`, default `1024`), fitting comfortably in an 8 GB GPU.
+
+### 3. DuckDB Baseline (Same Dataset)
+
+```bash
+uv run --with duckdb python3 scripts/bench_duckdb.py customers_100m.csv --iters 20
+```
+
+Both `immutabledb-bench` and `scripts/bench_duckdb.py` report data load time separately and time **only** in-memory / VRAM-resident query execution (cold, warm p50, warm p99).
