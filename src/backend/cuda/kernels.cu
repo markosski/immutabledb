@@ -1,4 +1,6 @@
-#include <stdint.h>
+typedef unsigned char uint8_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
 
 // CompareOp discriminants matching Rust `CompareOp`:
 // 0=Eq, 1=Ne, 2=Lt, 3=LtEq, 4=Gt, 5=GtEq, 6=Between
