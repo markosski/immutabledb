@@ -3,7 +3,7 @@ use crate::bitmap::Bitmap;
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
-use cudarc::driver::{CudaDevice, CudaSlice, DevicePtr, DevicePtrMut, LaunchAsync, LaunchConfig};
+use cudarc::driver::{CudaDevice, CudaSlice, DevicePtrMut, LaunchAsync, LaunchConfig};
 use cudarc::nvrtc::compile_ptx;
 use std::collections::BTreeMap;
 use std::sync::Arc;
