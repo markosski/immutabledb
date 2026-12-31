@@ -36,9 +36,22 @@ struct Args {
     /// Optional semicolon-separated SQL statements to execute non-interactively and exit.
     #[arg(short = 'e', long)]
     exec: Option<String>,
+
+    /// Number of warm benchmark iterations to run for each SELECT / EXECUTE query (1 = single run).
+    #[arg(long, default_value_t = 1)]
+    iters: usize,
 }
 
-fn run_statement(catalog: &mut Catalog, sql: &str) {
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize) {
+    let t_cold = std::time::Instant::now();
     match catalog.execute_sql(sql, Strategy::BsiWithCache) {
         Ok(CatalogResponse::CreatedTable {
             name,
@@ -93,9 +106,10 @@ fn run_statement(catalog: &mut Catalog, sql: &str) {
             );
         }
         Ok(CatalogResponse::Query(res)) => {
+            let cold_wall_ms = t_cold.elapsed().as_secs_f64() * 1e3;
             print!("{}", res.format_table());
             println!(
-                "({} rows | {} | manifest=v{} | pruned={}/{} | gpu={} cpu={} | hits={} misses={} | jit_compiled={} | {:.3} ms)\n",
+                "({} rows | {} | manifest=v{} | pruned={}/{} | gpu={} cpu={} | hits={} misses={} | jit_compiled={} | {:.3} ms)",
                 res.rows.len(),
                 res.tier,
                 res.manifest_version,
@@ -108,6 +122,43 @@ fn run_statement(catalog: &mut Catalog, sql: &str) {
                 res.jit_compiled,
                 res.exec_ms
             );
+            if iters > 1 {
+                let mut warm_wall = Vec::with_capacity(iters);
+                let mut last_hits = res.cache_hits;
+                let mut last_misses = res.cache_misses;
+                let mut last_gpu = res.gpu_segments;
+                let mut last_cpu = res.cpu_segments;
+                for _ in 0..iters {
+                    let t0 = std::time::Instant::now();
+                    match catalog.execute_sql(sql, Strategy::BsiWithCache) {
+                        Ok(CatalogResponse::Query(r)) => {
+                            let dt = t0.elapsed().as_secs_f64() * 1e3;
+                            debug_assert_eq!(r.rows, res.rows, "warm query result mismatch");
+                            warm_wall.push(dt);
+                            last_hits = r.cache_hits;
+                            last_misses = r.cache_misses;
+                            last_gpu = r.gpu_segments;
+                            last_cpu = r.cpu_segments;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("Error during warm iteration: {e}\n");
+                            return;
+                        }
+                    }
+                }
+                warm_wall.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let min_ms = warm_wall.first().copied().unwrap_or(0.0);
+                let p50 = percentile(&warm_wall, 0.50);
+                let p95 = percentile(&warm_wall, 0.95);
+                let p99 = percentile(&warm_wall, 0.99);
+                println!(
+                    "  [bench {} warm iters] cold={:.3} ms | min={:.3} ms | p50={:.3} ms | p95={:.3} ms | p99={:.3} ms | gpu={} cpu={} | warm_hits={} warm_misses={}\n",
+                    iters, cold_wall_ms, min_ms, p50, p95, p99, last_gpu, last_cpu, last_hits, last_misses
+                );
+            } else {
+                println!();
+            }
         }
         Ok(CatalogResponse::Staged {
             table,
@@ -158,7 +209,7 @@ fn strip_sql_line_comments(stmt: &str) -> String {
         .to_string()
 }
 
-fn run_script(catalog: &mut Catalog, script: &str, echo: bool) {
+fn run_script(catalog: &mut Catalog, script: &str, echo: bool, iters: usize) {
     for stmt in script.split(';') {
         let s = strip_sql_line_comments(stmt);
         if s.is_empty() {
@@ -167,7 +218,7 @@ fn run_script(catalog: &mut Catalog, script: &str, echo: bool) {
         if echo {
             println!("> {s};");
         }
-        run_statement(catalog, &s);
+        run_statement(catalog, &s, iters);
     }
 }
 
@@ -204,17 +255,19 @@ fn main() -> Result<(), String> {
         None => Catalog::new(config),
     };
 
+    let iters = args.iters.max(1);
+
     if let Some(path) = &args.file {
         let contents =
             fs::read_to_string(path).map_err(|e| format!("failed to read {:?}: {e}", path))?;
-        run_script(&mut catalog, &contents, true);
+        run_script(&mut catalog, &contents, true, iters);
         if args.exec.is_none() {
             return Ok(());
         }
     }
 
     if let Some(script) = &args.exec {
-        run_script(&mut catalog, script, true);
+        run_script(&mut catalog, script, true, iters);
         return Ok(());
     }
 
@@ -252,7 +305,7 @@ fn main() -> Result<(), String> {
         buf.push_str(trimmed);
         buf.push(' ');
         if trimmed.ends_with(';') {
-            run_script(&mut catalog, &buf, false);
+            run_script(&mut catalog, &buf, false, iters);
             buf.clear();
         }
     }

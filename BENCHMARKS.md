@@ -113,11 +113,11 @@ cargo run --release --bin immutabledb-sql -- \
   --data-dir ./tpch_db_cpu --cpu-only -f ./tpch_sf10/tpch_load_and_bench.sql
 ```
 
-On subsequent runs, reload the compiled segments directly without re-parsing the CSV:
+On subsequent runs, reload the compiled segments directly without re-parsing the CSV and pass `--iters 20` for apples-to-apples SQL cold/p50/p99 benchmarking against DuckDB:
 
 ```bash
 cargo run --release --bin immutabledb-sql -- \
-  --data-dir ./tpch_db_cpu --cpu-only \
+  --data-dir ./tpch_db_cpu --cpu-only --iters 20 \
   -e "SELECT SUM(l_extendedprice * l_discount) FROM lineitem WHERE l_shipdate >= 1461 AND l_shipdate < 1826 AND l_discount BETWEEN 5 AND 7 AND l_quantity < 24;"
 ```
 
