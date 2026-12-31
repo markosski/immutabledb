@@ -19,3 +19,8 @@ Initial design discussion was captured here: https://chatgpt.com/share/6b36830c-
 | [ADR-0003](docs/adr/0003-physical-data-representation-and-index-formats.md) | Physical Data Representation and Index Formats | Accepted |
 | [ADR-0004](docs/adr/0004-execution-model-query-interface-and-persistence.md) | Execution Model, Query Interface, and Phase 1 Persistence | Accepted |
 | [ADR-0005](docs/adr/0005-predicate-bitmap-cache-layout-and-benchmarks.md) | Predicate Bitmap Caching, Project Layout, and Benchmark Matrix | Accepted |
+| [ADR-0006](docs/adr/0006-bsi-plus-predicate-cache-as-primary-gpu-strategy.md) | Adopt BSI + Predicate Bitmap Cache as Primary GPU Execution Strategy | Accepted |
+
+## Benchmarks
+
+See [BENCHMARKS.md](BENCHMARKS.md) for the Phase 1 100M-row RTX 4060 vs. CPU vs. DuckDB 2.0.1 results.

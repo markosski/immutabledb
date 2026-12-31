@@ -567,20 +567,34 @@ impl CudaBackend {
         // If persist_cache is enabled and already in cache, use the warm bitmap path!
         if persist_cache {
             if let Some(cached_u8) = self.cache.get(&key).cloned() {
-                if let Aggregation::Count = query.agg {
-                    if bool_preds[0].1 && bool_preds[1].1 {
-                        let count = self.gpu_and3_popcount(
-                            cached_u8.as_ref(),
-                            b1.as_ref(),
-                            b2.as_ref(),
-                            res.num_words,
-                        )?;
-                        return Ok(Some(ExecutionResult {
-                            value: count,
-                            bytes_accessed: bitmap_bytes * 3,
-                            cache_hits: 3,
-                            cache_misses: 0,
-                        }));
+                if bool_preds[0].1 && bool_preds[1].1 {
+                    match &query.agg {
+                        Aggregation::Count => {
+                            let count = self.gpu_and3_popcount(
+                                cached_u8.as_ref(),
+                                b1.as_ref(),
+                                b2.as_ref(),
+                                res.num_words,
+                            )?;
+                            return Ok(Some(ExecutionResult {
+                                value: count,
+                                bytes_accessed: bitmap_bytes * 3,
+                                cache_hits: 3,
+                                cache_misses: 0,
+                            }));
+                        }
+                        Aggregation::Sum(sum_col_name) => {
+                            let tmp = self.gpu_and(cached_u8.as_ref(), b1.as_ref(), res.num_words)?;
+                            let mask = self.gpu_and(&tmp, b2.as_ref(), res.num_words)?;
+                            let (sum, sum_bytes) =
+                                self.gpu_masked_sum_raw(res, sum_col_name, &mask)?;
+                            return Ok(Some(ExecutionResult {
+                                value: sum,
+                                bytes_accessed: bitmap_bytes * 3 + sum_bytes,
+                                cache_hits: 3,
+                                cache_misses: 0,
+                            }));
+                        }
                     }
                 }
             }
@@ -1119,6 +1133,51 @@ impl ExecutionBackend for CudaBackend {
                 let mut bytes = 0;
                 let mut hits = 0;
                 let mut misses = 0;
+                if let (Some(preds), Aggregation::Count) =
+                    (query.filter.as_conjunction(), &query.agg)
+                {
+                    if preds.len() == 3 {
+                        let b0 = self.resolve_pred_cached(
+                            res,
+                            preds[0],
+                            true,
+                            true,
+                            &mut bytes,
+                            &mut hits,
+                            &mut misses,
+                        )?;
+                        let b1 = self.resolve_pred_cached(
+                            res,
+                            preds[1],
+                            true,
+                            true,
+                            &mut bytes,
+                            &mut hits,
+                            &mut misses,
+                        )?;
+                        let b2 = self.resolve_pred_cached(
+                            res,
+                            preds[2],
+                            true,
+                            true,
+                            &mut bytes,
+                            &mut hits,
+                            &mut misses,
+                        )?;
+                        let value = self.gpu_and3_popcount(
+                            b0.as_ref(),
+                            b1.as_ref(),
+                            b2.as_ref(),
+                            res.num_words,
+                        )?;
+                        return Ok(ExecutionResult {
+                            value,
+                            bytes_accessed: bytes,
+                            cache_hits: hits,
+                            cache_misses: misses,
+                        });
+                    }
+                }
                 let mask = self.eval_filter_gpu(
                     res,
                     &query.filter,
