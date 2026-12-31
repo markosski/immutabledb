@@ -83,9 +83,19 @@ def main():
     parser.add_argument("--sf", type=float, default=1.0, help="TPC-H scale factor (1≈6M, 10≈60M)")
     parser.add_argument("--iters", type=int, default=10)
     parser.add_argument("--export", type=str, default=None, help="Export binary lineitem path")
+    parser.add_argument("--sirius", action="store_true", help="Enable DuckDB Sirius GPU extension")
     args = parser.parse_args()
 
     con = duckdb.connect(":memory:")
+    if args.sirius:
+        print("Installing & loading DuckDB Sirius GPU extension...")
+        con.execute("INSTALL httpfs; LOAD httpfs; SET http_timeout = 900;")
+        con.execute("INSTALL sirius; LOAD sirius;")
+        try:
+            status = con.execute("SELECT * FROM sirius_status()").fetchall()
+            print(f"Sirius status: {status}")
+        except Exception:
+            pass
     t0 = time.perf_counter()
     con.execute("INSTALL tpch; LOAD tpch;")
     con.execute(f"CALL dbgen(sf={args.sf});")

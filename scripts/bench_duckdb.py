@@ -52,9 +52,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("csv_path", help="Path to exported customers CSV")
     parser.add_argument("--iters", type=int, default=10)
+    parser.add_argument("--sirius", action="store_true", help="Enable DuckDB Sirius GPU extension")
     args = parser.parse_args()
 
     con = duckdb.connect(":memory:")
+    if args.sirius:
+        print("Installing & loading DuckDB Sirius GPU extension...")
+        con.execute("INSTALL httpfs; LOAD httpfs; SET http_timeout = 900;")
+        con.execute("INSTALL sirius; LOAD sirius;")
+        try:
+            status = con.execute("SELECT * FROM sirius_status()").fetchall()
+            print(f"Sirius status: {status}")
+        except Exception:
+            pass
     t0 = time.perf_counter()
     con.execute(
         f"""
