@@ -172,3 +172,16 @@ PREPARE weighted AS
 
 EXECUTE weighted(100, 30);
 ```
+
+#### Generating TPC-H CSVs for SQL Benchmarking
+
+Use [scripts/gen_tpch_csv.py](scripts/gen_tpch_csv.py) to generate official TPC-H CSVs (`lineitem.csv`, plus optional `--all-tables` for `orders.csv` & `customer.csv`) and an auto-generated `tpch_load_and_bench.sql` script:
+
+```bash
+# Generate TPC-H SF=1 (~6M rows) or SF=10 (~60M rows) CSVs + SQL script:
+uv run --with duckdb python3 scripts/gen_tpch_csv.py --sf 1 --out-dir ./tpch_sf1
+
+# Load via CREATE TABLE + COPY + OPTIMIZE and run TPC-H Q6 & Q1 SQL:
+cargo run --release --features cuda --bin immutabledb-sql -- \
+  --data-dir ./tpch_db -f ./tpch_sf1/tpch_load_and_bench.sql
+```

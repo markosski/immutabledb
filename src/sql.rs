@@ -289,17 +289,8 @@ pub fn parse_sql(sql: &str, schema: &TableSchema) -> Result<ParsedSql, String> {
     }
 
     // Handle `PREPARE <name> AS <select_sql>` directly for clean raw inner SQL preservation.
-    if upper.starts_with("PREPARE ") {
-        let rest = trimmed[8..].trim();
-        let as_pos = rest
-            .to_ascii_uppercase()
-            .find(" AS ")
-            .ok_or_else(|| "expected syntax: PREPARE <name> AS <SELECT ...>".to_string())?;
-        let name = rest[..as_pos].trim().to_string();
-        let inner_sql = rest[as_pos + 4..].trim().to_string();
-        if name.is_empty() || inner_sql.is_empty() {
-            return Err("invalid PREPARE syntax".into());
-        }
+    if upper.starts_with("PREPARE ") || upper.starts_with("PREPARE\n") {
+        let (name, inner_sql) = split_prepare_clause(trimmed)?;
         return Ok(ParsedSql::Prepare { name, inner_sql });
     }
 
@@ -978,14 +969,8 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
     }
 
     // PREPARE <name> AS <SELECT ... FROM <table> ...>
-    if upper.starts_with("PREPARE ") {
-        let rest = trimmed[8..].trim();
-        let as_pos = rest
-            .to_ascii_uppercase()
-            .find(" AS ")
-            .ok_or_else(|| "expected syntax: PREPARE <name> AS <SELECT ...>".to_string())?;
-        let name = rest[..as_pos].trim().to_string();
-        let inner_sql = rest[as_pos + 4..].trim().to_string();
+    if upper.starts_with("PREPARE ") || upper.starts_with("PREPARE\n") {
+        let (name, inner_sql) = split_prepare_clause(trimmed)?;
         let table = extract_select_table_name(&inner_sql)?;
         return Ok(CatalogStatement::Prepare {
             name,
@@ -1275,6 +1260,29 @@ fn extract_query_table(q: &ast::Query) -> Result<String, String> {
         .first()
         .ok_or_else(|| "SELECT requires a FROM <table> clause".to_string())?;
     extract_table_factor_name(&first.relation)
+}
+
+fn split_prepare_clause(stmt: &str) -> Result<(String, String), String> {
+    // Skip leading "PREPARE" keyword and whitespace.
+    let rest = stmt["PREPARE".len()..].trim_start();
+    // Read statement name token up to whitespace.
+    let name_end = rest
+        .find(char::is_whitespace)
+        .ok_or_else(|| "expected syntax: PREPARE <name> AS <SELECT ...>".to_string())?;
+    let name = rest[..name_end].trim().to_string();
+    let after_name = rest[name_end..].trim_start();
+    if after_name.len() < 2 || !after_name[..2].eq_ignore_ascii_case("AS") {
+        return Err("expected AS keyword in PREPARE <name> AS <SELECT ...>".into());
+    }
+    let after_as = &after_name[2..];
+    if !after_as.starts_with(char::is_whitespace) {
+        return Err("expected whitespace after AS in PREPARE".into());
+    }
+    let inner_sql = after_as.trim().to_string();
+    if name.is_empty() || inner_sql.is_empty() {
+        return Err("invalid PREPARE syntax".into());
+    }
+    Ok((name, inner_sql))
 }
 
 fn extract_select_table_name(sql: &str) -> Result<String, String> {

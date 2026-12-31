@@ -149,16 +149,25 @@ fn run_statement(catalog: &mut Catalog, sql: &str) {
     }
 }
 
+fn strip_sql_line_comments(stmt: &str) -> String {
+    stmt.lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
 fn run_script(catalog: &mut Catalog, script: &str, echo: bool) {
     for stmt in script.split(';') {
-        let s = stmt.trim();
-        if s.is_empty() || s.starts_with("--") {
+        let s = strip_sql_line_comments(stmt);
+        if s.is_empty() {
             continue;
         }
         if echo {
             println!("> {s};");
         }
-        run_statement(catalog, s);
+        run_statement(catalog, &s);
     }
 }
 
