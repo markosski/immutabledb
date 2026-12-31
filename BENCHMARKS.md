@@ -49,19 +49,17 @@ This produces:
 | `l_returnflag` | `'A' -> 0`, `'N' -> 1`, `'R' -> 2` | `TINYINT` (`u8`) |
 | `l_linestatus` | `'F' -> 0`, `'O' -> 1` | `TINYINT` (`u8`) |
 
-> **Optional (for the low-level `immutabledb-tpch` harness):** Running `scripts/bench_tpch.py` with `--export lineitem_sf10.bin` (see Mode 1 below) also exports a compact binary `lineitem` file for multi-iteration p50/p99 strategy shootouts (`raw-fused` vs `bsi` vs `bsi+cache`).
-
 ---
 
 ## Step 2: Run TPC-H Benchmarks (4 Modes)
 
 ### Mode 1: DuckDB CPU
 
-Run official TPC-H Q6 and Q1 on DuckDB's CPU engine (reports cold, warm p50, and warm p99 latencies, and optionally exports `lineitem_sf10.bin` for `immutabledb-tpch`):
+Run official TPC-H Q6 and Q1 on DuckDB's CPU engine (reports cold, warm p50, and warm p99 latencies):
 
 ```bash
 uv run --with duckdb --with numpy python3 scripts/bench_tpch.py \
-  --sf 10 --iters 20 --export lineitem_sf10.bin
+  --sf 10 --iters 20
 ```
 
 To benchmark DuckDB CPU directly on the generated CSV file instead of `dbgen`:
@@ -102,59 +100,49 @@ uv run --with duckdb --with numpy python3 scripts/bench_tpch.py \
 
 ---
 
-### Mode 3: ImmutableDB CPU
+### Mode 3: ImmutableDB CPU (`immutabledb-sql`)
 
-#### Option A — SQL Engine from CSV (`immutabledb-sql`)
-
-Loads `./tpch_sf10/lineitem.csv` via `COPY`, compiles immutable BSI segments with `OPTIMIZE`, persists them to `--data-dir`, and executes TPC-H Q6 & Q1 on CPU:
+First run: loads `./tpch_sf10/lineitem.csv` via `COPY`, compiles immutable BSI segments with `OPTIMIZE`, persists them to `--data-dir`, and runs the benchmark script:
 
 ```bash
 cargo run --release --bin immutabledb-sql -- \
-  --data-dir ./tpch_db_cpu --cpu-only -f ./tpch_sf10/tpch_load_and_bench.sql
+  --data-dir ./tpch_db_cpu --cpu-only --iters 20 -f ./tpch_sf10/tpch_load_and_bench.sql
 ```
 
-On subsequent runs, reload the compiled segments directly without re-parsing the CSV and pass `--iters 20` for apples-to-apples SQL cold/p50/p99 benchmarking against DuckDB:
+On subsequent runs, reload the compiled segments directly without re-parsing the CSV and benchmark Q6 & Q1 with `--iters 20` (1 cold + 20 warm SQL iterations, apples-to-apples with DuckDB):
 
 ```bash
+# TPC-H Q6
 cargo run --release --bin immutabledb-sql -- \
   --data-dir ./tpch_db_cpu --cpu-only --iters 20 \
   -e "SELECT SUM(l_extendedprice * l_discount) FROM lineitem WHERE l_shipdate >= 1461 AND l_shipdate < 1826 AND l_discount BETWEEN 5 AND 7 AND l_quantity < 24;"
-```
 
-#### Option B — Dedicated TPC-H Harness (`immutabledb-tpch`)
-
-Runs cold, warm p50, and warm p99 timings across `raw-fused`, `bsi`, and `bsi+cache` on the exported binary dataset:
-
-```bash
-cargo run --release --bin immutabledb-tpch -- \
-  --input lineitem_sf10.bin --iters 20 --backend cpu
+# TPC-H Q1
+cargo run --release --bin immutabledb-sql -- \
+  --data-dir ./tpch_db_cpu --cpu-only --iters 20 \
+  -e "SELECT l_returnflag, l_linestatus, COUNT(*), SUM(l_quantity), SUM(l_extendedprice), AVG(l_quantity), AVG(l_extendedprice), AVG(l_discount) FROM lineitem WHERE l_shipdate <= 3166 GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus;"
 ```
 
 ---
 
-### Mode 4: ImmutableDB GPU (CUDA)
-
-#### Option A — SQL Engine from CSV (`immutabledb-sql`)
+### Mode 4: ImmutableDB GPU (CUDA, `immutabledb-sql`)
 
 Build with `--features cuda` and specify `--vram-budget-mb` (default `4096`):
 
 ```bash
+# Initial load + OPTIMIZE + benchmark
 cargo run --release --features cuda --bin immutabledb-sql -- \
-  --data-dir ./tpch_db_gpu --vram-budget-mb 4096 -f ./tpch_sf10/tpch_load_and_bench.sql
-```
+  --data-dir ./tpch_db_gpu --vram-budget-mb 4096 --iters 20 -f ./tpch_sf10/tpch_load_and_bench.sql
 
-#### Option B — Dedicated TPC-H Harness (`immutabledb-tpch`)
+# Subsequent runs — TPC-H Q6
+cargo run --release --features cuda --bin immutabledb-sql -- \
+  --data-dir ./tpch_db_gpu --vram-budget-mb 4096 --iters 20 \
+  -e "SELECT SUM(l_extendedprice * l_discount) FROM lineitem WHERE l_shipdate >= 1461 AND l_shipdate < 1826 AND l_discount BETWEEN 5 AND 7 AND l_quantity < 24;"
 
-```bash
-cargo run --release --features cuda --bin immutabledb-tpch -- \
-  --input lineitem_sf10.bin --iters 20 --backend cuda
-```
-
-To run **both** ImmutableDB CPU and GPU back-to-back with bit-exact result verification:
-
-```bash
-cargo run --release --features cuda --bin immutabledb-tpch -- \
-  --input lineitem_sf10.bin --iters 20 --backend both
+# Subsequent runs — TPC-H Q1
+cargo run --release --features cuda --bin immutabledb-sql -- \
+  --data-dir ./tpch_db_gpu --vram-budget-mb 4096 --iters 20 \
+  -e "SELECT l_returnflag, l_linestatus, COUNT(*), SUM(l_quantity), SUM(l_extendedprice), AVG(l_quantity), AVG(l_extendedprice), AVG(l_discount) FROM lineitem WHERE l_shipdate <= 3166 GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus;"
 ```
 
 ---
@@ -164,12 +152,10 @@ cargo run --release --features cuda --bin immutabledb-tpch -- \
 | Mode | Command |
 | --- | --- |
 | **Generate CSVs** | `uv run --with duckdb python3 scripts/gen_tpch_csv.py --sf 10 --out-dir ./tpch_sf10` |
-| **1. DuckDB CPU** | `uv run --with duckdb --with numpy python3 scripts/bench_tpch.py --sf 10 --iters 20 --export lineitem_sf10.bin` |
+| **1. DuckDB CPU** | `uv run --with duckdb --with numpy python3 scripts/bench_tpch.py --sf 10 --iters 20` |
 | **2. DuckDB Sirius (GPU)** | `uv run --with duckdb --with numpy python3 scripts/bench_tpch.py --sf 10 --iters 20 --sirius` |
-| **3. ImmutableDB CPU (CSV / SQL)** | `cargo run --release --bin immutabledb-sql -- --data-dir ./tpch_db_cpu --cpu-only -f ./tpch_sf10/tpch_load_and_bench.sql` |
-| **3. ImmutableDB CPU (Harness)** | `cargo run --release --bin immutabledb-tpch -- --input lineitem_sf10.bin --iters 20 --backend cpu` |
-| **4. ImmutableDB GPU (CSV / SQL)** | `cargo run --release --features cuda --bin immutabledb-sql -- --data-dir ./tpch_db_gpu --vram-budget-mb 4096 -f ./tpch_sf10/tpch_load_and_bench.sql` |
-| **4. ImmutableDB GPU (Harness)** | `cargo run --release --features cuda --bin immutabledb-tpch -- --input lineitem_sf10.bin --iters 20 --backend cuda` |
+| **3. ImmutableDB CPU (Load + Bench)** | `cargo run --release --bin immutabledb-sql -- --data-dir ./tpch_db_cpu --cpu-only --iters 20 -f ./tpch_sf10/tpch_load_and_bench.sql` |
+| **4. ImmutableDB GPU (Load + Bench)** | `cargo run --release --features cuda --bin immutabledb-sql -- --data-dir ./tpch_db_gpu --vram-budget-mb 4096 --iters 20 -f ./tpch_sf10/tpch_load_and_bench.sql` |
 
 ---
 
