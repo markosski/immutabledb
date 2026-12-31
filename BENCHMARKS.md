@@ -17,14 +17,12 @@
 
 | Query | DuckDB 2.0.1 (CPU) | CPU Best | CUDA `raw-fused` | CUDA `bsi` (cold) | CUDA `cached-bitmaps` | CUDA `bsi+cache` | Best CUDA vs DuckDB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `q1_bool_eq_cnt` (~0.4%) | 14.669 ms | 13.738 ms | 2.638 ms | 0.753 ms | **0.158 ms** | 0.361 ms* | **92.8×** |
-| `q2_age_bool_cnt` (~14%) | 16.410 ms | 3.102 ms | 2.649 ms | 0.751 ms | **0.160 ms** | 0.360 ms* | **102.6×** |
-| `q3_age_bool_sum` (~14%) | 25.473 ms | 14.311 ms | 3.186 ms | 1.771 ms | 1.921 ms | **1.377 ms** | **18.5×** |
-| `q4_inc_50pct_sum` (~50%) | 13.775 ms | 8.778 ms | 3.476 ms | 1.889 ms | 1.793 ms | **1.032 ms** | **13.3×** |
-| `q5_sparse_01pct_sum` (~0.1%) | 21.543 ms | 10.704 ms | 4.165 ms | 2.002 ms | 1.256 ms | **0.758 ms** | **28.4×** |
-| `q6_between_sum` (~6%) | 24.403 ms | 14.000 ms | 3.138 ms | 2.269 ms | 1.586 ms | **1.381 ms** | **17.7×** |
-
-*\*Before adding the fused `gpu_and3_popcount` fast path to `BsiWithCache` (now added, bringing `bsi+cache` `COUNT` in line with `0.158 ms`).*
+| `q1_bool_eq_cnt` (~0.4%) | 14.669 ms | 13.738 ms | 2.632 ms | 0.751 ms | **0.157 ms** | **0.158 ms** | **93.4×** |
+| `q2_age_bool_cnt` (~14%) | 16.410 ms | 3.102 ms | 2.641 ms | 0.750 ms | **0.157 ms** | **0.159 ms** | **104.5×** |
+| `q3_age_bool_sum` (~14%) | 25.473 ms | 14.311 ms | 3.182 ms | 1.765 ms | 1.917 ms | **1.376 ms** | **18.5×** |
+| `q4_inc_50pct_sum` (~50%) | 13.775 ms | 8.778 ms | 3.495 ms | 1.889 ms | 1.789 ms | **1.029 ms** | **13.4×** |
+| `q5_sparse_01pct_sum` (~0.1%) | 21.543 ms | 10.704 ms | 4.157 ms | 1.997 ms | 1.243 ms | **0.756 ms** | **28.5×** |
+| `q6_between_sum` (~6%) | 24.403 ms | 14.000 ms | 3.137 ms | 2.262 ms | 1.581 ms | **1.374 ms** | **17.8×** |
 
 ## Bandwidth Observations
 
