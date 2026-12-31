@@ -3,13 +3,15 @@ use crate::bitmap::Bitmap;
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
-use cudarc::driver::{CudaDevice, CudaSlice, DevicePtrMut, LaunchAsync, LaunchConfig};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtrMut, LaunchConfig,
+    PushKernelArg,
+};
 use cudarc::nvrtc::compile_ptx;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 const KERNEL_SRC: &str = include_str!("kernels.cu");
-const MODULE_NAME: &str = "immutabledb_kernels";
 const BLOCK_SIZE: u32 = 256;
 
 const KERNEL_NAMES: &[&str] = &[
@@ -65,22 +67,46 @@ pub struct CudaResidentSegment {
 }
 
 pub struct CudaBackend {
-    dev: Arc<CudaDevice>,
+    _ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    _module: Arc<CudaModule>,
+    funcs: HashMap<&'static str, CudaFunction>,
     cache: BitmapCache<Arc<CudaSlice<u64>>>,
 }
 
 impl CudaBackend {
     pub fn new(device_ordinal: usize, policy: CachePolicy) -> Result<Self, String> {
-        let dev = CudaDevice::new(device_ordinal)
+        let ctx = CudaContext::new(device_ordinal)
             .map_err(|e| format!("failed to initialize CUDA device {device_ordinal}: {e}"))?;
+        let stream = ctx.default_stream();
         let ptx = compile_ptx(KERNEL_SRC)
             .map_err(|e| format!("NVRTC failed to compile kernels.cu: {e}"))?;
-        dev.load_ptx(ptx, MODULE_NAME, KERNEL_NAMES)
+        let module = ctx
+            .load_module(ptx)
             .map_err(|e| format!("failed to load PTX module: {e}"))?;
+
+        let mut funcs = HashMap::with_capacity(KERNEL_NAMES.len());
+        for &name in KERNEL_NAMES {
+            let f = module
+                .load_function(name)
+                .map_err(|e| format!("failed to load CUDA kernel {name}: {e}"))?;
+            funcs.insert(name, f);
+        }
+
         Ok(Self {
-            dev,
+            _ctx: ctx,
+            stream,
+            _module: module,
+            funcs,
             cache: BitmapCache::new(policy),
         })
+    }
+
+    #[inline]
+    fn func(&self, name: &str) -> &CudaFunction {
+        self.funcs
+            .get(name)
+            .unwrap_or_else(|| panic!("missing loaded CUDA kernel: {name}"))
     }
 
     fn grid_for_words(n_words: usize) -> LaunchConfig {
@@ -114,16 +140,16 @@ impl CudaBackend {
     }
 
     fn alloc_zero_bitmap(&self, num_words: usize) -> Result<CudaSlice<u64>, String> {
-        self.dev
+        self.stream
             .alloc_zeros::<u64>(num_words)
             .map_err(|e| format!("CUDA alloc_zeros bitmap failed: {e}"))
     }
 
     fn read_u64_scalar(&self, dev_scalar: &CudaSlice<u64>) -> Result<u64, String> {
         let host = self
-            .dev
-            .dtoh_sync_copy(dev_scalar)
-            .map_err(|e| format!("CUDA dtoh_sync_copy failed: {e}"))?;
+            .stream
+            .clone_dtoh(dev_scalar)
+            .map_err(|e| format!("CUDA clone_dtoh failed: {e}"))?;
         Ok(host[0])
     }
 
@@ -134,8 +160,10 @@ impl CudaBackend {
         num_words: usize,
     ) -> Result<CudaSlice<u64>, String> {
         let mut out = self.alloc_zero_bitmap(num_words)?;
-        let f = self.dev.get_func(MODULE_NAME, "bitmap_and").unwrap();
-        unsafe { f.launch(Self::grid_for_words(num_words), (a, b, &mut out, num_words)) }
+        let f = self.func("bitmap_and");
+        let mut bld = self.stream.launch_builder(f);
+        bld.arg(a).arg(b).arg(&mut out).arg(&num_words);
+        unsafe { bld.launch(Self::grid_for_words(num_words)) }
             .map_err(|e| format!("bitmap_and launch failed: {e}"))?;
         Ok(out)
     }
@@ -147,8 +175,10 @@ impl CudaBackend {
         num_words: usize,
     ) -> Result<CudaSlice<u64>, String> {
         let mut out = self.alloc_zero_bitmap(num_words)?;
-        let f = self.dev.get_func(MODULE_NAME, "bitmap_or").unwrap();
-        unsafe { f.launch(Self::grid_for_words(num_words), (a, b, &mut out, num_words)) }
+        let f = self.func("bitmap_or");
+        let mut bld = self.stream.launch_builder(f);
+        bld.arg(a).arg(b).arg(&mut out).arg(&num_words);
+        unsafe { bld.launch(Self::grid_for_words(num_words)) }
             .map_err(|e| format!("bitmap_or launch failed: {e}"))?;
         Ok(out)
     }
@@ -160,8 +190,10 @@ impl CudaBackend {
         num_words: usize,
     ) -> Result<CudaSlice<u64>, String> {
         let mut out = self.alloc_zero_bitmap(num_words)?;
-        let f = self.dev.get_func(MODULE_NAME, "bitmap_and_not").unwrap();
-        unsafe { f.launch(Self::grid_for_words(num_words), (a, b, &mut out, num_words)) }
+        let f = self.func("bitmap_and_not");
+        let mut bld = self.stream.launch_builder(f);
+        bld.arg(a).arg(b).arg(&mut out).arg(&num_words);
+        unsafe { bld.launch(Self::grid_for_words(num_words)) }
             .map_err(|e| format!("bitmap_and_not launch failed: {e}"))?;
         Ok(out)
     }
@@ -173,25 +205,24 @@ impl CudaBackend {
         num_words: usize,
     ) -> Result<CudaSlice<u64>, String> {
         let mut out = self.alloc_zero_bitmap(num_words)?;
-        let f = self.dev.get_func(MODULE_NAME, "bitmap_not").unwrap();
         let tail_mask = Bitmap::tail_mask(num_rows);
-        unsafe {
-            f.launch(
-                Self::grid_for_words(num_words),
-                (a, &mut out, num_words, tail_mask),
-            )
-        }
-        .map_err(|e| format!("bitmap_not launch failed: {e}"))?;
+        let f = self.func("bitmap_not");
+        let mut bld = self.stream.launch_builder(f);
+        bld.arg(a).arg(&mut out).arg(&num_words).arg(&tail_mask);
+        unsafe { bld.launch(Self::grid_for_words(num_words)) }
+            .map_err(|e| format!("bitmap_not launch failed: {e}"))?;
         Ok(out)
     }
 
     fn gpu_popcount(&self, a: &CudaSlice<u64>, num_words: usize) -> Result<u64, String> {
         let mut out = self
-            .dev
+            .stream
             .alloc_zeros::<u64>(1)
             .map_err(|e| format!("alloc scalar failed: {e}"))?;
-        let f = self.dev.get_func(MODULE_NAME, "bitmap_popcount").unwrap();
-        unsafe { f.launch(Self::grid_for_words(num_words), (a, &mut out, num_words)) }
+        let f = self.func("bitmap_popcount");
+        let mut bld = self.stream.launch_builder(f);
+        bld.arg(a).arg(&mut out).arg(&num_words);
+        unsafe { bld.launch(Self::grid_for_words(num_words)) }
             .map_err(|e| format!("bitmap_popcount launch failed: {e}"))?;
         self.read_u64_scalar(&out)
     }
@@ -204,20 +235,14 @@ impl CudaBackend {
         num_words: usize,
     ) -> Result<u64, String> {
         let mut out = self
-            .dev
+            .stream
             .alloc_zeros::<u64>(1)
             .map_err(|e| format!("alloc scalar failed: {e}"))?;
-        let f = self
-            .dev
-            .get_func(MODULE_NAME, "bitmap_and3_popcount")
-            .unwrap();
-        unsafe {
-            f.launch(
-                Self::grid_for_words(num_words),
-                (a, b, c, &mut out, num_words),
-            )
-        }
-        .map_err(|e| format!("bitmap_and3_popcount launch failed: {e}"))?;
+        let f = self.func("bitmap_and3_popcount");
+        let mut bld = self.stream.launch_builder(f);
+        bld.arg(a).arg(b).arg(c).arg(&mut out).arg(&num_words);
+        unsafe { bld.launch(Self::grid_for_words(num_words)) }
+            .map_err(|e| format!("bitmap_and3_popcount launch failed: {e}"))?;
         self.read_u64_scalar(&out)
     }
 
@@ -231,8 +256,8 @@ impl CudaBackend {
                 Some(CudaColumn::Bool { bitmap, byte_len }) => {
                     if *value {
                         let out = self
-                            .dev
-                            .dtod_sync_copy(bitmap.as_ref())
+                            .stream
+                            .clone_dtod(bitmap.as_ref())
                             .map_err(|e| format!("dtod copy failed: {e}"))?;
                         Ok((out, *byte_len))
                     } else {
@@ -249,33 +274,37 @@ impl CudaBackend {
                 high,
             } => {
                 let mut out = self.alloc_zero_bitmap(res.num_words)?;
-                let out_ptr = *out.device_ptr_mut();
                 let op_i = Self::op_code(*op);
                 let hi = high.unwrap_or(*value);
+                let num_rows = res.num_rows;
+                let (out_ptr, _guard) = out.device_ptr_mut(&self.stream);
                 match res.columns.get(column) {
                     Some(CudaColumn::U8 { raw, raw_bytes, .. }) => {
-                        let f = self.dev.get_func(MODULE_NAME, "eval_u8_to_bitmap").unwrap();
-                        unsafe {
-                            f.launch(
-                                Self::grid_for_rows(res.num_rows),
-                                (raw, op_i, *value, hi, out_ptr, res.num_rows),
-                            )
-                        }
-                        .map_err(|e| format!("eval_u8_to_bitmap failed: {e}"))?;
+                        let f = self.func("eval_u8_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw)
+                            .arg(&op_i)
+                            .arg(value)
+                            .arg(&hi)
+                            .arg(&out_ptr)
+                            .arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_u8_to_bitmap failed: {e}"))?;
+                        drop(_guard);
                         Ok((out, *raw_bytes))
                     }
                     Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
-                        let f = self
-                            .dev
-                            .get_func(MODULE_NAME, "eval_u32_to_bitmap")
-                            .unwrap();
-                        unsafe {
-                            f.launch(
-                                Self::grid_for_rows(res.num_rows),
-                                (raw, op_i, *value, hi, out_ptr, res.num_rows),
-                            )
-                        }
-                        .map_err(|e| format!("eval_u32_to_bitmap failed: {e}"))?;
+                        let f = self.func("eval_u32_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw)
+                            .arg(&op_i)
+                            .arg(value)
+                            .arg(&hi)
+                            .arg(&out_ptr)
+                            .arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_u32_to_bitmap failed: {e}"))?;
+                        drop(_guard);
                         Ok((out, *raw_bytes))
                     }
                     _ => Err(format!("missing int column on GPU: {column}")),
@@ -328,24 +357,20 @@ impl CudaBackend {
         if threshold > max_val {
             return Ok(out);
         }
+        let bw = bsi.bit_width as i32;
         let low_bit = threshold.trailing_zeros() as i32;
         let tail_mask = Bitmap::tail_mask(num_rows);
-        let f = self.dev.get_func(MODULE_NAME, "bsi_gte").unwrap();
-        unsafe {
-            f.launch(
-                Self::grid_for_words(num_words),
-                (
-                    &bsi.slices_flat,
-                    bsi.bit_width as i32,
-                    low_bit,
-                    threshold,
-                    &mut out,
-                    num_words,
-                    tail_mask,
-                ),
-            )
-        }
-        .map_err(|e| format!("bsi_gte failed: {e}"))?;
+        let f = self.func("bsi_gte");
+        let mut bld = self.stream.launch_builder(f);
+        bld.arg(&bsi.slices_flat)
+            .arg(&bw)
+            .arg(&low_bit)
+            .arg(&threshold)
+            .arg(&mut out)
+            .arg(&num_words)
+            .arg(&tail_mask);
+        unsafe { bld.launch(Self::grid_for_words(num_words)) }
+            .map_err(|e| format!("bsi_gte failed: {e}"))?;
         Ok(out)
     }
 
@@ -377,22 +402,18 @@ impl CudaBackend {
             }
             CompareOp::Eq => {
                 let mut out = self.alloc_zero_bitmap(num_words)?;
+                let bw = bsi.bit_width as i32;
                 let tail_mask = Bitmap::tail_mask(num_rows);
-                let f = self.dev.get_func(MODULE_NAME, "bsi_eq").unwrap();
-                unsafe {
-                    f.launch(
-                        Self::grid_for_words(num_words),
-                        (
-                            &bsi.slices_flat,
-                            bsi.bit_width as i32,
-                            value,
-                            &mut out,
-                            num_words,
-                            tail_mask,
-                        ),
-                    )
-                }
-                .map_err(|e| format!("bsi_eq failed: {e}"))?;
+                let f = self.func("bsi_eq");
+                let mut bld = self.stream.launch_builder(f);
+                bld.arg(&bsi.slices_flat)
+                    .arg(&bw)
+                    .arg(&value)
+                    .arg(&mut out)
+                    .arg(&num_words)
+                    .arg(&tail_mask);
+                unsafe { bld.launch(Self::grid_for_words(num_words)) }
+                    .map_err(|e| format!("bsi_eq failed: {e}"))?;
                 Ok(out)
             }
             CompareOp::Ne => {
@@ -418,31 +439,26 @@ impl CudaBackend {
         mask: &CudaSlice<u64>,
     ) -> Result<(u64, usize), String> {
         let mut out = self
-            .dev
+            .stream
             .alloc_zeros::<u64>(1)
             .map_err(|e| format!("alloc scalar failed: {e}"))?;
         let mask_bytes = res.num_words * 8;
+        let num_rows = res.num_rows;
         match res.columns.get(col_name) {
             Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
-                let f = self.dev.get_func(MODULE_NAME, "masked_sum_u32").unwrap();
-                unsafe {
-                    f.launch(
-                        Self::grid_for_words(res.num_rows.min(65_535 * BLOCK_SIZE as usize)),
-                        (raw, mask, &mut out, res.num_rows),
-                    )
-                }
-                .map_err(|e| format!("masked_sum_u32 failed: {e}"))?;
+                let f = self.func("masked_sum_u32");
+                let mut bld = self.stream.launch_builder(f);
+                bld.arg(raw).arg(mask).arg(&mut out).arg(&num_rows);
+                unsafe { bld.launch(Self::grid_for_words(num_rows)) }
+                    .map_err(|e| format!("masked_sum_u32 failed: {e}"))?;
                 Ok((self.read_u64_scalar(&out)?, mask_bytes + *raw_bytes))
             }
             Some(CudaColumn::U8 { raw, raw_bytes, .. }) => {
-                let f = self.dev.get_func(MODULE_NAME, "masked_sum_u8").unwrap();
-                unsafe {
-                    f.launch(
-                        Self::grid_for_words(res.num_rows.min(65_535 * BLOCK_SIZE as usize)),
-                        (raw, mask, &mut out, res.num_rows),
-                    )
-                }
-                .map_err(|e| format!("masked_sum_u8 failed: {e}"))?;
+                let f = self.func("masked_sum_u8");
+                let mut bld = self.stream.launch_builder(f);
+                bld.arg(raw).arg(mask).arg(&mut out).arg(&num_rows);
+                unsafe { bld.launch(Self::grid_for_words(num_rows)) }
+                    .map_err(|e| format!("masked_sum_u8 failed: {e}"))?;
                 Ok((self.read_u64_scalar(&out)?, mask_bytes + *raw_bytes))
             }
             _ => Err(format!("missing numeric sum column on GPU: {col_name}")),
@@ -461,23 +477,20 @@ impl CudaBackend {
             _ => return Err(format!("missing BSI for sum column on GPU: {col_name}")),
         };
         let mut out = self
-            .dev
+            .stream
             .alloc_zeros::<u64>(1)
             .map_err(|e| format!("alloc scalar failed: {e}"))?;
-        let f = self.dev.get_func(MODULE_NAME, "bsi_sum_masked").unwrap();
-        unsafe {
-            f.launch(
-                Self::grid_for_words(res.num_words),
-                (
-                    &bsi.slices_flat,
-                    bsi.bit_width as i32,
-                    mask,
-                    &mut out,
-                    res.num_words,
-                ),
-            )
-        }
-        .map_err(|e| format!("bsi_sum_masked failed: {e}"))?;
+        let bw = bsi.bit_width as i32;
+        let num_words = res.num_words;
+        let f = self.func("bsi_sum_masked");
+        let mut bld = self.stream.launch_builder(f);
+        bld.arg(&bsi.slices_flat)
+            .arg(&bw)
+            .arg(mask)
+            .arg(&mut out)
+            .arg(&num_words);
+        unsafe { bld.launch(Self::grid_for_words(num_words)) }
+            .map_err(|e| format!("bsi_sum_masked failed: {e}"))?;
         Ok((
             self.read_u64_scalar(&out)?,
             res.num_words * 8 + bsi.byte_len,
@@ -579,13 +592,9 @@ impl CudaBackend {
         } else {
             None
         };
-        let persist_ptr: u64 = persist_buf
-            .as_mut()
-            .map(|b| *b.device_ptr_mut())
-            .unwrap_or(0);
 
         let mut out_scalar = self
-            .dev
+            .stream
             .alloc_zeros::<u64>(1)
             .map_err(|e| format!("alloc scalar failed: {e}"))?;
         let mut bytes_accessed = *u8_bytes + *b1_bytes + *b2_bytes;
@@ -593,31 +602,37 @@ impl CudaBackend {
             bytes_accessed += bitmap_bytes;
         }
 
+        let op_i = Self::op_code(*op);
+        let hi = high.unwrap_or(*value);
+        let b1_want = bool_preds[0].1 as i32;
+        let b2_want = bool_preds[1].1 as i32;
+        let num_rows = res.num_rows;
+
+        let (persist_ptr, _persist_guard) = match persist_buf.as_mut() {
+            Some(b) => {
+                let (p, g) = b.device_ptr_mut(&self.stream);
+                (p, Some(g))
+            }
+            None => (0u64, None),
+        };
+
         match &query.agg {
             Aggregation::Count => {
-                let f = self
-                    .dev
-                    .get_func(MODULE_NAME, "fused_scan_u8_bool2_count")
-                    .unwrap();
-                unsafe {
-                    f.launch(
-                        Self::grid_for_rows(res.num_rows),
-                        (
-                            u8_raw,
-                            Self::op_code(*op),
-                            *value,
-                            high.unwrap_or(*value),
-                            b1.as_ref(),
-                            bool_preds[0].1 as i32,
-                            b2.as_ref(),
-                            bool_preds[1].1 as i32,
-                            persist_ptr,
-                            &mut out_scalar,
-                            res.num_rows,
-                        ),
-                    )
-                }
-                .map_err(|e| format!("fused_scan_u8_bool2_count failed: {e}"))?;
+                let f = self.func("fused_scan_u8_bool2_count");
+                let mut bld = self.stream.launch_builder(f);
+                bld.arg(u8_raw)
+                    .arg(&op_i)
+                    .arg(value)
+                    .arg(&hi)
+                    .arg(b1.as_ref())
+                    .arg(&b1_want)
+                    .arg(b2.as_ref())
+                    .arg(&b2_want)
+                    .arg(&persist_ptr)
+                    .arg(&mut out_scalar)
+                    .arg(&num_rows);
+                unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                    .map_err(|e| format!("fused_scan_u8_bool2_count failed: {e}"))?;
             }
             Aggregation::Sum(sum_col_name) => {
                 let Some(CudaColumn::U32 {
@@ -629,32 +644,25 @@ impl CudaBackend {
                     return Ok(None);
                 };
                 bytes_accessed += *sum_bytes;
-                let f = self
-                    .dev
-                    .get_func(MODULE_NAME, "fused_scan_u8_bool2_sum_u32")
-                    .unwrap();
-                unsafe {
-                    f.launch(
-                        Self::grid_for_rows(res.num_rows),
-                        (
-                            u8_raw,
-                            Self::op_code(*op),
-                            *value,
-                            high.unwrap_or(*value),
-                            b1.as_ref(),
-                            bool_preds[0].1 as i32,
-                            b2.as_ref(),
-                            bool_preds[1].1 as i32,
-                            sum_raw,
-                            persist_ptr,
-                            &mut out_scalar,
-                            res.num_rows,
-                        ),
-                    )
-                }
-                .map_err(|e| format!("fused_scan_u8_bool2_sum_u32 failed: {e}"))?;
+                let f = self.func("fused_scan_u8_bool2_sum_u32");
+                let mut bld = self.stream.launch_builder(f);
+                bld.arg(u8_raw)
+                    .arg(&op_i)
+                    .arg(value)
+                    .arg(&hi)
+                    .arg(b1.as_ref())
+                    .arg(&b1_want)
+                    .arg(b2.as_ref())
+                    .arg(&b2_want)
+                    .arg(sum_raw)
+                    .arg(&persist_ptr)
+                    .arg(&mut out_scalar)
+                    .arg(&num_rows);
+                unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                    .map_err(|e| format!("fused_scan_u8_bool2_sum_u32 failed: {e}"))?;
             }
         }
+        drop(_persist_guard);
 
         let total = self.read_u64_scalar(&out_scalar)?;
         if let Some(buf) = persist_buf {
@@ -681,8 +689,11 @@ impl CudaBackend {
         misses: &mut u64,
     ) -> Result<Arc<CudaSlice<u64>>, String> {
         let bitmap_bytes = res.num_words * 8;
-        // Precomputed bool / equality bitmaps
-        if let Predicate::Bool { column, value: true } = pred {
+        if let Predicate::Bool {
+            column,
+            value: true,
+        } = pred
+        {
             if let Some(CudaColumn::Bool { bitmap, .. }) = res.columns.get(column) {
                 *bytes_accessed += bitmap_bytes;
                 if use_cache {
@@ -858,8 +869,8 @@ impl ExecutionBackend for CudaBackend {
             }
             let byte_len = flat.len() * 8;
             let slices_flat = self
-                .dev
-                .htod_sync_copy(&flat)
+                .stream
+                .clone_htod(&flat)
                 .map_err(|e| format!("htod BSI failed: {e}"))?;
             Ok(CudaBsi {
                 bit_width: bsi.bit_width(),
@@ -872,8 +883,8 @@ impl ExecutionBackend for CudaBackend {
             let gpu_col = match col {
                 ColumnData::Bool { bitmap } => {
                     let dev_bm = self
-                        .dev
-                        .htod_sync_copy(bitmap.words())
+                        .stream
+                        .clone_htod(bitmap.words())
                         .map_err(|e| format!("htod bool {name} failed: {e}"))?;
                     let byte_len = bitmap.byte_len();
                     vram_bytes += byte_len;
@@ -888,8 +899,8 @@ impl ExecutionBackend for CudaBackend {
                     eq_bitmaps,
                 } => {
                     let dev_raw = self
-                        .dev
-                        .htod_sync_copy(raw.as_slice())
+                        .stream
+                        .clone_htod(raw.as_slice())
                         .map_err(|e| format!("htod u8 {name} failed: {e}"))?;
                     vram_bytes += raw.byte_len();
                     let dev_bsi = match bsi {
@@ -905,8 +916,8 @@ impl ExecutionBackend for CudaBackend {
                             let mut out = Vec::with_capacity(bms.len());
                             for bm in bms {
                                 let d = self
-                                    .dev
-                                    .htod_sync_copy(bm.words())
+                                    .stream
+                                    .clone_htod(bm.words())
                                     .map_err(|e| format!("htod eq bitmap failed: {e}"))?;
                                 vram_bytes += bm.byte_len();
                                 out.push(Arc::new(d));
@@ -924,8 +935,8 @@ impl ExecutionBackend for CudaBackend {
                 }
                 ColumnData::U32 { raw, bsi } => {
                     let dev_raw = self
-                        .dev
-                        .htod_sync_copy(raw.as_slice())
+                        .stream
+                        .clone_htod(raw.as_slice())
                         .map_err(|e| format!("htod u32 {name} failed: {e}"))?;
                     vram_bytes += raw.byte_len();
                     let dev_bsi = match bsi {
@@ -945,6 +956,10 @@ impl ExecutionBackend for CudaBackend {
             };
             columns.insert(name.clone(), gpu_col);
         }
+
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("CUDA synchronize after load_segment failed: {e}"))?;
 
         Ok(CudaResidentSegment {
             id: segment.id,
@@ -1003,7 +1018,6 @@ impl ExecutionBackend for CudaBackend {
                 let mut bytes = 0;
                 let mut hits = 0;
                 let mut misses = 0;
-                // Fast path: 3-predicate conjunction + COUNT => single fused 3-way AND+popcount kernel!
                 if let (Some(preds), Aggregation::Count) =
                     (query.filter.as_conjunction(), &query.agg)
                 {
