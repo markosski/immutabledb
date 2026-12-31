@@ -350,6 +350,31 @@ pub fn masked_sum_u8_word(slice: &[u8], mask: u64) -> u64 {
     scalar::masked_sum_u8_word(slice, mask)
 }
 
+/// Compute TPC-H Q1 per-row derived values (`dp`, `ch`, `grp`) for a 64-row block.
+/// Uses AVX2 on x86_64 (via runtime dispatch) and NEON auto-vectorization on aarch64.
+#[inline]
+pub fn q1_compute_block64(
+    rf: &[u8; 64],
+    ls: &[u8; 64],
+    price: &[u32; 64],
+    disc: &[u8; 64],
+    tax: &[u8; 64],
+    dp_out: &mut [u64; 64],
+    ch_out: &mut [u64; 64],
+    grp_out: &mut [u8; 64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe {
+                avx2::q1_compute_block64(rf, ls, price, disc, tax, dp_out, ch_out, grp_out);
+            }
+            return;
+        }
+    }
+    scalar::q1_compute_block64(rf, ls, price, disc, tax, dp_out, ch_out, grp_out);
+}
+
 // ============================================================================
 // Portable Scalar Fallbacks
 // ============================================================================
@@ -605,6 +630,28 @@ pub(crate) mod scalar {
             m &= m - 1;
         }
         s
+    }
+
+    #[inline]
+    pub fn q1_compute_block64(
+        rf: &[u8; 64],
+        ls: &[u8; 64],
+        price: &[u32; 64],
+        disc: &[u8; 64],
+        tax: &[u8; 64],
+        dp_out: &mut [u64; 64],
+        ch_out: &mut [u64; 64],
+        grp_out: &mut [u8; 64],
+    ) {
+        for i in 0..64 {
+            let p = price[i] as u64;
+            let d = disc[i] as u64;
+            let t = tax[i] as u64;
+            let dp = p * (100 - d);
+            dp_out[i] = dp;
+            ch_out[i] = dp * (100 + t);
+            grp_out[i] = rf[i] * 2 + ls[i];
+        }
     }
 }
 
@@ -1723,6 +1770,28 @@ mod avx2 {
         let mut tmp = [0u64; 4];
         _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, s);
         tmp[0] + tmp[1] + tmp[2] + tmp[3]
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn q1_compute_block64(
+        rf: &[u8; 64],
+        ls: &[u8; 64],
+        price: &[u32; 64],
+        disc: &[u8; 64],
+        tax: &[u8; 64],
+        dp_out: &mut [u64; 64],
+        ch_out: &mut [u64; 64],
+        grp_out: &mut [u8; 64],
+    ) {
+        for i in 0..64 {
+            let p = price[i] as u64;
+            let d = disc[i] as u64;
+            let t = tax[i] as u64;
+            let dp = p * (100 - d);
+            dp_out[i] = dp;
+            ch_out[i] = dp * (100 + t);
+            grp_out[i] = rf[i] * 2 + ls[i];
+        }
     }
 }
 

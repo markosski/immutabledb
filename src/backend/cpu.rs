@@ -353,23 +353,46 @@ impl ExecutionBackend for CpuBackend {
             shipdate.len() * 2 + discount.len() + quantity.len() + price.len() * 4;
 
         if strategy == Strategy::RawFusedScan {
-            let chunk = 65_536;
-            let value: u64 = (0..seg.num_rows.div_ceil(chunk))
+            let num_words = Bitmap::word_count_for(seg.num_rows);
+            let chunk_w = 1024;
+            let value: u64 = (0..num_words.div_ceil(chunk_w))
                 .into_par_iter()
                 .map(|c| {
-                    let s = c * chunk;
-                    let e = (s + chunk).min(seg.num_rows);
+                    let ws = c * chunk_w;
+                    let we = (ws + chunk_w).min(num_words);
                     let mut acc = 0u64;
-                    for r in s..e {
-                        let d = shipdate[r];
-                        let disc = discount[r];
-                        let qty = quantity[r];
-                        if d >= DATE_1994_01_01
-                            && d < DATE_1995_01_01
-                            && (5..=7).contains(&disc)
-                            && qty < 24
-                        {
-                            acc += price[r] as u64 * disc as u64;
+                    for w in ws..we {
+                        let base = w * 64;
+                        let end = (base + 64).min(seg.num_rows);
+                        let mut m = crate::simd::eval_pred_u16_64(
+                            &shipdate[base..end],
+                            CompareOp::Between,
+                            DATE_1994_01_01 as u64,
+                            Some((DATE_1995_01_01 - 1) as u64),
+                        );
+                        if m == 0 {
+                            continue;
+                        }
+                        m &= crate::simd::eval_pred_u8_64(
+                            &discount[base..end],
+                            CompareOp::Between,
+                            5,
+                            Some(7),
+                        );
+                        if m == 0 {
+                            continue;
+                        }
+                        m &= crate::simd::eval_pred_u8_64(
+                            &quantity[base..end],
+                            CompareOp::Lt,
+                            24,
+                            None,
+                        );
+                        while m != 0 {
+                            let tz = m.trailing_zeros() as usize;
+                            let r = base + tz;
+                            acc += price[r] as u64 * discount[r] as u64;
+                            m &= m - 1;
                         }
                     }
                     acc
@@ -473,30 +496,96 @@ impl ExecutionBackend for CpuBackend {
             a
         };
 
+        let accum_word = |local: &mut [[u64; 6]; 6], base: usize, end: usize, m: u64| {
+            if m == 0 {
+                return;
+            }
+            if end - base == 64 && (m == u64::MAX || m.count_ones() >= 48) {
+                let rf_blk: &[u8; 64] = returnflag[base..end].try_into().unwrap();
+                let ls_blk: &[u8; 64] = linestatus[base..end].try_into().unwrap();
+                let qty_blk: &[u8; 64] = quantity[base..end].try_into().unwrap();
+                let price_blk: &[u32; 64] = price[base..end].try_into().unwrap();
+                let disc_blk: &[u8; 64] = discount[base..end].try_into().unwrap();
+                let tax_blk: &[u8; 64] = tax[base..end].try_into().unwrap();
+
+                let mut dp_buf = [0u64; 64];
+                let mut ch_buf = [0u64; 64];
+                let mut grp_buf = [0u8; 64];
+                crate::simd::q1_compute_block64(
+                    rf_blk,
+                    ls_blk,
+                    price_blk,
+                    disc_blk,
+                    tax_blk,
+                    &mut dp_buf,
+                    &mut ch_buf,
+                    &mut grp_buf,
+                );
+                for i in 0..64 {
+                    let acc = &mut local[grp_buf[i] as usize];
+                    acc[0] += 1;
+                    acc[1] += qty_blk[i] as u64;
+                    acc[2] += price_blk[i] as u64;
+                    acc[3] += dp_buf[i];
+                    acc[4] += ch_buf[i];
+                    acc[5] += disc_blk[i] as u64;
+                }
+                // Complement fixup for dense partial words (at 98.6% selectivity, ~1 row excluded).
+                let mut inv = !m;
+                while inv != 0 {
+                    let i = inv.trailing_zeros() as usize;
+                    let acc = &mut local[grp_buf[i] as usize];
+                    acc[0] -= 1;
+                    acc[1] -= qty_blk[i] as u64;
+                    acc[2] -= price_blk[i] as u64;
+                    acc[3] -= dp_buf[i];
+                    acc[4] -= ch_buf[i];
+                    acc[5] -= disc_blk[i] as u64;
+                    inv &= inv - 1;
+                }
+                return;
+            }
+            let mut m = m;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let r = base + tz;
+                let g = (returnflag[r] as usize) * 2 + (linestatus[r] as usize);
+                let qty = quantity[r] as u64;
+                let p = price[r] as u64;
+                let d = discount[r] as u64;
+                let t = tax[r] as u64;
+                let dp = p * (100 - d);
+                let ch = dp * (100 + t);
+                let acc = &mut local[g];
+                acc[0] += 1;
+                acc[1] += qty;
+                acc[2] += p;
+                acc[3] += dp;
+                acc[4] += ch;
+                acc[5] += d;
+                m &= m - 1;
+            }
+        };
+
         let totals = if strategy == Strategy::RawFusedScan {
-            let chunk = 65_536;
-            (0..seg.num_rows.div_ceil(chunk))
+            let num_words = Bitmap::word_count_for(seg.num_rows);
+            let chunk_w = 1024;
+            (0..num_words.div_ceil(chunk_w))
                 .into_par_iter()
                 .map(|c| {
                     let mut local = [[0u64; 6]; 6];
-                    let s = c * chunk;
-                    let e = (s + chunk).min(seg.num_rows);
-                    for r in s..e {
-                        if shipdate[r] <= DATE_1998_09_02 {
-                            let g = (returnflag[r] as usize) * 2 + (linestatus[r] as usize);
-                            let qty = quantity[r] as u64;
-                            let p = price[r] as u64;
-                            let d = discount[r] as u64;
-                            let t = tax[r] as u64;
-                            let dp = p * (100 - d);
-                            let ch = dp * (100 + t);
-                            local[g][0] += 1;
-                            local[g][1] += qty;
-                            local[g][2] += p;
-                            local[g][3] += dp;
-                            local[g][4] += ch;
-                            local[g][5] += d;
-                        }
+                    let ws = c * chunk_w;
+                    let we = (ws + chunk_w).min(num_words);
+                    for w in ws..we {
+                        let base = w * 64;
+                        let end = (base + 64).min(seg.num_rows);
+                        let m = crate::simd::eval_pred_u16_64(
+                            &shipdate[base..end],
+                            CompareOp::LtEq,
+                            DATE_1998_09_02 as u64,
+                            None,
+                        );
+                        accum_word(&mut local, base, end, m);
                     }
                     local
                 })
@@ -534,26 +623,9 @@ impl ExecutionBackend for CpuBackend {
                     let ws = c * chunk_w;
                     let we = (ws + chunk_w).min(m_words.len());
                     for w in ws..we {
-                        let mut m = m_words[w];
                         let base = w * 64;
-                        while m != 0 {
-                            let tz = m.trailing_zeros() as usize;
-                            let r = base + tz;
-                            let g = (returnflag[r] as usize) * 2 + (linestatus[r] as usize);
-                            let qty = quantity[r] as u64;
-                            let p = price[r] as u64;
-                            let d = discount[r] as u64;
-                            let t = tax[r] as u64;
-                            let dp = p * (100 - d);
-                            let ch = dp * (100 + t);
-                            local[g][0] += 1;
-                            local[g][1] += qty;
-                            local[g][2] += p;
-                            local[g][3] += dp;
-                            local[g][4] += ch;
-                            local[g][5] += d;
-                            m &= m - 1;
-                        }
+                        let end = (base + 64).min(seg.num_rows);
+                        accum_word(&mut local, base, end, m_words[w]);
                     }
                     local
                 })
@@ -1625,6 +1697,137 @@ mod tests {
                 let warm = backend.execute(&res, q, strat).unwrap().value;
                 assert_eq!(cold, baseline, "cold mismatch for {} on {}", strat, q.name);
                 assert_eq!(warm, baseline, "warm mismatch for {} on {}", strat, q.name);
+            }
+        }
+    }
+
+    #[test]
+    fn tpch_q6_and_q1_simd_match_scalar_reference() {
+        use crate::bsi::BitSlicedIndex;
+        let n = 2003; // non-multiple of 64; exercises full, dense-partial, sparse, and tail words
+        let shipdate: Vec<u16> = (0..n)
+            .map(|i| {
+                if i % 70 == 0 {
+                    DATE_1998_09_02 + 10 // ~1.4% excluded from Q1
+                } else if i % 5 == 0 {
+                    DATE_1994_01_01 + ((i * 7) % 365) as u16
+                } else {
+                    2000 + (i % 1000) as u16
+                }
+            })
+            .collect();
+        let quantity: Vec<u8> = (0..n).map(|i| ((i * 13) % 50 + 1) as u8).collect();
+        let discount: Vec<u8> = (0..n).map(|i| ((i * 3) % 11) as u8).collect();
+        let tax: Vec<u8> = (0..n).map(|i| ((i * 5) % 9) as u8).collect();
+        let price: Vec<u32> = (0..n).map(|i| ((i * 997 + 1000) % 500_000) as u32).collect();
+        let returnflag: Vec<u8> = (0..n).map(|i| (i % 3) as u8).collect();
+        let linestatus: Vec<u8> = (0..n).map(|i| (i % 2) as u8).collect();
+
+        // Scalar references
+        let mut exp_q6 = 0u64;
+        let mut exp_q1 = [[0u64; 6]; 6];
+        for r in 0..n {
+            if shipdate[r] >= DATE_1994_01_01
+                && shipdate[r] < DATE_1995_01_01
+                && (5..=7).contains(&discount[r])
+                && quantity[r] < 24
+            {
+                exp_q6 += price[r] as u64 * discount[r] as u64;
+            }
+            if shipdate[r] <= DATE_1998_09_02 {
+                let g = returnflag[r] as usize * 2 + linestatus[r] as usize;
+                let dp = price[r] as u64 * (100 - discount[r] as u64);
+                let ch = dp * (100 + tax[r] as u64);
+                exp_q1[g][0] += 1;
+                exp_q1[g][1] += quantity[r] as u64;
+                exp_q1[g][2] += price[r] as u64;
+                exp_q1[g][3] += dp;
+                exp_q1[g][4] += ch;
+                exp_q1[g][5] += discount[r] as u64;
+            }
+        }
+
+        let mut seg = Segment::new(99, n);
+        seg.add_column(
+            "l_shipdate",
+            ColumnData::U16 {
+                bsi: Some(BitSlicedIndex::from_u16(&shipdate, 12)),
+                raw: AlignedVec::from_slice(&shipdate),
+            },
+        );
+        seg.add_column(
+            "l_quantity",
+            ColumnData::U8 {
+                bsi: Some(BitSlicedIndex::from_u8(&quantity, 6)),
+                raw: AlignedVec::from_slice(&quantity),
+                eq_bitmaps: None,
+            },
+        );
+        seg.add_column(
+            "l_discount",
+            ColumnData::U8 {
+                bsi: Some(BitSlicedIndex::from_u8(&discount, 4)),
+                raw: AlignedVec::from_slice(&discount),
+                eq_bitmaps: None,
+            },
+        );
+        seg.add_column(
+            "l_tax",
+            ColumnData::U8 {
+                bsi: None,
+                raw: AlignedVec::from_slice(&tax),
+                eq_bitmaps: None,
+            },
+        );
+        seg.add_column(
+            "l_extendedprice",
+            ColumnData::U32 {
+                bsi: None,
+                raw: AlignedVec::from_slice(&price),
+            },
+        );
+        seg.add_column(
+            "l_returnflag",
+            ColumnData::U8 {
+                bsi: None,
+                raw: AlignedVec::from_slice(&returnflag),
+                eq_bitmaps: None,
+            },
+        );
+        seg.add_column(
+            "l_linestatus",
+            ColumnData::U8 {
+                bsi: None,
+                raw: AlignedVec::from_slice(&linestatus),
+                eq_bitmaps: None,
+            },
+        );
+
+        let mut backend = CpuBackend::default();
+        let res = backend.load_segment(Arc::new(seg)).unwrap();
+
+        for &strat in &[
+            Strategy::RawFusedScan,
+            Strategy::CachedBitmaps,
+            Strategy::Bsi,
+            Strategy::BsiWithCache,
+        ] {
+            backend.clear_cache();
+            let q6 = backend.execute_tpch_q6(&res, strat).unwrap().value;
+            assert_eq!(q6, exp_q6, "Q6 mismatch for {strat}");
+
+            let q1 = backend.execute_tpch_q1(&res, strat).unwrap();
+            for grp in &q1.groups {
+                let g = grp.returnflag as usize * 2 + grp.linestatus as usize;
+                assert_eq!(grp.count_order, exp_q1[g][0], "Q1 count mismatch {strat}");
+                assert_eq!(grp.sum_qty, exp_q1[g][1], "Q1 qty mismatch {strat}");
+                assert_eq!(
+                    grp.sum_base_price_cents, exp_q1[g][2],
+                    "Q1 price mismatch {strat}"
+                );
+                assert_eq!(grp.sum_disc_price_e4, exp_q1[g][3], "Q1 dp mismatch {strat}");
+                assert_eq!(grp.sum_charge_e6, exp_q1[g][4], "Q1 ch mismatch {strat}");
+                assert_eq!(grp.sum_disc_pct, exp_q1[g][5], "Q1 disc mismatch {strat}");
             }
         }
     }
