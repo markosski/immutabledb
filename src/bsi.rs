@@ -1,7 +1,7 @@
 use crate::bitmap::{AlignedVec, Bitmap};
 use rayon::prelude::*;
 
-const PARALLEL_WORD_THRESHOLD: usize = 25_000;
+const PARALLEL_WORD_THRESHOLD: usize = 2_048;
 
 /// Bit-Sliced Index (BSI) storing an unsigned integer column as `bit_width`
 /// packed `u64` bit-planes (index 0 = LSB, index `bit_width - 1` = MSB).

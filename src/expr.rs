@@ -365,33 +365,74 @@ impl PartialAggState {
     }
 }
 
+/// Batch size for vectorized CPU expression evaluation (matches one 64-row bitmap word).
+pub(crate) const EXPR_BATCH: usize = 64;
+
+/// Evaluate a `NormalizedExpr` over a contiguous 64-row slice `[base .. base + 64)` into `out`.
+/// Amortizes AST dispatch 64× and enables LLVM SIMD auto-vectorization over the 64-lane loops.
 #[inline]
-fn eval_norm_row(
+pub(crate) fn eval_norm_batch_contig(
     expr: &NormalizedExpr,
     cols: &[&ColumnData],
     consts: &[i64],
-    row: usize,
-) -> i64 {
+    base: usize,
+    out: &mut [i64; EXPR_BATCH],
+) {
     match expr {
         NormalizedExpr::Col(idx) => match cols[*idx] {
-            ColumnData::Bool { bitmap } => bitmap.get(row) as i64,
-            ColumnData::U8 { raw, .. } => raw[row] as i64,
-            ColumnData::U16 { raw, .. } => raw[row] as i64,
-            ColumnData::U32 { raw, .. } => raw[row] as i64,
+            ColumnData::Bool { bitmap } => {
+                let mut w = bitmap.words()[base >> 6];
+                for dst in out.iter_mut() {
+                    *dst = (w & 1) as i64;
+                    w >>= 1;
+                }
+            }
+            ColumnData::U8 { raw, .. } => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
+            ColumnData::U16 { raw, .. } => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
+            ColumnData::U32 { raw, .. } => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
         },
-        NormalizedExpr::Const(idx) => consts[*idx],
+        NormalizedExpr::Const(idx) => {
+            out.fill(consts[*idx]);
+        }
         NormalizedExpr::Binary { left, op, right } => {
-            let l = eval_norm_row(left, cols, consts, row);
-            let r = eval_norm_row(right, cols, consts, row);
+            let mut rbuf = [0i64; EXPR_BATCH];
+            eval_norm_batch_contig(left, cols, consts, base, out);
+            eval_norm_batch_contig(right, cols, consts, base, &mut rbuf);
             match op {
-                ArithOp::Add => l.wrapping_add(r),
-                ArithOp::Sub => l.wrapping_sub(r),
-                ArithOp::Mul => l.wrapping_mul(r),
+                ArithOp::Add => {
+                    for i in 0..EXPR_BATCH {
+                        out[i] = out[i].wrapping_add(rbuf[i]);
+                    }
+                }
+                ArithOp::Sub => {
+                    for i in 0..EXPR_BATCH {
+                        out[i] = out[i].wrapping_sub(rbuf[i]);
+                    }
+                }
+                ArithOp::Mul => {
+                    for i in 0..EXPR_BATCH {
+                        out[i] = out[i].wrapping_mul(rbuf[i]);
+                    }
+                }
                 ArithOp::Div => {
-                    if r == 0 {
-                        0
-                    } else {
-                        l / r
+                    for i in 0..EXPR_BATCH {
+                        let r = rbuf[i];
+                        out[i] = if r == 0 { 0 } else { out[i] / r };
                     }
                 }
             }
@@ -399,7 +440,115 @@ fn eval_norm_row(
     }
 }
 
-/// Bit-exact CPU masked expression evaluator (parallel via `rayon` with zero-word skipping).
+/// Evaluate a `NormalizedExpr` over `sel[..len]` active row indices into `out[..len]`.
+#[inline]
+pub(crate) fn eval_norm_batch_sel(
+    expr: &NormalizedExpr,
+    cols: &[&ColumnData],
+    consts: &[i64],
+    sel: &[usize],
+    out: &mut [i64; EXPR_BATCH],
+) {
+    let len = sel.len();
+    match expr {
+        NormalizedExpr::Col(idx) => match cols[*idx] {
+            ColumnData::Bool { bitmap } => {
+                for i in 0..len {
+                    out[i] = bitmap.get(sel[i]) as i64;
+                }
+            }
+            ColumnData::U8 { raw, .. } => {
+                let raw = raw.as_slice();
+                for i in 0..len {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+            ColumnData::U16 { raw, .. } => {
+                let raw = raw.as_slice();
+                for i in 0..len {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+            ColumnData::U32 { raw, .. } => {
+                let raw = raw.as_slice();
+                for i in 0..len {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+        },
+        NormalizedExpr::Const(idx) => {
+            out[..len].fill(consts[*idx]);
+        }
+        NormalizedExpr::Binary { left, op, right } => {
+            let mut rbuf = [0i64; EXPR_BATCH];
+            eval_norm_batch_sel(left, cols, consts, sel, out);
+            eval_norm_batch_sel(right, cols, consts, sel, &mut rbuf);
+            match op {
+                ArithOp::Add => {
+                    for i in 0..len {
+                        out[i] = out[i].wrapping_add(rbuf[i]);
+                    }
+                }
+                ArithOp::Sub => {
+                    for i in 0..len {
+                        out[i] = out[i].wrapping_sub(rbuf[i]);
+                    }
+                }
+                ArithOp::Mul => {
+                    for i in 0..len {
+                        out[i] = out[i].wrapping_mul(rbuf[i]);
+                    }
+                }
+                ArithOp::Div => {
+                    for i in 0..len {
+                        let r = rbuf[i];
+                        out[i] = if r == 0 { 0 } else { out[i] / r };
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn reduce_batch_into(local: &mut PartialAggState, vals: &[i64]) {
+    let n = vals.len();
+    if n == 0 {
+        return;
+    }
+    match local {
+        PartialAggState::Count(cnt) => *cnt += n as u64,
+        PartialAggState::Sum { sum, count } | PartialAggState::Avg { sum, count } => {
+            let mut acc = 0i64;
+            for &v in vals {
+                acc = acc.wrapping_add(v);
+            }
+            *sum = sum.wrapping_add(acc);
+            *count += n as u64;
+        }
+        PartialAggState::Min(cur) => {
+            let mut mn = vals[0];
+            for &v in &vals[1..] {
+                if v < mn {
+                    mn = v;
+                }
+            }
+            *cur = Some(cur.map_or(mn, |x| x.min(mn)));
+        }
+        PartialAggState::Max(cur) => {
+            let mut mx = vals[0];
+            for &v in &vals[1..] {
+                if v > mx {
+                    mx = v;
+                }
+            }
+            *cur = Some(cur.map_or(mx, |x| x.max(mx)));
+        }
+    }
+}
+
+/// Bit-exact vectorized CPU masked expression evaluator (parallel via `rayon`,
+/// contiguous 64-row fast path for full words, selection-vector batching for partial words).
 pub fn eval_masked_expr_agg_cpu(
     seg: &Segment,
     bound: &BoundExpr,
@@ -418,6 +567,7 @@ pub fn eval_masked_expr_agg_cpu(
     let m_words = mask.words();
     let chunk_w = 1024;
     let kind = bound.shape.agg_kind;
+    let num_rows = seg.num_rows;
 
     let state = (0..m_words.len().div_ceil(chunk_w))
         .into_par_iter()
@@ -425,32 +575,48 @@ pub fn eval_masked_expr_agg_cpu(
             let ws = c * chunk_w;
             let we = (ws + chunk_w).min(m_words.len());
             let mut local = PartialAggState::empty(kind);
+            let mut sel = [0usize; EXPR_BATCH];
+            let mut sel_len = 0usize;
+            let mut out = [0i64; EXPR_BATCH];
+
             for w in ws..we {
                 let mut m = m_words[w];
                 if m == 0 {
                     continue;
                 }
                 let base = w * 64;
+                if m == u64::MAX && base + 64 <= num_rows {
+                    eval_norm_batch_contig(&bound.shape.body, &cols, &bound.consts, base, &mut out);
+                    reduce_batch_into(&mut local, &out);
+                    continue;
+                }
                 while m != 0 {
                     let tz = m.trailing_zeros() as usize;
-                    let r = base + tz;
-                    let v = eval_norm_row(&bound.shape.body, &cols, &bound.consts, r);
-                    match &mut local {
-                        PartialAggState::Count(cnt) => *cnt += 1,
-                        PartialAggState::Sum { sum, count }
-                        | PartialAggState::Avg { sum, count } => {
-                            *sum = sum.wrapping_add(v);
-                            *count += 1;
-                        }
-                        PartialAggState::Min(cur) => {
-                            *cur = Some(cur.map_or(v, |x| x.min(v)));
-                        }
-                        PartialAggState::Max(cur) => {
-                            *cur = Some(cur.map_or(v, |x| x.max(v)));
-                        }
+                    sel[sel_len] = base + tz;
+                    sel_len += 1;
+                    if sel_len == EXPR_BATCH {
+                        eval_norm_batch_sel(
+                            &bound.shape.body,
+                            &cols,
+                            &bound.consts,
+                            &sel[..EXPR_BATCH],
+                            &mut out,
+                        );
+                        reduce_batch_into(&mut local, &out);
+                        sel_len = 0;
                     }
                     m &= m - 1;
                 }
+            }
+            if sel_len > 0 {
+                eval_norm_batch_sel(
+                    &bound.shape.body,
+                    &cols,
+                    &bound.consts,
+                    &sel[..sel_len],
+                    &mut out,
+                );
+                reduce_batch_into(&mut local, &out[..sel_len]);
             }
             local
         })

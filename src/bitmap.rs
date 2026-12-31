@@ -7,8 +7,8 @@ use std::slice;
 /// 128-byte alignment for GPU warp/cache-line coalescing and wide CPU SIMD.
 pub const BUFFER_ALIGN: usize = 128;
 
-/// Parallel threshold in 64-bit bitmap words (~1.6M rows).
-const PARALLEL_WORD_THRESHOLD: usize = 25_000;
+/// Parallel threshold in 64-bit bitmap words (~131K rows, so 1M-row segments parallelize).
+const PARALLEL_WORD_THRESHOLD: usize = 2_048;
 
 /// Contiguous 128-byte aligned buffer for `Copy` primitive types.
 pub struct AlignedVec<T: Copy> {
