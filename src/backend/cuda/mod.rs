@@ -887,6 +887,36 @@ impl ExecutionBackend for CudaBackend {
         self.cache.clear();
     }
 
+    fn evict_segment_cache(&mut self, segment_id: u64) {
+        self.cache.evict_segment(segment_id);
+    }
+
+    fn top_k_cached_predicates(&self, segment_id: u64, k: usize) -> Vec<Predicate> {
+        self.cache.top_k_predicates_for_segment(segment_id, k)
+    }
+
+    fn prewarm_predicates(
+        &mut self,
+        res: &Self::Resident,
+        predicates: &[Predicate],
+    ) -> Result<usize, String> {
+        let mut warmed = 0usize;
+        let mut bytes = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for pred in predicates {
+            let use_bsi = match res.columns.get(pred.column()) {
+                Some(CudaColumn::U8 { bsi: Some(_), .. })
+                | Some(CudaColumn::U16 { bsi: Some(_), .. })
+                | Some(CudaColumn::U32 { bsi: Some(_), .. }) => true,
+                _ => false,
+            };
+            self.resolve_pred_cached(res, pred, use_bsi, true, &mut bytes, &mut hits, &mut misses)?;
+            warmed += 1;
+        }
+        Ok(warmed)
+    }
+
     fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
     }

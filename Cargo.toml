@@ -9,6 +9,7 @@ default = []
 cuda = ["dep:cudarc"]
 
 [dependencies]
+arc-swap = "1.7"
 clap = { version = "4", features = ["derive"] }
 cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13040"] }
 rayon = "1.10"
@@ -22,3 +23,7 @@ path = "src/bin/bench.rs"
 [[bin]]
 name = "immutabledb-tpch"
 path = "src/bin/tpch.rs"
+
+[[bin]]
+name = "immutabledb-phase2"
+path = "src/bin/phase2_demo.rs"

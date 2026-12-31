@@ -73,3 +73,18 @@ Run `immutabledb-tpch` on the exact same dataset (verifying bit-exact CUDA vs CP
 cargo run --release --features cuda --bin immutabledb-tpch -- \
   --input lineitem_sf10.bin --iters 20 --backend both
 ```
+
+### 5. Phase 2 Demo (Staged Mutations, Manual `OPTIMIZE`, Zone-Map Pruning & Hybrid GPU/CPU Execution)
+
+Run on CPU (macOS / Linux):
+
+```bash
+cargo run --release --bin immutabledb-phase2 -- --rows 400000 --segments 4
+```
+
+Run on CUDA (Linux / NVIDIA GPU) — set `--vram-budget-mb` smaller than the working set to exercise concurrent hybrid VRAM (CUDA) + Host-RAM (CPU) execution and heat-based promotion:
+
+```bash
+cargo run --release --features cuda --bin immutabledb-phase2 -- \
+  --rows 4000000 --segments 4 --vram-budget-mb 64
+```

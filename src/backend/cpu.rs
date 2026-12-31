@@ -46,6 +46,45 @@ impl ExecutionBackend for CpuBackend {
         self.cache.clear();
     }
 
+    fn evict_segment_cache(&mut self, segment_id: u64) {
+        self.cache.evict_segment(segment_id);
+    }
+
+    fn top_k_cached_predicates(&self, segment_id: u64, k: usize) -> Vec<Predicate> {
+        self.cache.top_k_predicates_for_segment(segment_id, k)
+    }
+
+    fn prewarm_predicates(
+        &mut self,
+        resident: &Self::Resident,
+        predicates: &[Predicate],
+    ) -> Result<usize, String> {
+        let mut warmed = 0usize;
+        let mut bytes = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for pred in predicates {
+            let filter = Filter::Pred(pred.clone());
+            // Use BSI when available, falling back to raw if column has no BSI.
+            let use_bsi = match resident.segment.column(pred.column()) {
+                Some(ColumnData::U8 { bsi: Some(_), .. })
+                | Some(ColumnData::U16 { bsi: Some(_), .. })
+                | Some(ColumnData::U32 { bsi: Some(_), .. }) => true,
+                _ => false,
+            };
+            self.eval_filter_bitmap(
+                &resident.segment,
+                &filter,
+                use_bsi,
+                &mut bytes,
+                &mut hits,
+                &mut misses,
+            )?;
+            warmed += 1;
+        }
+        Ok(warmed)
+    }
+
     fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
     }

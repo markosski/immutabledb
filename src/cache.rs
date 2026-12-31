@@ -139,6 +139,30 @@ impl<B> BitmapCache<B> {
         true
     }
 
+    /// Return up to `k` hottest cached predicates for a segment, ordered by
+    /// cost-weighted value (`hits * bytes_saved_per_scan`, tie-broken by recency).
+    /// Used by `OPTIMIZE` to pre-warm replacement segments before manifest swap.
+    pub fn top_k_predicates_for_segment(&self, segment_id: u64, k: usize) -> Vec<Predicate> {
+        if k == 0 {
+            return Vec::new();
+        }
+        let mut ranked: Vec<((u64, u64), &Predicate)> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| key.segment_id == segment_id)
+            .map(|(key, entry)| {
+                let score = entry.hits.saturating_mul(entry.bytes_saved_per_scan as u64);
+                ((score, entry.last_access_tick), &key.predicate)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        ranked
+            .into_iter()
+            .take(k)
+            .map(|(_, pred)| pred.clone())
+            .collect()
+    }
+
     /// Reclaim all cached bitmaps belonging to a retired immutable segment.
     pub fn evict_segment(&mut self, segment_id: u64) {
         self.entries.retain(|k, v| {

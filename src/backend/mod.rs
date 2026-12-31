@@ -3,7 +3,7 @@ pub mod cpu;
 pub mod cuda;
 
 use crate::cache::CacheStats;
-use crate::query::Query;
+use crate::query::{Predicate, Query};
 use crate::segment::Segment;
 use crate::tpch::TpchQ1Result;
 use std::fmt;
@@ -81,6 +81,16 @@ pub trait ExecutionBackend {
     ) -> Result<TpchQ1Result, String>;
 
     fn clear_cache(&mut self);
+
+    fn evict_segment_cache(&mut self, segment_id: u64);
+
+    fn top_k_cached_predicates(&self, segment_id: u64, k: usize) -> Vec<Predicate>;
+
+    fn prewarm_predicates(
+        &mut self,
+        resident: &Self::Resident,
+        predicates: &[Predicate],
+    ) -> Result<usize, String>;
 
     fn cache_stats(&self) -> CacheStats;
 }
