@@ -88,3 +88,43 @@ Run on CUDA (Linux / NVIDIA GPU) — set `--vram-budget-mb` smaller than the wor
 cargo run --release --features cuda --bin immutabledb-phase2 -- \
   --rows 4000000 --segments 4 --vram-budget-mb 64
 ```
+
+### 6. Phase 3 Interactive SQL REPL, DDL, & CSV Loader (`immutabledb-sql`)
+
+Starts clean with zero hardcoded tables — define schemas with standard SQL `CREATE TABLE`, bulk-load CSVs with `COPY ... FROM`, publish with `OPTIMIZE`, and query with Tier 1 / Tier 2 `PREPARE` + `EXECUTE`:
+
+```bash
+cargo run --release --features cuda --bin immutabledb-sql -- --segment-rows 1000000 --vram-budget-mb 4096
+```
+
+Example session (or pass `-f script.sql` / `-e "..."` to run non-interactively):
+
+```sql
+CREATE TABLE customers (
+    id INT PRIMARY KEY,
+    age TINYINT,
+    state UTINYINT,
+    income INT,
+    married BOOLEAN,
+    owns_house BOOLEAN
+);
+
+COPY customers FROM 'customers.csv' (FORMAT CSV, HEADER true);
+OPTIMIZE customers;
+
+-- Tier 1 pre-compiled primitives (0 ms compile):
+SELECT state, COUNT(*), SUM(income), MIN(age), MAX(age), AVG(income)
+FROM customers
+WHERE age >= 30 AND married = true
+GROUP BY state
+ORDER BY state
+LIMIT 10;
+
+-- Tier 2 NVRTC JIT with zero cold-start via PREPARE / EXECUTE:
+PREPARE weighted AS
+    SELECT SUM(income * ($1 - age)) AS score
+    FROM customers
+    WHERE age >= $2;
+
+EXECUTE weighted(100, 30);
+```

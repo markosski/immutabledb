@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColumnType {
     Bool,
     U8,
@@ -158,6 +158,11 @@ impl Row {
 pub enum StagedMutation {
     Insert { key: u64, row: Row },
     Update { key: u64, row: Row },
+    /// Partial column update (used by SQL `UPDATE table SET col = val WHERE pk = key`).
+    Patch {
+        key: u64,
+        updates: Vec<(usize, ScalarValue)>,
+    },
     Delete { key: u64 },
 }
 
@@ -166,15 +171,154 @@ impl StagedMutation {
         match self {
             StagedMutation::Insert { key, .. }
             | StagedMutation::Update { key, .. }
+            | StagedMutation::Patch { key, .. }
             | StagedMutation::Delete { key } => *key,
         }
     }
 }
 
-/// Thread-safe staging log for `INSERT`, `UPDATE`, and `DELETE` operations.
+/// Columnar batch used by bulk loaders (`COPY ... FROM`) so millions of rows can be
+/// staged without per-row `Vec<ScalarValue>` heap allocations (ADR-0009 Option A).
+#[derive(Debug, Clone)]
+pub enum ColumnBuffer {
+    Bool(Vec<bool>),
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl ColumnBuffer {
+    pub fn len(&self) -> usize {
+        match self {
+            ColumnBuffer::Bool(v) => v.len(),
+            ColumnBuffer::U8(v) => v.len(),
+            ColumnBuffer::U16(v) => v.len(),
+            ColumnBuffer::U32(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get_scalar(&self, row: usize) -> ScalarValue {
+        match self {
+            ColumnBuffer::Bool(v) => ScalarValue::Bool(v[row]),
+            ColumnBuffer::U8(v) => ScalarValue::U8(v[row]),
+            ColumnBuffer::U16(v) => ScalarValue::U16(v[row]),
+            ColumnBuffer::U32(v) => ScalarValue::U32(v[row]),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnarBatch {
+    pub num_rows: usize,
+    pub columns: Vec<ColumnBuffer>,
+    pub min_pk: u64,
+    pub max_pk: u64,
+}
+
+/// Compile a columnar batch directly into an immutable `Segment` (chunked range `start..end`).
+pub fn compile_columnar_slice(
+    id: u64,
+    schema: &TableSchema,
+    batch: &ColumnarBatch,
+    start: usize,
+    end: usize,
+) -> Result<Segment, String> {
+    let n = end - start;
+    let mut seg = Segment::new(id, n);
+
+    for (col_idx, spec) in schema.columns.iter().enumerate() {
+        let col_data = match (&spec.col_type, &batch.columns[col_idx]) {
+            (ColumnType::Bool, ColumnBuffer::Bool(vals)) => {
+                let mut bm = Bitmap::new_zeroed(n);
+                for (r, &v) in vals[start..end].iter().enumerate() {
+                    if v {
+                        bm.set(r);
+                    }
+                }
+                ColumnData::Bool { bitmap: bm }
+            }
+            (ColumnType::U8, ColumnBuffer::U8(vals)) => {
+                let slice = &vals[start..end];
+                let mut raw = AlignedVec::<u8>::new_zeroed(n);
+                raw.as_mut_slice().copy_from_slice(slice);
+                let max_v = slice.iter().copied().max().unwrap_or(0);
+                let bsi = if spec.build_bsi {
+                    let bw = if max_v == 0 {
+                        1
+                    } else {
+                        (8 - max_v.leading_zeros()) as usize
+                    };
+                    Some(BitSlicedIndex::from_u8(raw.as_slice(), bw))
+                } else {
+                    None
+                };
+                let eq_bitmaps = if spec.build_eq_bitmaps {
+                    let card = (max_v as usize) + 1;
+                    let mut bms: Vec<Bitmap> = (0..card).map(|_| Bitmap::new_zeroed(n)).collect();
+                    for (r, &v) in slice.iter().enumerate() {
+                        bms[v as usize].set(r);
+                    }
+                    Some(bms)
+                } else {
+                    None
+                };
+                ColumnData::U8 {
+                    raw,
+                    bsi,
+                    eq_bitmaps,
+                }
+            }
+            (ColumnType::U16, ColumnBuffer::U16(vals)) => {
+                let slice = &vals[start..end];
+                let mut raw = AlignedVec::<u16>::new_zeroed(n);
+                raw.as_mut_slice().copy_from_slice(slice);
+                let max_v = slice.iter().copied().max().unwrap_or(0);
+                let bsi = if spec.build_bsi {
+                    let bw = if max_v == 0 {
+                        1
+                    } else {
+                        (16 - max_v.leading_zeros()) as usize
+                    };
+                    Some(BitSlicedIndex::from_u16(raw.as_slice(), bw))
+                } else {
+                    None
+                };
+                ColumnData::U16 { raw, bsi }
+            }
+            (ColumnType::U32, ColumnBuffer::U32(vals)) => {
+                let slice = &vals[start..end];
+                let mut raw = AlignedVec::<u32>::new_zeroed(n);
+                raw.as_mut_slice().copy_from_slice(slice);
+                let max_v = slice.iter().copied().max().unwrap_or(0);
+                let bsi = if spec.build_bsi {
+                    let bw = if max_v == 0 {
+                        1
+                    } else {
+                        (32 - max_v.leading_zeros()) as usize
+                    };
+                    Some(BitSlicedIndex::from_u32(raw.as_slice(), bw))
+                } else {
+                    None
+                };
+                ColumnData::U32 { raw, bsi }
+            }
+            _ => return Err(format!("column buffer type mismatch for '{}'", spec.name)),
+        };
+        seg.add_column(spec.name.clone(), col_data);
+    }
+
+    Ok(seg)
+}
+
+/// Thread-safe staging log for `INSERT`, `UPDATE`, `DELETE`, and bulk `COPY` operations.
 #[derive(Debug, Default)]
 pub struct StagingLog {
     entries: Mutex<Vec<StagedMutation>>,
+    bulk_batches: Mutex<Vec<ColumnarBatch>>,
 }
 
 impl StagingLog {
@@ -196,19 +340,68 @@ impl StagingLog {
         Ok(key)
     }
 
+    pub fn append_patch(
+        &self,
+        schema: &TableSchema,
+        key: u64,
+        updates: Vec<(usize, ScalarValue)>,
+    ) -> Result<(), String> {
+        for &(col_idx, val) in &updates {
+            let spec = schema
+                .columns
+                .get(col_idx)
+                .ok_or_else(|| format!("column index {col_idx} out of bounds"))?;
+            let ok = matches!(
+                (spec.col_type, val),
+                (ColumnType::Bool, ScalarValue::Bool(_))
+                    | (ColumnType::U8, ScalarValue::U8(_))
+                    | (ColumnType::U16, ScalarValue::U16(_))
+                    | (ColumnType::U32, ScalarValue::U32(_))
+            );
+            if !ok {
+                return Err(format!(
+                    "type mismatch for column '{}': expected {:?}",
+                    spec.name, spec.col_type
+                ));
+            }
+        }
+        let mut guard = self.entries.lock().unwrap();
+        guard.push(StagedMutation::Patch { key, updates });
+        Ok(())
+    }
+
     pub fn append_delete(&self, key: u64) {
         let mut guard = self.entries.lock().unwrap();
         guard.push(StagedMutation::Delete { key });
     }
 
+    pub fn append_bulk_batch(&self, batch: ColumnarBatch) {
+        if batch.num_rows > 0 {
+            self.bulk_batches.lock().unwrap().push(batch);
+        }
+    }
+
     pub fn pending_count(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        let row_muts = self.entries.lock().unwrap().len();
+        let bulk_rows: usize = self
+            .bulk_batches
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows)
+            .sum();
+        row_muts + bulk_rows
     }
 
     /// Atomically drains the currently staged mutations for an `OPTIMIZE` pass.
     /// Any mutations appended after this call remain queued for the next `OPTIMIZE`.
     pub fn take_batch(&self) -> Vec<StagedMutation> {
         let mut guard = self.entries.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn take_bulk_batches(&self) -> Vec<ColumnarBatch> {
+        let mut guard = self.bulk_batches.lock().unwrap();
         std::mem::take(&mut *guard)
     }
 }
@@ -387,6 +580,13 @@ pub fn reconcile_and_compile(
         match m {
             StagedMutation::Insert { key, row } | StagedMutation::Update { key, row } => {
                 live_rows.insert(key, row);
+            }
+            StagedMutation::Patch { key, updates } => {
+                if let Some(existing) = live_rows.get_mut(&key) {
+                    for (col_idx, val) in updates {
+                        existing.values[col_idx] = val;
+                    }
+                }
             }
             StagedMutation::Delete { key } => {
                 live_rows.remove(&key);

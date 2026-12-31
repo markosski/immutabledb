@@ -1,10 +1,12 @@
-use crate::backend::{ExecutionBackend, ExecutionResult, Strategy};
+use crate::backend::{AggPlanItem, ExecutionBackend, ExecutionResult, SegmentAggOutput, Strategy};
 use crate::bitmap::{AlignedVec, Bitmap};
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
+use crate::expr::{eval_masked_expr_agg_cpu, AggKind, NormalizedExpr, PartialAggState};
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
 use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const PARALLEL_WORD_THRESHOLD: usize = 25_000;
@@ -22,6 +24,225 @@ impl CpuBackend {
         Self {
             cache: BitmapCache::new(policy),
         }
+    }
+
+    /// Phase 3 unified Tier 1 + Tier 2 aggregate executor on CPU (supports
+    /// `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, arbitrary expressions, and `GROUP BY`).
+    pub fn execute_aggs(
+        &mut self,
+        resident: &CpuResidentSegment,
+        filter: Option<&Filter>,
+        group_by: &[String],
+        aggs: &[AggPlanItem],
+        strategy: Strategy,
+    ) -> Result<SegmentAggOutput, String> {
+        let seg = &resident.segment;
+        let mut bytes_accessed = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+
+        let mask = match filter {
+            Some(f) => match strategy {
+                Strategy::Bsi => Arc::new(eval_filter_bsi(seg, f, &mut bytes_accessed)?),
+                Strategy::BsiWithCache => self.eval_filter_bitmap(
+                    seg,
+                    f,
+                    true,
+                    &mut bytes_accessed,
+                    &mut hits,
+                    &mut misses,
+                )?,
+                _ => self.eval_filter_bitmap(
+                    seg,
+                    f,
+                    false,
+                    &mut bytes_accessed,
+                    &mut hits,
+                    &mut misses,
+                )?,
+            },
+            None => Arc::new(Bitmap::new_ones(seg.num_rows)),
+        };
+
+        if group_by.is_empty() {
+            let row_count = mask.count_ones();
+            let mut states = Vec::with_capacity(aggs.len());
+            for agg in aggs {
+                let st = match agg.kind {
+                    AggKind::Count => PartialAggState::Count(row_count),
+                    _ => {
+                        if let Some(col_name) = agg.expr.as_ref().and_then(|e| e.as_simple_column())
+                        {
+                            match agg.kind {
+                                AggKind::Sum => {
+                                    let (s, sb) = masked_sum_bsi_or_raw(seg, col_name, &mask)?;
+                                    bytes_accessed += sb;
+                                    PartialAggState::Sum {
+                                        sum: s as i64,
+                                        count: row_count,
+                                    }
+                                }
+                                AggKind::Avg => {
+                                    let (s, sb) = masked_sum_bsi_or_raw(seg, col_name, &mask)?;
+                                    bytes_accessed += sb;
+                                    PartialAggState::Avg {
+                                        sum: s as i64,
+                                        count: row_count,
+                                    }
+                                }
+                                AggKind::Min => {
+                                    let (v, mb) = masked_minmax_bsi_or_raw(seg, col_name, &mask, false)?;
+                                    bytes_accessed += mb;
+                                    PartialAggState::Min(v.map(|x| x as i64))
+                                }
+                                AggKind::Max => {
+                                    let (v, mb) = masked_minmax_bsi_or_raw(seg, col_name, &mask, true)?;
+                                    bytes_accessed += mb;
+                                    PartialAggState::Max(v.map(|x| x as i64))
+                                }
+                                AggKind::Count => unreachable!(),
+                            }
+                        } else if let Some(bound) = &agg.bound {
+                            let (st, eb) = eval_masked_expr_agg_cpu(seg, bound, &mask)?;
+                            bytes_accessed += eb;
+                            st
+                        } else {
+                            return Err(format!("missing expression for aggregate '{}'", agg.alias));
+                        }
+                    }
+                };
+                states.push(st);
+            }
+            let mut groups = HashMap::with_capacity(1);
+            groups.insert(Vec::new(), states);
+            return Ok(SegmentAggOutput {
+                groups,
+                bytes_accessed,
+                cache_hits: hits,
+                cache_misses: misses,
+                jit_compiled: 0,
+            });
+        }
+
+        // General GROUP BY on CPU (parallel chunked hash aggregation with zero-word skipping).
+        let group_cols: Vec<&ColumnData> = group_by
+            .iter()
+            .map(|c| {
+                seg.column(c)
+                    .ok_or_else(|| format!("missing GROUP BY column '{c}'"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        enum CpuAggEval<'a> {
+            Count,
+            SimpleCol(&'a ColumnData),
+            Bound(Vec<&'a ColumnData>, &'a [i64], &'a NormalizedExpr),
+        }
+
+        let agg_evals: Vec<(AggKind, CpuAggEval)> = aggs
+            .iter()
+            .map(|a| -> Result<_, String> {
+                if a.kind == AggKind::Count {
+                    return Ok((AggKind::Count, CpuAggEval::Count));
+                }
+                if let Some(col_name) = a.expr.as_ref().and_then(|e| e.as_simple_column()) {
+                    let c = seg
+                        .column(col_name)
+                        .ok_or_else(|| format!("missing agg column '{col_name}'"))?;
+                    Ok((a.kind, CpuAggEval::SimpleCol(c)))
+                } else if let Some(b) = &a.bound {
+                    let cols = b
+                        .col_names
+                        .iter()
+                        .map(|cn| {
+                            seg.column(cn)
+                                .ok_or_else(|| format!("missing expr column '{cn}'"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((a.kind, CpuAggEval::Bound(cols, &b.consts, &b.shape.body)))
+                } else {
+                    Err(format!("missing expression for aggregate '{}'", a.alias))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for c in &group_cols {
+            bytes_accessed += c.raw_byte_len();
+        }
+        bytes_accessed += mask.byte_len();
+
+        let m_words = mask.words();
+        let chunk_w = 1024;
+        let groups = (0..m_words.len().div_ceil(chunk_w))
+            .into_par_iter()
+            .map(|c| {
+                let ws = c * chunk_w;
+                let we = (ws + chunk_w).min(m_words.len());
+                let mut local: HashMap<Vec<i64>, Vec<PartialAggState>> = HashMap::new();
+                for w in ws..we {
+                    let mut m = m_words[w];
+                    if m == 0 {
+                        continue;
+                    }
+                    let base = w * 64;
+                    while m != 0 {
+                        let tz = m.trailing_zeros() as usize;
+                        let r = base + tz;
+                        let key: Vec<i64> = group_cols
+                            .iter()
+                            .map(|col| read_col_i64(col, r))
+                            .collect();
+                        let entry = local.entry(key).or_insert_with(|| {
+                            agg_evals
+                                .iter()
+                                .map(|(k, _)| PartialAggState::empty(*k))
+                                .collect()
+                        });
+                        for (idx, (_, eval)) in agg_evals.iter().enumerate() {
+                            match eval {
+                                CpuAggEval::Count => {
+                                    if let PartialAggState::Count(cnt) = &mut entry[idx] {
+                                        *cnt += 1;
+                                    }
+                                }
+                                CpuAggEval::SimpleCol(col) => {
+                                    let v = read_col_i64(col, r);
+                                    update_partial(&mut entry[idx], v);
+                                }
+                                CpuAggEval::Bound(cols, consts, body) => {
+                                    let v = eval_norm_inline(body, cols, consts, r);
+                                    update_partial(&mut entry[idx], v);
+                                }
+                            }
+                        }
+                        m &= m - 1;
+                    }
+                }
+                local
+            })
+            .reduce(HashMap::new, |mut a, b| {
+                for (k, states) in b {
+                    match a.get_mut(&k) {
+                        Some(existing) => {
+                            for (dst, src) in existing.iter_mut().zip(states) {
+                                dst.merge(src);
+                            }
+                        }
+                        None => {
+                            a.insert(k, states);
+                        }
+                    }
+                }
+                a
+            });
+
+        Ok(SegmentAggOutput {
+            groups,
+            bytes_accessed,
+            cache_hits: hits,
+            cache_misses: misses,
+            jit_compiled: 0,
+        })
     }
 }
 
@@ -1162,6 +1383,105 @@ fn masked_sum_bsi(seg: &Segment, col_name: &str, mask: &Bitmap) -> Result<(u64, 
 }
 
 /// Strategy 4: Pure Bit-Sliced Index execution (cold, no cache).
+#[inline]
+fn read_col_i64(col: &ColumnData, row: usize) -> i64 {
+    match col {
+        ColumnData::Bool { bitmap } => bitmap.get(row) as i64,
+        ColumnData::U8 { raw, .. } => raw[row] as i64,
+        ColumnData::U16 { raw, .. } => raw[row] as i64,
+        ColumnData::U32 { raw, .. } => raw[row] as i64,
+    }
+}
+
+#[inline]
+fn eval_norm_inline(expr: &NormalizedExpr, cols: &[&ColumnData], consts: &[i64], row: usize) -> i64 {
+    match expr {
+        NormalizedExpr::Col(idx) => read_col_i64(cols[*idx], row),
+        NormalizedExpr::Const(idx) => consts[*idx],
+        NormalizedExpr::Binary { left, op, right } => {
+            let l = eval_norm_inline(left, cols, consts, row);
+            let r = eval_norm_inline(right, cols, consts, row);
+            match op {
+                crate::expr::ArithOp::Add => l.wrapping_add(r),
+                crate::expr::ArithOp::Sub => l.wrapping_sub(r),
+                crate::expr::ArithOp::Mul => l.wrapping_mul(r),
+                crate::expr::ArithOp::Div => {
+                    if r == 0 {
+                        0
+                    } else {
+                        l / r
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn update_partial(state: &mut PartialAggState, v: i64) {
+    match state {
+        PartialAggState::Count(c) => *c += 1,
+        PartialAggState::Sum { sum, count } | PartialAggState::Avg { sum, count } => {
+            *sum = sum.wrapping_add(v);
+            *count += 1;
+        }
+        PartialAggState::Min(cur) => {
+            *cur = Some(cur.map_or(v, |x| x.min(v)));
+        }
+        PartialAggState::Max(cur) => {
+            *cur = Some(cur.map_or(v, |x| x.max(v)));
+        }
+    }
+}
+
+fn masked_sum_bsi_or_raw(seg: &Segment, col_name: &str, mask: &Bitmap) -> Result<(u64, usize), String> {
+    match seg.column(col_name) {
+        Some(ColumnData::U8 { bsi: Some(_), .. })
+        | Some(ColumnData::U16 { bsi: Some(_), .. })
+        | Some(ColumnData::U32 { bsi: Some(_), .. }) => masked_sum_bsi(seg, col_name, mask),
+        _ => masked_sum_raw(seg, col_name, mask),
+    }
+}
+
+fn masked_minmax_bsi_or_raw(
+    seg: &Segment,
+    col_name: &str,
+    mask: &Bitmap,
+    is_max: bool,
+) -> Result<(Option<u64>, usize), String> {
+    match seg.column(col_name) {
+        Some(ColumnData::U8 { bsi: Some(b), .. })
+        | Some(ColumnData::U16 { bsi: Some(b), .. })
+        | Some(ColumnData::U32 { bsi: Some(b), .. }) => {
+            let v = if is_max {
+                b.max_masked(mask)
+            } else {
+                b.min_masked(mask)
+            };
+            Ok((v, mask.byte_len() + b.byte_len()))
+        }
+        Some(col) => {
+            let m_words = mask.words();
+            let mut best: Option<u64> = None;
+            for (w, &word) in m_words.iter().enumerate() {
+                let mut m = word;
+                let base = w * 64;
+                while m != 0 {
+                    let r = base + m.trailing_zeros() as usize;
+                    let v = read_col_i64(col, r) as u64;
+                    best = Some(match best {
+                        Some(cur) => if is_max { cur.max(v) } else { cur.min(v) },
+                        None => v,
+                    });
+                    m &= m - 1;
+                }
+            }
+            Ok((best, mask.byte_len() + col.raw_byte_len()))
+        }
+        None => Err(format!("missing column '{col_name}'")),
+    }
+}
+
 fn execute_bsi(seg: &Segment, query: &Query) -> Result<ExecutionResult, String> {
     let mut bytes_accessed = 0usize;
     let mask = eval_filter_bsi(seg, &query.filter, &mut bytes_accessed)?;

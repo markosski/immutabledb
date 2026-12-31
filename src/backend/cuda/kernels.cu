@@ -550,3 +550,132 @@ extern "C" __global__ void masked_tpch_q1(
 
     TPCH_Q1_FLUSH(out_groups);
 }
+
+// ============================================================================
+// Phase 3 Tier 1 Dataset-Agnostic Primitives (ADR-0010):
+// BSI MIN/MAX bit-plane narrowing + Generic u8 GROUP BY (count, sum, min, max)
+// ============================================================================
+
+extern "C" __global__ void bsi_slice_any(
+    const uint64_t* __restrict__ candidates,
+    const uint64_t* __restrict__ slice,
+    int want_one,
+    unsigned int* __restrict__ out_flag,
+    size_t n_words
+) {
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)blockDim.x * gridDim.x;
+    int found = 0;
+    for (size_t i = tid; i < n_words; i += stride) {
+        uint64_t c = candidates[i];
+        if (c == 0ULL) continue;
+        uint64_t b = slice[i];
+        uint64_t m = want_one ? (c & b) : (c & ~b);
+        if (m != 0ULL) {
+            found = 1;
+            break;
+        }
+    }
+    if (__syncthreads_or(found) && threadIdx.x == 0) {
+        atomicExch(out_flag, 1U);
+    }
+}
+
+extern "C" __global__ void bsi_slice_narrow(
+    uint64_t* __restrict__ candidates,
+    const uint64_t* __restrict__ slice,
+    int want_one,
+    size_t n_words
+) {
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)blockDim.x * gridDim.x;
+    for (size_t i = tid; i < n_words; i += stride) {
+        uint64_t c = candidates[i];
+        if (c == 0ULL) continue;
+        uint64_t b = slice[i];
+        candidates[i] = want_one ? (c & b) : (c & ~b);
+    }
+}
+
+extern "C" __global__ void grouped_agg_u8_count(
+    const uint64_t* __restrict__ mask,
+    const uint8_t* __restrict__ keys,
+    unsigned long long* __restrict__ out_cnt,
+    size_t n_words
+) {
+    __shared__ unsigned long long s_cnt[256];
+    s_cnt[threadIdx.x] = 0ULL;
+    __syncthreads();
+
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)blockDim.x * gridDim.x;
+    for (size_t w = tid; w < n_words; w += stride) {
+        uint64_t m = mask[w];
+        if (m == 0ULL) continue;
+        size_t base = w << 6;
+        while (m != 0ULL) {
+            int bit = __ffsll((long long)m) - 1;
+            size_t r = base + (size_t)bit;
+            atomicAdd(&s_cnt[keys[r]], 1ULL);
+            m &= m - 1ULL;
+        }
+    }
+    __syncthreads();
+
+    if (s_cnt[threadIdx.x] > 0ULL) {
+        atomicAdd(&out_cnt[threadIdx.x], s_cnt[threadIdx.x]);
+    }
+}
+
+#define DEFINE_GROUPED_AGG_U8(NAME, VAL_T)                                     \
+extern "C" __global__ void NAME(                                               \
+    const uint64_t* __restrict__ mask,                                         \
+    const uint8_t* __restrict__ keys,                                          \
+    const VAL_T* __restrict__ vals,                                            \
+    unsigned long long* __restrict__ out_cnt,                                  \
+    unsigned long long* __restrict__ out_sum,                                  \
+    unsigned long long* __restrict__ out_min,                                  \
+    unsigned long long* __restrict__ out_max,                                  \
+    size_t n_words                                                             \
+) {                                                                            \
+    __shared__ unsigned long long s_cnt[256];                                  \
+    __shared__ unsigned long long s_sum[256];                                  \
+    __shared__ unsigned long long s_min[256];                                  \
+    __shared__ unsigned long long s_max[256];                                  \
+    s_cnt[threadIdx.x] = 0ULL;                                                 \
+    s_sum[threadIdx.x] = 0ULL;                                                 \
+    s_min[threadIdx.x] = 18446744073709551615ULL;                              \
+    s_max[threadIdx.x] = 0ULL;                                                 \
+    __syncthreads();                                                           \
+                                                                               \
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;                \
+    size_t stride = (size_t)blockDim.x * gridDim.x;                            \
+    for (size_t w = tid; w < n_words; w += stride) {                           \
+        uint64_t m = mask[w];                                                  \
+        if (m == 0ULL) continue;                                               \
+        size_t base = w << 6;                                                  \
+        while (m != 0ULL) {                                                    \
+            int bit = __ffsll((long long)m) - 1;                               \
+            size_t r = base + (size_t)bit;                                     \
+            int k = (int)keys[r];                                              \
+            unsigned long long v = (unsigned long long)vals[r];                \
+            atomicAdd(&s_cnt[k], 1ULL);                                        \
+            atomicAdd(&s_sum[k], v);                                           \
+            atomicMin(&s_min[k], v);                                           \
+            atomicMax(&s_max[k], v);                                           \
+            m &= m - 1ULL;                                                     \
+        }                                                                      \
+    }                                                                          \
+    __syncthreads();                                                           \
+                                                                               \
+    if (s_cnt[threadIdx.x] > 0ULL) {                                           \
+        atomicAdd(&out_cnt[threadIdx.x], s_cnt[threadIdx.x]);                  \
+        atomicAdd(&out_sum[threadIdx.x], s_sum[threadIdx.x]);                  \
+        atomicMin(&out_min[threadIdx.x], s_min[threadIdx.x]);                  \
+        atomicMax(&out_max[threadIdx.x], s_max[threadIdx.x]);                  \
+    }                                                                          \
+}
+
+DEFINE_GROUPED_AGG_U8(grouped_agg_u8_u8, uint8_t)
+DEFINE_GROUPED_AGG_U8(grouped_agg_u8_u16, uint16_t)
+DEFINE_GROUPED_AGG_U8(grouped_agg_u8_u32, uint32_t)

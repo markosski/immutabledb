@@ -1,0 +1,1338 @@
+use crate::backend::AggPlanItem;
+use crate::expr::{AggKind, AggValue, ArithOp, Expr, ExprShape};
+use crate::query::{CompareOp, Filter, Predicate};
+use crate::storage::{ColumnSpec, ColumnType, Row, ScalarValue, TableSchema};
+use sqlparser::ast::{
+    self, BinaryOperator, ColumnOption, CopyOption, CopySource, CopyTarget, DataType,
+    Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, OrderByExpr,
+    SelectItem, SetExpr, Statement, TableConstraint, TableFactor, UnaryOperator, Value,
+};
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::Parser;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionTier {
+    /// 100% handled by startup-compiled Tier 1 BSI/bitmap/group-by primitives (0 ms compile).
+    Tier1PreCompiled,
+    /// Contains arbitrary cross-column arithmetic compiled via Tier 2 NVRTC JIT cache.
+    Tier2Jit,
+}
+
+impl fmt::Display for ExecutionTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExecutionTier::Tier1PreCompiled => write!(f, "Tier1(pre-compiled)"),
+            ExecutionTier::Tier2Jit => write!(f, "Tier2(NVRTC-JIT)"),
+        }
+    }
+}
+
+/// Filter value that can be either a static literal or a `$N` prepared-statement parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterValue {
+    Literal(u64),
+    Param(usize),
+}
+
+impl FilterValue {
+    fn resolve(&self, params: &[i64]) -> Result<u64, String> {
+        match *self {
+            FilterValue::Literal(v) => Ok(v),
+            FilterValue::Param(p) => {
+                if p == 0 || p > params.len() {
+                    return Err(format!(
+                        "missing parameter ${p} (provided {} params)",
+                        params.len()
+                    ));
+                }
+                let v = params[p - 1];
+                if v < 0 {
+                    return Err(format!("parameter ${p} ({v}) must be non-negative for unsigned column"));
+                }
+                Ok(v as u64)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamPredicate {
+    Bool {
+        column: String,
+        value: bool,
+    },
+    Int {
+        column: String,
+        op: CompareOp,
+        value: FilterValue,
+        high: Option<FilterValue>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamFilter {
+    Pred(ParamPredicate),
+    And(Vec<ParamFilter>),
+    Or(Vec<ParamFilter>),
+    Not(Box<ParamFilter>),
+}
+
+impl ParamFilter {
+    pub fn bind(&self, params: &[i64]) -> Result<Filter, String> {
+        match self {
+            ParamFilter::Pred(ParamPredicate::Bool { column, value }) => {
+                Ok(Filter::Pred(Predicate::Bool {
+                    column: column.clone(),
+                    value: *value,
+                }))
+            }
+            ParamFilter::Pred(ParamPredicate::Int {
+                column,
+                op,
+                value,
+                high,
+            }) => Ok(Filter::Pred(Predicate::Int {
+                column: column.clone(),
+                op: *op,
+                value: value.resolve(params)?,
+                high: match high {
+                    Some(h) => Some(h.resolve(params)?),
+                    None => None,
+                },
+            })),
+            ParamFilter::And(children) => Ok(Filter::And(
+                children
+                    .iter()
+                    .map(|c| c.bind(params))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            ParamFilter::Or(children) => Ok(Filter::Or(
+                children
+                    .iter()
+                    .map(|c| c.bind(params))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            ParamFilter::Not(inner) => Ok(Filter::Not(Box::new(inner.bind(params)?))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ProjectionItem {
+    GroupCol { alias: String, group_idx: usize },
+    Agg { alias: String, agg_idx: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct AggDef {
+    pub alias: String,
+    pub kind: AggKind,
+    pub expr: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrderByItem {
+    pub col_idx: usize,
+    pub asc: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectPlan {
+    pub projections: Vec<ProjectionItem>,
+    pub group_by: Vec<String>,
+    pub aggs: Vec<AggDef>,
+    pub filter: Option<ParamFilter>,
+    pub order_by: Vec<OrderByItem>,
+    pub limit: Option<usize>,
+    pub tier: ExecutionTier,
+    pub tier2_shapes: Vec<ExprShape>,
+}
+
+impl SelectPlan {
+    pub fn bind_aggs(&self, schema: &TableSchema, params: &[i64]) -> Result<Vec<AggPlanItem>, String> {
+        self.aggs
+            .iter()
+            .map(|a| {
+                let bound = match (&a.expr, a.kind) {
+                    (Some(expr), kind) if kind != AggKind::Count && expr.as_simple_column().is_none() => {
+                        Some(expr.bind(kind, schema, params)?)
+                    }
+                    _ => None,
+                };
+                Ok(AggPlanItem {
+                    alias: a.alias.clone(),
+                    kind: a.kind,
+                    expr: a.expr.clone(),
+                    bound,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Prepared analytical query (ADR-0010):
+/// Parsed, validated against `TableSchema`, and eagerly JIT-compiled for Tier 2
+/// expressions so `execute_prepared()` incurs 0 ms parse and 0 ms compile overhead.
+#[derive(Debug, Clone)]
+pub struct PreparedQuery {
+    pub sql: String,
+    pub plan: SelectPlan,
+    pub compile_ms: f64,
+    pub kernels_compiled: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ParsedSql {
+    Select(SelectPlan),
+    Insert(Vec<Row>),
+    Update {
+        key: u64,
+        updates: Vec<(usize, ScalarValue)>,
+    },
+    Delete {
+        key: u64,
+    },
+    Optimize,
+    Prepare {
+        name: String,
+        inner_sql: String,
+    },
+    Execute {
+        name: String,
+        params: Vec<i64>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SqlQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<AggValue>>,
+    pub tier: ExecutionTier,
+    pub manifest_version: u64,
+    pub total_segments: usize,
+    pub pruned_segments: usize,
+    pub gpu_segments: usize,
+    pub cpu_segments: usize,
+    pub disk_segments: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub jit_compiled: usize,
+    pub exec_ms: f64,
+}
+
+impl SqlQueryResult {
+    pub fn format_table(&self) -> String {
+        let mut widths: Vec<usize> = self.columns.iter().map(|c| c.len()).collect();
+        let str_rows: Vec<Vec<String>> = self
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let s = v.to_string();
+                        if s.len() > widths[i] {
+                            widths[i] = s.len();
+                        }
+                        s
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut out = String::new();
+        let sep: String = widths
+            .iter()
+            .map(|&w| "-".repeat(w + 2))
+            .collect::<Vec<_>>()
+            .join("+");
+
+        // Header
+        let hdr: String = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!(" {:<width$} ", c, width = widths[i]))
+            .collect::<Vec<_>>()
+            .join("|");
+        out.push_str(&hdr);
+        out.push('\n');
+        out.push_str(&sep);
+        out.push('\n');
+
+        for row in &str_rows {
+            let line: String = row
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!(" {:>width$} ", v, width = widths[i]))
+                .collect::<Vec<_>>()
+                .join("|");
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Parse a SQL string into a [`ParsedSql`] validated against `schema`.
+pub fn parse_sql(sql: &str, schema: &TableSchema) -> Result<ParsedSql, String> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err("empty SQL statement".into());
+    }
+
+    // Handle `OPTIMIZE [table]` directly before sqlparser (not standard ANSI SQL).
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "OPTIMIZE" || upper.starts_with("OPTIMIZE ") {
+        return Ok(ParsedSql::Optimize);
+    }
+
+    // Handle `PREPARE <name> AS <select_sql>` directly for clean raw inner SQL preservation.
+    if upper.starts_with("PREPARE ") {
+        let rest = trimmed[8..].trim();
+        let as_pos = rest
+            .to_ascii_uppercase()
+            .find(" AS ")
+            .ok_or_else(|| "expected syntax: PREPARE <name> AS <SELECT ...>".to_string())?;
+        let name = rest[..as_pos].trim().to_string();
+        let inner_sql = rest[as_pos + 4..].trim().to_string();
+        if name.is_empty() || inner_sql.is_empty() {
+            return Err("invalid PREPARE syntax".into());
+        }
+        return Ok(ParsedSql::Prepare { name, inner_sql });
+    }
+
+    // Handle `EXECUTE <name> [(p1, p2, ...)]`.
+    if upper.starts_with("EXECUTE ") {
+        let rest = trimmed[8..].trim();
+        if let Some(open) = rest.find('(') {
+            let close = rest
+                .rfind(')')
+                .ok_or_else(|| "missing ')' in EXECUTE".to_string())?;
+            let name = rest[..open].trim().to_string();
+            let args_str = rest[open + 1..close].trim();
+            let params = if args_str.is_empty() {
+                Vec::new()
+            } else {
+                args_str
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<i64>()
+                            .map_err(|_| format!("invalid integer parameter '{}'", s.trim()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            return Ok(ParsedSql::Execute { name, params });
+        } else {
+            return Ok(ParsedSql::Execute {
+                name: rest.to_string(),
+                params: Vec::new(),
+            });
+        }
+    }
+
+    let dialect = GenericDialect {};
+    let stmts = Parser::parse_sql(&dialect, trimmed)
+        .map_err(|e| format!("SQL parse error: {e}"))?;
+    if stmts.len() != 1 {
+        return Err(format!("expected 1 SQL statement, got {}", stmts.len()));
+    }
+
+    match &stmts[0] {
+        Statement::Query(q) => Ok(ParsedSql::Select(plan_select(q, schema)?)),
+        Statement::Insert(ins) => Ok(ParsedSql::Insert(plan_insert(ins, schema)?)),
+        Statement::Update {
+            assignments,
+            selection,
+            ..
+        } => {
+            let (key, updates) = plan_update(assignments, selection.as_ref(), schema)?;
+            Ok(ParsedSql::Update { key, updates })
+        }
+        Statement::Delete(del) => {
+            let key = plan_delete(del.selection.as_ref(), schema)?;
+            Ok(ParsedSql::Delete { key })
+        }
+        other => Err(format!("unsupported SQL statement: {other}")),
+    }
+}
+
+fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, String> {
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return Err("only SELECT queries are supported".into());
+    };
+
+    // GROUP BY columns
+    let group_by: Vec<String> = match &sel.group_by {
+        GroupByExpr::Expressions(exprs, _) => exprs
+            .iter()
+            .map(|e| match e {
+                SqlExpr::Identifier(id) => {
+                    ensure_col_exists(schema, &id.value)?;
+                    Ok(id.value.clone())
+                }
+                _ => Err(format!("unsupported GROUP BY expression: {e}")),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        GroupByExpr::All(_) => return Err("GROUP BY ALL is not supported".into()),
+    };
+
+    // Projections
+    let mut projections = Vec::new();
+    let mut aggs = Vec::new();
+    let mut tier = ExecutionTier::Tier1PreCompiled;
+    let mut tier2_shapes = Vec::new();
+
+    for item in &sel.projection {
+        let (expr, explicit_alias) = match item {
+            SelectItem::UnnamedExpr(e) => (e, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+            _ => return Err(format!("unsupported SELECT item: {item}")),
+        };
+
+        match expr {
+            SqlExpr::Identifier(id) => {
+                let gidx = group_by
+                    .iter()
+                    .position(|g| g == &id.value)
+                    .ok_or_else(|| {
+                        format!(
+                            "column '{}' in SELECT must appear in GROUP BY or an aggregate function",
+                            id.value
+                        )
+                    })?;
+                projections.push(ProjectionItem::GroupCol {
+                    alias: explicit_alias.unwrap_or_else(|| id.value.clone()),
+                    group_idx: gidx,
+                });
+            }
+            SqlExpr::Function(func) => {
+                let fname = func.name.to_string().to_ascii_uppercase();
+                let kind = match fname.as_str() {
+                    "COUNT" => AggKind::Count,
+                    "SUM" => AggKind::Sum,
+                    "MIN" => AggKind::Min,
+                    "MAX" => AggKind::Max,
+                    "AVG" => AggKind::Avg,
+                    _ => return Err(format!("unsupported aggregate function: {fname}")),
+                };
+
+                let agg_expr = match kind {
+                    AggKind::Count => None,
+                    _ => {
+                        let args = match &func.args {
+                            FunctionArguments::List(list) => &list.args,
+                            _ => return Err(format!("{fname}() requires 1 argument")),
+                        };
+                        if args.len() != 1 {
+                            return Err(format!("{fname}() requires exactly 1 argument"));
+                        }
+                        let inner_sql = match &args[0] {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e,
+                            _ => return Err(format!("unsupported argument in {fname}()")),
+                        };
+                        let parsed_expr = convert_arith_expr(inner_sql, schema)?;
+                        if parsed_expr.as_simple_column().is_none() {
+                            tier = ExecutionTier::Tier2Jit;
+                            let shape = parsed_expr.shape_for_prepare(kind, schema)?;
+                            if !tier2_shapes.contains(&shape) {
+                                tier2_shapes.push(shape);
+                            }
+                        }
+                        Some(parsed_expr)
+                    }
+                };
+
+                let alias = explicit_alias.unwrap_or_else(|| expr.to_string());
+                let agg_idx = aggs.len();
+                aggs.push(AggDef {
+                    alias: alias.clone(),
+                    kind,
+                    expr: agg_expr,
+                });
+                projections.push(ProjectionItem::Agg { alias, agg_idx });
+            }
+            _ => return Err(format!("unsupported SELECT expression: {expr}")),
+        }
+    }
+
+    // WHERE filter
+    let filter = match &sel.selection {
+        Some(w) => Some(convert_filter_expr(w, schema)?),
+        None => None,
+    };
+
+    // ORDER BY
+    let mut order_by = Vec::new();
+    if let Some(ob) = &q.order_by {
+        for OrderByExpr { expr, asc, .. } in &ob.exprs {
+            let col_idx = match expr {
+                SqlExpr::Identifier(id) => projections
+                    .iter()
+                    .position(|p| match p {
+                        ProjectionItem::GroupCol { alias, group_idx } => {
+                            alias == &id.value || group_by[*group_idx] == id.value
+                        }
+                        ProjectionItem::Agg { alias, .. } => alias == &id.value,
+                    })
+                    .ok_or_else(|| format!("ORDER BY column '{}' not in SELECT list", id.value))?,
+                SqlExpr::Value(Value::Number(n, _)) => {
+                    let pos: usize = n
+                        .parse()
+                        .map_err(|_| format!("invalid ORDER BY ordinal: {n}"))?;
+                    if pos == 0 || pos > projections.len() {
+                        return Err(format!("ORDER BY ordinal {pos} out of range"));
+                    }
+                    pos - 1
+                }
+                _ => return Err(format!("unsupported ORDER BY expression: {expr}")),
+            };
+            order_by.push(OrderByItem {
+                col_idx,
+                asc: asc.unwrap_or(true),
+            });
+        }
+    }
+
+    // LIMIT
+    let limit = match &q.limit {
+        Some(SqlExpr::Value(Value::Number(n, _))) => {
+            Some(n.parse::<usize>().map_err(|_| format!("invalid LIMIT: {n}"))?)
+        }
+        Some(other) => return Err(format!("unsupported LIMIT expression: {other}")),
+        None => None,
+    };
+
+    Ok(SelectPlan {
+        projections,
+        group_by,
+        aggs,
+        filter,
+        order_by,
+        limit,
+        tier,
+        tier2_shapes,
+    })
+}
+
+fn convert_arith_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<Expr, String> {
+    match expr {
+        SqlExpr::Identifier(id) => {
+            ensure_col_exists(schema, &id.value)?;
+            Ok(Expr::Column(id.value.clone()))
+        }
+        SqlExpr::Value(Value::Number(n, _)) => {
+            let v: i64 = n
+                .parse()
+                .map_err(|_| format!("non-integer literal '{n}' in expression"))?;
+            Ok(Expr::Literal(v))
+        }
+        SqlExpr::Value(Value::Placeholder(p)) => Ok(Expr::Param(parse_placeholder(p)?)),
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match convert_arith_expr(expr, schema)? {
+            Expr::Literal(v) => Ok(Expr::Literal(-v)),
+            other => Ok(Expr::Binary {
+                left: Box::new(Expr::Literal(0)),
+                op: ArithOp::Sub,
+                right: Box::new(other),
+            }),
+        },
+        SqlExpr::Nested(inner) => convert_arith_expr(inner, schema),
+        SqlExpr::BinaryOp { left, op, right } => {
+            let aop = match op {
+                BinaryOperator::Plus => ArithOp::Add,
+                BinaryOperator::Minus => ArithOp::Sub,
+                BinaryOperator::Multiply => ArithOp::Mul,
+                BinaryOperator::Divide => ArithOp::Div,
+                _ => return Err(format!("unsupported arithmetic operator: {op}")),
+            };
+            Ok(Expr::Binary {
+                left: Box::new(convert_arith_expr(left, schema)?),
+                op: aop,
+                right: Box::new(convert_arith_expr(right, schema)?),
+            })
+        }
+        other => Err(format!("unsupported expression: {other}")),
+    }
+}
+
+fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilter, String> {
+    match expr {
+        SqlExpr::Nested(inner) => convert_filter_expr(inner, schema),
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => Ok(ParamFilter::Not(Box::new(convert_filter_expr(
+            expr, schema,
+        )?))),
+        SqlExpr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => {
+            let col = extract_ident(expr)?;
+            ensure_int_col(schema, &col)?;
+            let lo = extract_filter_u64(low)?;
+            let hi = extract_filter_u64(high)?;
+            let pred = ParamFilter::Pred(ParamPredicate::Int {
+                column: col,
+                op: CompareOp::Between,
+                value: lo,
+                high: Some(hi),
+            });
+            if *negated {
+                Ok(ParamFilter::Not(Box::new(pred)))
+            } else {
+                Ok(pred)
+            }
+        }
+        SqlExpr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::And => {
+                let mut parts = Vec::new();
+                flatten_and(convert_filter_expr(left, schema)?, &mut parts);
+                flatten_and(convert_filter_expr(right, schema)?, &mut parts);
+                Ok(ParamFilter::And(parts))
+            }
+            BinaryOperator::Or => {
+                let mut parts = Vec::new();
+                flatten_or(convert_filter_expr(left, schema)?, &mut parts);
+                flatten_or(convert_filter_expr(right, schema)?, &mut parts);
+                Ok(ParamFilter::Or(parts))
+            }
+            BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq => {
+                let col = extract_ident(left)?;
+                let col_type = col_type_of(schema, &col)?;
+                if col_type == ColumnType::Bool {
+                    let b = extract_bool(right)?;
+                    let val = match op {
+                        BinaryOperator::Eq => b,
+                        BinaryOperator::NotEq => !b,
+                        _ => return Err(format!("invalid operator {op} for bool column '{col}'")),
+                    };
+                    return Ok(ParamFilter::Pred(ParamPredicate::Bool {
+                        column: col,
+                        value: val,
+                    }));
+                }
+                let cmp = match op {
+                    BinaryOperator::Eq => CompareOp::Eq,
+                    BinaryOperator::NotEq => CompareOp::Ne,
+                    BinaryOperator::Lt => CompareOp::Lt,
+                    BinaryOperator::LtEq => CompareOp::LtEq,
+                    BinaryOperator::Gt => CompareOp::Gt,
+                    BinaryOperator::GtEq => CompareOp::GtEq,
+                    _ => unreachable!(),
+                };
+                let val = extract_filter_u64(right)?;
+                Ok(ParamFilter::Pred(ParamPredicate::Int {
+                    column: col,
+                    op: cmp,
+                    value: val,
+                    high: None,
+                }))
+            }
+            _ => Err(format!("unsupported WHERE operator: {op}")),
+        },
+        SqlExpr::Identifier(id) => {
+            if col_type_of(schema, &id.value)? == ColumnType::Bool {
+                Ok(ParamFilter::Pred(ParamPredicate::Bool {
+                    column: id.value.clone(),
+                    value: true,
+                }))
+            } else {
+                Err(format!("bare non-boolean column '{}' in WHERE", id.value))
+            }
+        }
+        other => Err(format!("unsupported WHERE expression: {other}")),
+    }
+}
+
+fn flatten_and(f: ParamFilter, out: &mut Vec<ParamFilter>) {
+    match f {
+        ParamFilter::And(children) => {
+            for c in children {
+                flatten_and(c, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn flatten_or(f: ParamFilter, out: &mut Vec<ParamFilter>) {
+    match f {
+        ParamFilter::Or(children) => {
+            for c in children {
+                flatten_or(c, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn plan_insert(ins: &ast::Insert, schema: &TableSchema) -> Result<Vec<Row>, String> {
+    let source = ins
+        .source
+        .as_ref()
+        .ok_or_else(|| "INSERT requires VALUES".to_string())?;
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        return Err("INSERT only supports VALUES (...)".into());
+    };
+
+    // Map provided column order (or default to schema order).
+    let col_order: Vec<usize> = if ins.columns.is_empty() {
+        (0..schema.columns.len()).collect()
+    } else {
+        if ins.columns.len() != schema.columns.len() {
+            return Err(format!(
+                "INSERT specifies {} columns, expected all {} schema columns",
+                ins.columns.len(),
+                schema.columns.len()
+            ));
+        }
+        ins.columns
+            .iter()
+            .map(|id| {
+                schema
+                    .columns
+                    .iter()
+                    .position(|c| c.name == id.value)
+                    .ok_or_else(|| format!("unknown column '{}' in INSERT", id.value))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut rows = Vec::with_capacity(values.rows.len());
+    for raw_row in &values.rows {
+        if raw_row.len() != schema.columns.len() {
+            return Err(format!(
+                "INSERT row has {} values, expected {}",
+                raw_row.len(),
+                schema.columns.len()
+            ));
+        }
+        let mut vals = vec![ScalarValue::Bool(false); schema.columns.len()];
+        for (pos, expr) in raw_row.iter().enumerate() {
+            let schema_idx = col_order[pos];
+            let spec = &schema.columns[schema_idx];
+            vals[schema_idx] = parse_scalar_expr(expr, spec.col_type)?;
+        }
+        rows.push(Row::new(vals));
+    }
+    Ok(rows)
+}
+
+fn plan_update(
+    assignments: &[ast::Assignment],
+    selection: Option<&SqlExpr>,
+    schema: &TableSchema,
+) -> Result<(u64, Vec<(usize, ScalarValue)>), String> {
+    let key = extract_pk_equality(selection, schema)?;
+    let mut updates = Vec::with_capacity(assignments.len());
+    for a in assignments {
+        let col_name = match &a.target {
+            ast::AssignmentTarget::ColumnName(obj) => obj
+                .0
+                .last()
+                .map(|i| i.value.clone())
+                .ok_or_else(|| "empty assignment target".to_string())?,
+            _ => return Err("unsupported UPDATE target".into()),
+        };
+        let col_idx = schema
+            .columns
+            .iter()
+            .position(|c| c.name == col_name)
+            .ok_or_else(|| format!("unknown column '{col_name}' in UPDATE"))?;
+        let val = parse_scalar_expr(&a.value, schema.columns[col_idx].col_type)?;
+        updates.push((col_idx, val));
+    }
+    Ok((key, updates))
+}
+
+fn plan_delete(selection: Option<&SqlExpr>, schema: &TableSchema) -> Result<u64, String> {
+    extract_pk_equality(selection, schema)
+}
+
+fn extract_pk_equality(selection: Option<&SqlExpr>, schema: &TableSchema) -> Result<u64, String> {
+    let sel = selection.ok_or_else(|| {
+        format!(
+            "UPDATE/DELETE requires WHERE {} = <primary_key>",
+            schema.primary_key
+        )
+    })?;
+    match sel {
+        SqlExpr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            let col = extract_ident(left)?;
+            if col != schema.primary_key {
+                return Err(format!(
+                    "UPDATE/DELETE currently requires WHERE {} = <key>, got '{}'",
+                    schema.primary_key, col
+                ));
+            }
+            match extract_filter_u64(right)? {
+                FilterValue::Literal(v) => Ok(v),
+                FilterValue::Param(_) => Err("UPDATE/DELETE key must be a literal integer".into()),
+            }
+        }
+        _ => Err(format!(
+            "UPDATE/DELETE requires simple WHERE {} = <key>",
+            schema.primary_key
+        )),
+    }
+}
+
+fn parse_scalar_expr(expr: &SqlExpr, col_type: ColumnType) -> Result<ScalarValue, String> {
+    match col_type {
+        ColumnType::Bool => Ok(ScalarValue::Bool(extract_bool(expr)?)),
+        ColumnType::U8 => {
+            let v = extract_u64_lit(expr)?;
+            u8::try_from(v)
+                .map(ScalarValue::U8)
+                .map_err(|_| format!("value {v} out of range for U8"))
+        }
+        ColumnType::U16 => {
+            let v = extract_u64_lit(expr)?;
+            u16::try_from(v)
+                .map(ScalarValue::U16)
+                .map_err(|_| format!("value {v} out of range for U16"))
+        }
+        ColumnType::U32 => {
+            let v = extract_u64_lit(expr)?;
+            u32::try_from(v)
+                .map(ScalarValue::U32)
+                .map_err(|_| format!("value {v} out of range for U32"))
+        }
+    }
+}
+
+fn ensure_col_exists(schema: &TableSchema, name: &str) -> Result<(), String> {
+    if schema.columns.iter().any(|c| c.name == name) {
+        Ok(())
+    } else {
+        Err(format!("unknown column '{name}'"))
+    }
+}
+
+fn col_type_of(schema: &TableSchema, name: &str) -> Result<ColumnType, String> {
+    schema
+        .columns
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| c.col_type)
+        .ok_or_else(|| format!("unknown column '{name}'"))
+}
+
+fn ensure_int_col(schema: &TableSchema, name: &str) -> Result<(), String> {
+    let ct = col_type_of(schema, name)?;
+    if ct == ColumnType::Bool {
+        Err(format!("column '{name}' is boolean, expected integer"))
+    } else {
+        Ok(())
+    }
+}
+
+fn extract_ident(expr: &SqlExpr) -> Result<String, String> {
+    match expr {
+        SqlExpr::Identifier(id) => Ok(id.value.clone()),
+        other => Err(format!("expected column identifier, got '{other}'")),
+    }
+}
+
+fn extract_bool(expr: &SqlExpr) -> Result<bool, String> {
+    match expr {
+        SqlExpr::Value(Value::Boolean(b)) => Ok(*b),
+        other => Err(format!("expected boolean literal, got '{other}'")),
+    }
+}
+
+fn extract_u64_lit(expr: &SqlExpr) -> Result<u64, String> {
+    match expr {
+        SqlExpr::Value(Value::Number(n, _)) => n
+            .parse::<u64>()
+            .map_err(|_| format!("expected unsigned integer literal, got '{n}'")),
+        other => Err(format!("expected unsigned integer literal, got '{other}'")),
+    }
+}
+
+fn extract_filter_u64(expr: &SqlExpr) -> Result<FilterValue, String> {
+    match expr {
+        SqlExpr::Value(Value::Number(n, _)) => Ok(FilterValue::Literal(
+            n.parse::<u64>()
+                .map_err(|_| format!("expected unsigned integer literal, got '{n}'"))?,
+        )),
+        SqlExpr::Value(Value::Placeholder(p)) => Ok(FilterValue::Param(parse_placeholder(p)?)),
+        other => Err(format!("expected integer literal or $N parameter, got '{other}'")),
+    }
+}
+
+fn parse_placeholder(p: &str) -> Result<usize, String> {
+    let trimmed = p.trim_start_matches('$');
+    let idx: usize = trimmed
+        .parse()
+        .map_err(|_| format!("invalid parameter placeholder '{p}' (use $1, $2, ...)"))?;
+    if idx == 0 {
+        return Err("parameter placeholders are 1-indexed ($1, $2, ...)".into());
+    }
+    Ok(idx)
+}
+
+// ============================================================================
+// Catalog-Level Compliant SQL DDL & COPY Parser
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct CopyFromSpec {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub path: String,
+    pub has_header: bool,
+    pub delimiter: u8,
+}
+
+#[derive(Debug, Clone)]
+pub enum CatalogStatement {
+    CreateTable {
+        name: String,
+        schema: TableSchema,
+        if_not_exists: bool,
+    },
+    DropTable {
+        name: String,
+        if_exists: bool,
+    },
+    ShowTables,
+    DescribeTable {
+        name: String,
+    },
+    CopyFrom(CopyFromSpec),
+    Optimize {
+        table: Option<String>,
+    },
+    Prepare {
+        name: String,
+        table: String,
+        inner_sql: String,
+    },
+    Execute {
+        name: String,
+        params: Vec<i64>,
+    },
+    TableSql {
+        table: String,
+        raw_sql: String,
+    },
+}
+
+/// Parse a catalog-level SQL statement (`CREATE TABLE`, `DROP TABLE`, `SHOW TABLES`,
+/// `DESCRIBE`, `COPY ... FROM`, `OPTIMIZE`, `PREPARE`, `EXECUTE`, `SELECT`, `INSERT`,
+/// `UPDATE`, `DELETE`) using compliant SQL syntax.
+pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err("empty SQL statement".into());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+
+    // OPTIMIZE [table_name]
+    if upper == "OPTIMIZE" {
+        return Ok(CatalogStatement::Optimize { table: None });
+    }
+    if upper.starts_with("OPTIMIZE ") {
+        let tbl = trimmed[9..].trim().to_string();
+        return Ok(CatalogStatement::Optimize {
+            table: if tbl.is_empty() { None } else { Some(tbl) },
+        });
+    }
+
+    // SHOW TABLES
+    if upper == "SHOW TABLES" {
+        return Ok(CatalogStatement::ShowTables);
+    }
+
+    // DESCRIBE <table> / DESC <table>
+    if upper.starts_with("DESCRIBE ") || upper.starts_with("DESC ") {
+        let rest = if upper.starts_with("DESCRIBE ") {
+            trimmed[9..].trim()
+        } else {
+            trimmed[5..].trim()
+        };
+        if rest.is_empty() {
+            return Err("expected table name after DESCRIBE".into());
+        }
+        return Ok(CatalogStatement::DescribeTable {
+            name: rest.to_string(),
+        });
+    }
+
+    // PREPARE <name> AS <SELECT ... FROM <table> ...>
+    if upper.starts_with("PREPARE ") {
+        let rest = trimmed[8..].trim();
+        let as_pos = rest
+            .to_ascii_uppercase()
+            .find(" AS ")
+            .ok_or_else(|| "expected syntax: PREPARE <name> AS <SELECT ...>".to_string())?;
+        let name = rest[..as_pos].trim().to_string();
+        let inner_sql = rest[as_pos + 4..].trim().to_string();
+        let table = extract_select_table_name(&inner_sql)?;
+        return Ok(CatalogStatement::Prepare {
+            name,
+            table,
+            inner_sql,
+        });
+    }
+
+    // EXECUTE <name> [(p1, p2, ...)]
+    if upper.starts_with("EXECUTE ") {
+        let rest = trimmed[8..].trim();
+        if let Some(open) = rest.find('(') {
+            let close = rest
+                .rfind(')')
+                .ok_or_else(|| "missing ')' in EXECUTE".to_string())?;
+            let name = rest[..open].trim().to_string();
+            let args_str = rest[open + 1..close].trim();
+            let params = if args_str.is_empty() {
+                Vec::new()
+            } else {
+                args_str
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<i64>()
+                            .map_err(|_| format!("invalid integer parameter '{}'", s.trim()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            return Ok(CatalogStatement::Execute { name, params });
+        } else {
+            return Ok(CatalogStatement::Execute {
+                name: rest.to_string(),
+                params: Vec::new(),
+            });
+        }
+    }
+
+    let dialect = GenericDialect {};
+    let stmts = Parser::parse_sql(&dialect, trimmed)
+        .map_err(|e| format!("SQL parse error: {e}"))?;
+    if stmts.len() != 1 {
+        return Err(format!("expected 1 SQL statement, got {}", stmts.len()));
+    }
+
+    match &stmts[0] {
+        Statement::CreateTable(ct) => {
+            let name = object_name_last(&ct.name)?;
+            let mut cols = Vec::with_capacity(ct.columns.len());
+            let mut pk: Option<String> = None;
+
+            for col_def in &ct.columns {
+                let col_name = col_def.name.value.clone();
+                let col_type = map_sql_data_type(&col_def.data_type)?;
+                for opt in &col_def.options {
+                    if let ColumnOption::Unique { is_primary: true, .. } = opt.option {
+                        pk = Some(col_name.clone());
+                    }
+                }
+                let spec = match col_type {
+                    ColumnType::Bool => ColumnSpec::bool(col_name),
+                    ColumnType::U8 => ColumnSpec::u8(col_name, true, false),
+                    ColumnType::U16 => ColumnSpec::u16(col_name, true),
+                    ColumnType::U32 => ColumnSpec::u32(col_name, true),
+                };
+                cols.push(spec);
+            }
+
+            // Check table-level PRIMARY KEY (col) constraint.
+            for constraint in &ct.constraints {
+                if let TableConstraint::PrimaryKey { columns, .. } = constraint {
+                    if let Some(first) = columns.first() {
+                        pk = Some(first.value.clone());
+                    }
+                }
+            }
+
+            // Default primary key to first integer column if none explicitly marked.
+            let pk_name = match pk {
+                Some(p) => p,
+                None => cols
+                    .iter()
+                    .find(|c| c.col_type != ColumnType::Bool)
+                    .map(|c| c.name.clone())
+                    .ok_or_else(|| {
+                        "CREATE TABLE requires at least one integer column for PRIMARY KEY"
+                            .to_string()
+                    })?,
+            };
+
+            let schema = TableSchema::new(pk_name, cols)?;
+            Ok(CatalogStatement::CreateTable {
+                name,
+                schema,
+                if_not_exists: ct.if_not_exists,
+            })
+        }
+        Statement::Drop {
+            object_type: ast::ObjectType::Table,
+            if_exists,
+            names,
+            ..
+        } => {
+            let first = names
+                .first()
+                .ok_or_else(|| "DROP TABLE requires a table name".to_string())?;
+            Ok(CatalogStatement::DropTable {
+                name: object_name_last(first)?,
+                if_exists: *if_exists,
+            })
+        }
+        Statement::Copy {
+            source,
+            to,
+            target,
+            options,
+            legacy_options,
+            ..
+        } => {
+            if *to {
+                return Err("COPY TO is not supported yet; use COPY <table> FROM '<file.csv>'".into());
+            }
+            let (table, columns) = match source {
+                CopySource::Table {
+                    table_name,
+                    columns,
+                } => (
+                    object_name_last(table_name)?,
+                    columns.iter().map(|i| i.value.clone()).collect(),
+                ),
+                CopySource::Query(_) => {
+                    return Err("COPY FROM requires a target table name".into());
+                }
+            };
+            let path = match target {
+                CopyTarget::File { filename } => filename.clone(),
+                other => return Err(format!("unsupported COPY target: {other:?}")),
+            };
+            let mut has_header = true;
+            let mut delimiter = b',';
+
+            for opt in options {
+                match opt {
+                    CopyOption::Format(id) => {
+                        if !id.value.eq_ignore_ascii_case("csv") {
+                            return Err(format!(
+                                "unsupported COPY FORMAT '{}'; currently supported: CSV",
+                                id.value
+                            ));
+                        }
+                    }
+                    CopyOption::Header(b) => has_header = *b,
+                    CopyOption::Delimiter(c) => {
+                        if !c.is_ascii() {
+                            return Err(format!("non-ASCII COPY delimiter '{c}'"));
+                        }
+                        delimiter = *c as u8;
+                    }
+                    _ => {}
+                }
+            }
+            for opt in legacy_options {
+                match opt {
+                    ast::CopyLegacyOption::Delimiter(c) => {
+                        if !c.is_ascii() {
+                            return Err(format!("non-ASCII COPY delimiter '{c}'"));
+                        }
+                        delimiter = *c as u8;
+                    }
+                    ast::CopyLegacyOption::Csv(csv_opts) => {
+                        for co in csv_opts {
+                            if matches!(co, ast::CopyLegacyCsvOption::Header) {
+                                has_header = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(CatalogStatement::CopyFrom(CopyFromSpec {
+                table,
+                columns,
+                path,
+                has_header,
+                delimiter,
+            }))
+        }
+        Statement::Query(q) => {
+            let table = extract_query_table(q)?;
+            Ok(CatalogStatement::TableSql {
+                table,
+                raw_sql: trimmed.to_string(),
+            })
+        }
+        Statement::Insert(ins) => {
+            let table = object_name_last(&ins.table_name)?;
+            Ok(CatalogStatement::TableSql {
+                table,
+                raw_sql: trimmed.to_string(),
+            })
+        }
+        Statement::Update { table, .. } => {
+            let tbl = extract_table_factor_name(&table.relation)?;
+            Ok(CatalogStatement::TableSql {
+                table: tbl,
+                raw_sql: trimmed.to_string(),
+            })
+        }
+        Statement::Delete(del) => {
+            let from_tbls = match &del.from {
+                ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t) => t,
+            };
+            let first = from_tbls
+                .first()
+                .ok_or_else(|| "DELETE requires a FROM table".to_string())?;
+            let tbl = extract_table_factor_name(&first.relation)?;
+            Ok(CatalogStatement::TableSql {
+                table: tbl,
+                raw_sql: trimmed.to_string(),
+            })
+        }
+        other => Err(format!("unsupported SQL statement: {other}")),
+    }
+}
+
+fn map_sql_data_type(dt: &DataType) -> Result<ColumnType, String> {
+    match dt {
+        DataType::Boolean | DataType::Bool => Ok(ColumnType::Bool),
+        DataType::TinyInt(_)
+        | DataType::UnsignedTinyInt(_)
+        | DataType::Int8(_)
+        | DataType::UInt8 => Ok(ColumnType::U8),
+        DataType::SmallInt(_)
+        | DataType::UnsignedSmallInt(_)
+        | DataType::Int16
+        | DataType::UInt16 => Ok(ColumnType::U16),
+        DataType::Int(_)
+        | DataType::Integer(_)
+        | DataType::UnsignedInt(_)
+        | DataType::UnsignedInteger(_)
+        | DataType::Int4(_)
+        | DataType::Int32
+        | DataType::UInt32
+        | DataType::BigInt(_)
+        | DataType::UnsignedBigInt(_)
+        | DataType::Int64
+        | DataType::UInt64 => Ok(ColumnType::U32),
+        DataType::Custom(obj, _) => {
+            let name = object_name_last(obj)?.to_ascii_uppercase();
+            match name.as_str() {
+                "BOOL" | "BOOLEAN" => Ok(ColumnType::Bool),
+                "UTINYINT" | "UINT8" | "U8" | "TINYINT" => Ok(ColumnType::U8),
+                "USMALLINT" | "UINT16" | "U16" | "SMALLINT" => Ok(ColumnType::U16),
+                "UINTEGER" | "UINT32" | "U32" | "INT" | "INTEGER" => Ok(ColumnType::U32),
+                _ => Err(format!(
+                    "unsupported column type '{name}' (supported: BOOLEAN, TINYINT/UINT8, SMALLINT/UINT16, INT/UINT32)"
+                )),
+            }
+        }
+        other => Err(format!(
+            "unsupported column type '{other}' (supported: BOOLEAN, TINYINT/UINT8, SMALLINT/UINT16, INT/UINT32)"
+        )),
+    }
+}
+
+fn object_name_last(obj: &ast::ObjectName) -> Result<String, String> {
+    obj.0
+        .last()
+        .map(|i| i.value.clone())
+        .ok_or_else(|| "empty object name".to_string())
+}
+
+fn extract_table_factor_name(tf: &TableFactor) -> Result<String, String> {
+    match tf {
+        TableFactor::Table { name, .. } => object_name_last(name),
+        other => Err(format!("unsupported table reference: {other}")),
+    }
+}
+
+fn extract_query_table(q: &ast::Query) -> Result<String, String> {
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return Err("only SELECT queries are supported".into());
+    };
+    let first = sel
+        .from
+        .first()
+        .ok_or_else(|| "SELECT requires a FROM <table> clause".to_string())?;
+    extract_table_factor_name(&first.relation)
+}
+
+fn extract_select_table_name(sql: &str) -> Result<String, String> {
+    let dialect = GenericDialect {};
+    let stmts = Parser::parse_sql(&dialect, sql)
+        .map_err(|e| format!("SQL parse error in PREPARE: {e}"))?;
+    if stmts.len() != 1 {
+        return Err("PREPARE must wrap a single SELECT statement".into());
+    }
+    match &stmts[0] {
+        Statement::Query(q) => extract_query_table(q),
+        _ => Err("PREPARE only supports SELECT statements".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::ColumnSpec;
+
+    fn schema() -> TableSchema {
+        TableSchema::new(
+            "id",
+            vec![
+                ColumnSpec::u32("id", true),
+                ColumnSpec::u8("age", true, false),
+                ColumnSpec::u8("state", true, false),
+                ColumnSpec::u32("income", true),
+                ColumnSpec::bool("married"),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn classifies_tier1_vs_tier2_and_parses_prepared_params() {
+        let s = schema();
+        let ParsedSql::Select(t1) = parse_sql(
+            "SELECT state, COUNT(*), SUM(income), MIN(age), MAX(age), AVG(income) \
+             FROM customers WHERE age >= $1 AND married = true GROUP BY state ORDER BY state LIMIT 5",
+            &s,
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        assert_eq!(t1.tier, ExecutionTier::Tier1PreCompiled);
+        assert_eq!(t1.group_by, vec!["state"]);
+        assert_eq!(t1.aggs.len(), 5);
+        assert_eq!(t1.limit, Some(5));
+
+        let ParsedSql::Select(t2) = parse_sql(
+            "SELECT SUM(income * (100 - age)) AS weighted FROM customers WHERE age >= $1",
+            &s,
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        assert_eq!(t2.tier, ExecutionTier::Tier2Jit);
+        assert_eq!(t2.tier2_shapes.len(), 1);
+    }
+}

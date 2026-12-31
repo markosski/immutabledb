@@ -3,9 +3,11 @@ pub mod cpu;
 pub mod cuda;
 
 use crate::cache::CacheStats;
+use crate::expr::{AggKind, BoundExpr, Expr, PartialAggState};
 use crate::query::{Predicate, Query};
 use crate::segment::Segment;
 use crate::tpch::TpchQ1Result;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -43,6 +45,25 @@ impl fmt::Display for Strategy {
             Strategy::BsiWithCache => write!(f, "bsi+cache"),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct AggPlanItem {
+    pub alias: String,
+    pub kind: AggKind,
+    pub expr: Option<Expr>,
+    /// Populated when this aggregate requires Tier 2 expression evaluation.
+    pub bound: Option<BoundExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SegmentAggOutput {
+    /// Map from group-by tuple (`vec![]` for ungrouped) to per-aggregate partial states.
+    pub groups: HashMap<Vec<i64>, Vec<PartialAggState>>,
+    pub bytes_accessed: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub jit_compiled: usize,
 }
 
 #[derive(Debug, Clone, Copy)]

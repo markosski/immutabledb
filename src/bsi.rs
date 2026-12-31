@@ -373,6 +373,51 @@ impl BitSlicedIndex {
             total
         }
     }
+
+    /// Compute `MAX(col)` over rows where `mask` is 1 via MSB -> LSB bit-plane narrowing
+    /// (zero raw column reads, Tier 1 primitive per ADR-0010).
+    pub fn max_masked(&self, mask: &Bitmap) -> Option<u64> {
+        assert_eq!(mask.num_rows(), self.num_rows);
+        if mask.words().iter().all(|&w| w == 0) {
+            return None;
+        }
+        let mut candidates = mask.words().to_vec();
+        let mut result = 0u64;
+        for k in (0..self.bit_width).rev() {
+            let s = self.slices[k].words();
+            let has_one = candidates.iter().zip(s.iter()).any(|(&c, &b)| (c & b) != 0);
+            if has_one {
+                result |= 1u64 << k;
+                for (c, &b) in candidates.iter_mut().zip(s.iter()) {
+                    *c &= b;
+                }
+            }
+        }
+        Some(result)
+    }
+
+    /// Compute `MIN(col)` over rows where `mask` is 1 via MSB -> LSB bit-plane narrowing
+    /// (zero raw column reads, Tier 1 primitive per ADR-0010).
+    pub fn min_masked(&self, mask: &Bitmap) -> Option<u64> {
+        assert_eq!(mask.num_rows(), self.num_rows);
+        if mask.words().iter().all(|&w| w == 0) {
+            return None;
+        }
+        let mut candidates = mask.words().to_vec();
+        let mut result = 0u64;
+        for k in (0..self.bit_width).rev() {
+            let s = self.slices[k].words();
+            let has_zero = candidates.iter().zip(s.iter()).any(|(&c, &b)| (c & !b) != 0);
+            if has_zero {
+                for (c, &b) in candidates.iter_mut().zip(s.iter()) {
+                    *c &= !b;
+                }
+            } else {
+                result |= 1u64 << k;
+            }
+        }
+        Some(result)
+    }
 }
 
 #[cfg(test)]
@@ -406,5 +451,22 @@ mod tests {
             .map(|&v| v as u64)
             .sum();
         assert_eq!(sum, expected_sum);
+
+        let expected_min = vals
+            .iter()
+            .copied()
+            .filter(|&v| (20_000..=60_000).contains(&v))
+            .min()
+            .map(|v| v as u64);
+        let expected_max = vals
+            .iter()
+            .copied()
+            .filter(|&v| (20_000..=60_000).contains(&v))
+            .max()
+            .map(|v| v as u64);
+        assert_eq!(bsi.min_masked(&btw), expected_min);
+        assert_eq!(bsi.max_masked(&btw), expected_max);
+        assert_eq!(bsi.min_masked(&Bitmap::new_zeroed(vals.len())), None);
+        assert_eq!(bsi.max_masked(&Bitmap::new_zeroed(vals.len())), None);
     }
 }

@@ -1,0 +1,229 @@
+use clap::Parser;
+use immutabledb::backend::Strategy;
+use immutabledb::cache::CachePolicy;
+use immutabledb::catalog::{Catalog, CatalogResponse};
+use immutabledb::engine::EngineConfig;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "immutabledb-sql",
+    about = "immutabledb SQL REPL & script runner — CREATE TABLE, COPY FROM CSV, OPTIMIZE, Two-Tier SQL"
+)]
+struct Args {
+    /// Target rows per compiled immutable segment during OPTIMIZE.
+    #[arg(long, default_value_t = 1_000_000)]
+    segment_rows: usize,
+
+    /// VRAM budget in MB for GPU-resident segments.
+    #[arg(long, default_value_t = 4096)]
+    vram_budget_mb: usize,
+
+    /// Disable CUDA even when compiled with `--features cuda`.
+    #[arg(long, default_value_t = false)]
+    cpu_only: bool,
+
+    /// Optional SQL script file to execute on startup (before entering REPL, or alone with --batch).
+    #[arg(short = 'f', long)]
+    file: Option<PathBuf>,
+
+    /// Optional semicolon-separated SQL statements to execute non-interactively and exit.
+    #[arg(short = 'e', long)]
+    exec: Option<String>,
+}
+
+fn run_statement(catalog: &mut Catalog, sql: &str) {
+    match catalog.execute_sql(sql, Strategy::BsiWithCache) {
+        Ok(CatalogResponse::CreatedTable {
+            name,
+            columns,
+            primary_key,
+        }) => {
+            println!("Created table '{name}' ({columns} columns, primary_key='{primary_key}')\n");
+        }
+        Ok(CatalogResponse::DroppedTable { name }) => {
+            println!("Dropped table '{name}'\n");
+        }
+        Ok(CatalogResponse::Tables(list)) => {
+            if list.is_empty() {
+                println!("(no tables — use CREATE TABLE ...)\n");
+            } else {
+                println!(
+                    " {:<20} | {:>12} | {:>8} | {:>10} | {:>8}",
+                    "table", "rows", "segments", "pending", "manifest"
+                );
+                println!("----------------------+--------------+----------+------------+----------");
+                for t in list {
+                    println!(
+                        " {:<20} | {:>12} | {:>8} | {:>10} | {:>8}",
+                        t.name,
+                        t.rows,
+                        t.segments,
+                        t.pending_mutations,
+                        format!("v{}", t.manifest_version)
+                    );
+                }
+                println!();
+            }
+        }
+        Ok(CatalogResponse::Schema { table, schema }) => {
+            println!("Table '{table}' (PRIMARY KEY: {}):", schema.primary_key);
+            println!(" {:<20} | {:<10} | {:<5}", "column", "type", "bsi");
+            println!("----------------------+------------+------");
+            for c in &schema.columns {
+                println!(" {:<20} | {:<10?} | {:<5}", c.name, c.col_type, c.build_bsi);
+            }
+            println!();
+        }
+        Ok(CatalogResponse::CopiedCsv {
+            table,
+            path,
+            rows_staged,
+            pending_total,
+            load_ms,
+        }) => {
+            println!(
+                "Staged {rows_staged} rows from '{path}' into '{table}' in {load_ms:.2} ms (pending={pending_total}; run OPTIMIZE {table}; to publish)\n"
+            );
+        }
+        Ok(CatalogResponse::Query(res)) => {
+            print!("{}", res.format_table());
+            println!(
+                "({} rows | {} | manifest=v{} | pruned={}/{} | gpu={} cpu={} | hits={} misses={} | jit_compiled={} | {:.3} ms)\n",
+                res.rows.len(),
+                res.tier,
+                res.manifest_version,
+                res.pruned_segments,
+                res.total_segments,
+                res.gpu_segments,
+                res.cpu_segments,
+                res.cache_hits,
+                res.cache_misses,
+                res.jit_compiled,
+                res.exec_ms
+            );
+        }
+        Ok(CatalogResponse::Staged {
+            table,
+            kind,
+            count,
+            pending_total,
+        }) => {
+            println!(
+                "Staged {count} {kind}(s) into '{table}' (pending={pending_total}; run OPTIMIZE {table}; to publish)\n"
+            );
+        }
+        Ok(CatalogResponse::Optimized { table, report }) => {
+            println!(
+                "OPTIMIZE '{table}' complete -> manifest v{} (applied={}, untouched={}, retired={}, created={}, prewarmed_preds={}, compile={:.2} ms, total={:.2} ms)\n",
+                report.manifest_version,
+                report.mutations_applied,
+                report.untouched_segments,
+                report.retired_segments,
+                report.created_segments,
+                report.prewarmed_predicates,
+                report.compile_ms,
+                report.total_ms
+            );
+        }
+        Ok(CatalogResponse::Prepared {
+            name,
+            table,
+            tier,
+            kernels_compiled,
+            compile_ms,
+        }) => {
+            println!(
+                "Prepared '{name}' on '{table}' | {tier} | kernels_compiled={kernels_compiled} | prepare={compile_ms:.3} ms\n"
+            );
+        }
+        Err(e) => {
+            eprintln!("Error: {e}\n");
+        }
+    }
+}
+
+fn run_script(catalog: &mut Catalog, script: &str, echo: bool) {
+    for stmt in script.split(';') {
+        let s = stmt.trim();
+        if s.is_empty() || s.starts_with("--") {
+            continue;
+        }
+        if echo {
+            println!("> {s};");
+        }
+        run_statement(catalog, s);
+    }
+}
+
+fn main() -> Result<(), String> {
+    let args = Args::parse();
+    let config = EngineConfig {
+        target_segment_rows: args.segment_rows.max(1),
+        vram_budget_bytes: args.vram_budget_mb * 1024 * 1024,
+        promotion_heat_threshold: 2,
+        top_k_prewarm: 8,
+        cache_policy: CachePolicy::default(),
+        enable_cuda: !args.cpu_only,
+        cuda_device: 0,
+        cold_dir: None,
+    };
+
+    let mut catalog = Catalog::new(config);
+
+    if let Some(path) = &args.file {
+        let contents =
+            fs::read_to_string(path).map_err(|e| format!("failed to read {:?}: {e}", path))?;
+        run_script(&mut catalog, &contents, true);
+        if args.exec.is_none() {
+            return Ok(());
+        }
+    }
+
+    if let Some(script) = &args.exec {
+        run_script(&mut catalog, script, true);
+        return Ok(());
+    }
+
+    println!("immutabledb SQL engine (segment_rows={}, vram_budget={} MB)", args.segment_rows, args.vram_budget_mb);
+    println!("Type SQL statements ending with ';' (or 'quit' to exit).");
+    println!("Quick start:");
+    println!("  CREATE TABLE customers (id INT PRIMARY KEY, age TINYINT, state UTINYINT, income INT, married BOOLEAN, owns_house BOOLEAN);");
+    println!("  COPY customers FROM 'customers.csv' (FORMAT CSV, HEADER true);");
+    println!("  OPTIMIZE customers;");
+    println!("  SELECT state, COUNT(*), SUM(income) FROM customers WHERE age >= 30 GROUP BY state ORDER BY state;\n");
+
+    let stdin = io::stdin();
+    let mut buf = String::new();
+    loop {
+        if buf.is_empty() {
+            print!("immutabledb> ");
+        } else {
+            print!("          -> ");
+        }
+        io::stdout().flush().ok();
+
+        let mut line = String::new();
+        let n = stdin.lock().read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if buf.is_empty()
+            && (trimmed.eq_ignore_ascii_case("quit")
+                || trimmed.eq_ignore_ascii_case("exit")
+                || trimmed == "\\q")
+        {
+            break;
+        }
+        buf.push_str(trimmed);
+        buf.push(' ');
+        if trimmed.ends_with(';') {
+            run_script(&mut catalog, &buf, false);
+            buf.clear();
+        }
+    }
+    Ok(())
+}

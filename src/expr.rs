@@ -1,0 +1,524 @@
+use crate::bitmap::Bitmap;
+use crate::segment::{ColumnData, Segment};
+use crate::storage::{ColumnType, TableSchema};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl ArithOp {
+    pub fn cuda_symbol(self) -> &'static str {
+        match self {
+            ArithOp::Add => "+",
+            ArithOp::Sub => "-",
+            ArithOp::Mul => "*",
+            ArithOp::Div => "/",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Expr {
+    Column(String),
+    Literal(i64),
+    /// 1-indexed prepared statement parameter (`$1`, `$2`, ...).
+    Param(usize),
+    Binary {
+        left: Box<Expr>,
+        op: ArithOp,
+        right: Box<Expr>,
+    },
+}
+
+impl Expr {
+    /// Returns the single column name if this expression is a simple `Expr::Column`.
+    pub fn as_simple_column(&self) -> Option<&str> {
+        match self {
+            Expr::Column(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Collect all referenced column names (preserving order, deduplicated).
+    pub fn referenced_columns(&self, out: &mut Vec<String>) {
+        match self {
+            Expr::Column(name) => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            Expr::Literal(_) | Expr::Param(_) => {}
+            Expr::Binary { left, right, .. } => {
+                left.referenced_columns(out);
+                right.referenced_columns(out);
+            }
+        }
+    }
+
+    /// Normalize this expression into a schema-typed `ExprShape` (for Tier 2 NVRTC cache lookup)
+    /// plus concrete bound column names and runtime `i64` constants.
+    pub fn bind(
+        &self,
+        agg_kind: AggKind,
+        schema: &TableSchema,
+        params: &[i64],
+    ) -> Result<BoundExpr, String> {
+        let mut col_names = Vec::new();
+        let mut col_types = Vec::new();
+        let mut col_index = HashMap::new();
+        let mut consts = Vec::new();
+
+        let body = self.normalize(
+            schema,
+            params,
+            &mut col_names,
+            &mut col_types,
+            &mut col_index,
+            &mut consts,
+        )?;
+
+        Ok(BoundExpr {
+            shape: ExprShape {
+                col_types,
+                num_consts: consts.len(),
+                agg_kind,
+                body,
+            },
+            col_names,
+            consts,
+        })
+    }
+
+    /// Normalize shape only (using `0` placeholders for `Param` slots) — used during `PREPARE`
+    /// so Tier 2 NVRTC kernels can be eagerly compiled before runtime parameters are known!
+    pub fn shape_for_prepare(
+        &self,
+        agg_kind: AggKind,
+        schema: &TableSchema,
+    ) -> Result<ExprShape, String> {
+        let mut col_names = Vec::new();
+        let mut col_types = Vec::new();
+        let mut col_index = HashMap::new();
+        let mut consts = Vec::new();
+
+        let body = self.normalize_with_dummy_params(
+            schema,
+            &mut col_names,
+            &mut col_types,
+            &mut col_index,
+            &mut consts,
+        )?;
+
+        Ok(ExprShape {
+            col_types,
+            num_consts: consts.len(),
+            agg_kind,
+            body,
+        })
+    }
+
+    fn normalize(
+        &self,
+        schema: &TableSchema,
+        params: &[i64],
+        col_names: &mut Vec<String>,
+        col_types: &mut Vec<ColumnType>,
+        col_index: &mut HashMap<String, usize>,
+        consts: &mut Vec<i64>,
+    ) -> Result<NormalizedExpr, String> {
+        match self {
+            Expr::Column(name) => {
+                if let Some(&idx) = col_index.get(name) {
+                    Ok(NormalizedExpr::Col(idx))
+                } else {
+                    let spec = schema
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .ok_or_else(|| format!("unknown column in expression: '{name}'"))?;
+                    let idx = col_names.len();
+                    col_names.push(name.clone());
+                    col_types.push(spec.col_type);
+                    col_index.insert(name.clone(), idx);
+                    Ok(NormalizedExpr::Col(idx))
+                }
+            }
+            Expr::Literal(v) => {
+                let idx = consts.len();
+                consts.push(*v);
+                Ok(NormalizedExpr::Const(idx))
+            }
+            Expr::Param(p) => {
+                if *p == 0 || *p > params.len() {
+                    return Err(format!(
+                        "missing parameter ${p} (provided {} params)",
+                        params.len()
+                    ));
+                }
+                let idx = consts.len();
+                consts.push(params[*p - 1]);
+                Ok(NormalizedExpr::Const(idx))
+            }
+            Expr::Binary { left, op, right } => Ok(NormalizedExpr::Binary {
+                left: Box::new(left.normalize(
+                    schema, params, col_names, col_types, col_index, consts,
+                )?),
+                op: *op,
+                right: Box::new(right.normalize(
+                    schema, params, col_names, col_types, col_index, consts,
+                )?),
+            }),
+        }
+    }
+
+    fn normalize_with_dummy_params(
+        &self,
+        schema: &TableSchema,
+        col_names: &mut Vec<String>,
+        col_types: &mut Vec<ColumnType>,
+        col_index: &mut HashMap<String, usize>,
+        consts: &mut Vec<i64>,
+    ) -> Result<NormalizedExpr, String> {
+        match self {
+            Expr::Column(name) => {
+                if let Some(&idx) = col_index.get(name) {
+                    Ok(NormalizedExpr::Col(idx))
+                } else {
+                    let spec = schema
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .ok_or_else(|| format!("unknown column in expression: '{name}'"))?;
+                    let idx = col_names.len();
+                    col_names.push(name.clone());
+                    col_types.push(spec.col_type);
+                    col_index.insert(name.clone(), idx);
+                    Ok(NormalizedExpr::Col(idx))
+                }
+            }
+            Expr::Literal(v) => {
+                let idx = consts.len();
+                consts.push(*v);
+                Ok(NormalizedExpr::Const(idx))
+            }
+            Expr::Param(_) => {
+                let idx = consts.len();
+                consts.push(0);
+                Ok(NormalizedExpr::Const(idx))
+            }
+            Expr::Binary { left, op, right } => Ok(NormalizedExpr::Binary {
+                left: Box::new(left.normalize_with_dummy_params(
+                    schema, col_names, col_types, col_index, consts,
+                )?),
+                op: *op,
+                right: Box::new(right.normalize_with_dummy_params(
+                    schema, col_names, col_types, col_index, consts,
+                )?),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AggKind {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NormalizedExpr {
+    Col(usize),
+    Const(usize),
+    Binary {
+        left: Box<NormalizedExpr>,
+        op: ArithOp,
+        right: Box<NormalizedExpr>,
+    },
+}
+
+/// Cache key for Tier 2 NVRTC JIT-compiled CUDA kernels (ADR-0010).
+/// Independent of concrete column names and literal constant values.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExprShape {
+    pub col_types: Vec<ColumnType>,
+    pub num_consts: usize,
+    pub agg_kind: AggKind,
+    pub body: NormalizedExpr,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundExpr {
+    pub shape: ExprShape,
+    pub col_names: Vec<String>,
+    pub consts: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggValue {
+    Int(i64),
+    Float(f64),
+    Null,
+}
+
+impl fmt::Display for AggValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AggValue::Int(v) => write!(f, "{v}"),
+            AggValue::Float(v) => write!(f, "{v:.4}"),
+            AggValue::Null => write!(f, "NULL"),
+        }
+    }
+}
+
+/// Associative partial-aggregate state that merges cleanly across VRAM (CUDA)
+/// and Host-RAM/Disk (CPU) segments (ADR-0008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartialAggState {
+    Count(u64),
+    Sum { sum: i64, count: u64 },
+    Min(Option<i64>),
+    Max(Option<i64>),
+    Avg { sum: i64, count: u64 },
+}
+
+impl PartialAggState {
+    pub fn empty(kind: AggKind) -> Self {
+        match kind {
+            AggKind::Count => PartialAggState::Count(0),
+            AggKind::Sum => PartialAggState::Sum { sum: 0, count: 0 },
+            AggKind::Min => PartialAggState::Min(None),
+            AggKind::Max => PartialAggState::Max(None),
+            AggKind::Avg => PartialAggState::Avg { sum: 0, count: 0 },
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        match (self, other) {
+            (PartialAggState::Count(a), PartialAggState::Count(b)) => *a = a.saturating_add(b),
+            (
+                PartialAggState::Sum { sum: sa, count: ca },
+                PartialAggState::Sum { sum: sb, count: cb },
+            ) => {
+                *sa = sa.wrapping_add(sb);
+                *ca = ca.saturating_add(cb);
+            }
+            (PartialAggState::Min(a), PartialAggState::Min(b)) => {
+                *a = match (*a, b) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => Some(y),
+                    (None, None) => None,
+                };
+            }
+            (PartialAggState::Max(a), PartialAggState::Max(b)) => {
+                *a = match (*a, b) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => Some(y),
+                    (None, None) => None,
+                };
+            }
+            (
+                PartialAggState::Avg { sum: sa, count: ca },
+                PartialAggState::Avg { sum: sb, count: cb },
+            ) => {
+                *sa = sa.wrapping_add(sb);
+                *ca = ca.saturating_add(cb);
+            }
+            _ => panic!("mismatched PartialAggState variants during merge"),
+        }
+    }
+
+    pub fn finalize(&self) -> AggValue {
+        match *self {
+            PartialAggState::Count(c) => AggValue::Int(c as i64),
+            PartialAggState::Sum { sum, count } => {
+                if count == 0 {
+                    AggValue::Null
+                } else {
+                    AggValue::Int(sum)
+                }
+            }
+            PartialAggState::Min(v) | PartialAggState::Max(v) => match v {
+                Some(x) => AggValue::Int(x),
+                None => AggValue::Null,
+            },
+            PartialAggState::Avg { sum, count } => {
+                if count == 0 {
+                    AggValue::Null
+                } else {
+                    AggValue::Float(sum as f64 / count as f64)
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn eval_norm_row(
+    expr: &NormalizedExpr,
+    cols: &[&ColumnData],
+    consts: &[i64],
+    row: usize,
+) -> i64 {
+    match expr {
+        NormalizedExpr::Col(idx) => match cols[*idx] {
+            ColumnData::Bool { bitmap } => bitmap.get(row) as i64,
+            ColumnData::U8 { raw, .. } => raw[row] as i64,
+            ColumnData::U16 { raw, .. } => raw[row] as i64,
+            ColumnData::U32 { raw, .. } => raw[row] as i64,
+        },
+        NormalizedExpr::Const(idx) => consts[*idx],
+        NormalizedExpr::Binary { left, op, right } => {
+            let l = eval_norm_row(left, cols, consts, row);
+            let r = eval_norm_row(right, cols, consts, row);
+            match op {
+                ArithOp::Add => l.wrapping_add(r),
+                ArithOp::Sub => l.wrapping_sub(r),
+                ArithOp::Mul => l.wrapping_mul(r),
+                ArithOp::Div => {
+                    if r == 0 {
+                        0
+                    } else {
+                        l / r
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bit-exact CPU masked expression evaluator (parallel via `rayon` with zero-word skipping).
+pub fn eval_masked_expr_agg_cpu(
+    seg: &Segment,
+    bound: &BoundExpr,
+    mask: &Bitmap,
+) -> Result<(PartialAggState, usize), String> {
+    let cols: Vec<&ColumnData> = bound
+        .col_names
+        .iter()
+        .map(|name| {
+            seg.column(name)
+                .ok_or_else(|| format!("missing column '{name}' in segment {}", seg.id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let raw_bytes: usize = cols.iter().map(|c| c.raw_byte_len()).sum::<usize>() + mask.byte_len();
+    let m_words = mask.words();
+    let chunk_w = 1024;
+    let kind = bound.shape.agg_kind;
+
+    let state = (0..m_words.len().div_ceil(chunk_w))
+        .into_par_iter()
+        .map(|c| {
+            let ws = c * chunk_w;
+            let we = (ws + chunk_w).min(m_words.len());
+            let mut local = PartialAggState::empty(kind);
+            for w in ws..we {
+                let mut m = m_words[w];
+                if m == 0 {
+                    continue;
+                }
+                let base = w * 64;
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let r = base + tz;
+                    let v = eval_norm_row(&bound.shape.body, &cols, &bound.consts, r);
+                    match &mut local {
+                        PartialAggState::Count(cnt) => *cnt += 1,
+                        PartialAggState::Sum { sum, count }
+                        | PartialAggState::Avg { sum, count } => {
+                            *sum = sum.wrapping_add(v);
+                            *count += 1;
+                        }
+                        PartialAggState::Min(cur) => {
+                            *cur = Some(cur.map_or(v, |x| x.min(v)));
+                        }
+                        PartialAggState::Max(cur) => {
+                            *cur = Some(cur.map_or(v, |x| x.max(v)));
+                        }
+                    }
+                    m &= m - 1;
+                }
+            }
+            local
+        })
+        .reduce(
+            || PartialAggState::empty(kind),
+            |mut a, b| {
+                a.merge(b);
+                a
+            },
+        );
+
+    Ok((state, raw_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{compile_segment, ColumnSpec, Row, ScalarValue};
+
+    #[test]
+    fn expr_shape_normalizes_constants_and_column_names() {
+        let schema = TableSchema::new(
+            "id",
+            vec![
+                ColumnSpec::u32("id", true),
+                ColumnSpec::u32("price", true),
+                ColumnSpec::u8("discount", true, false),
+            ],
+        )
+        .unwrap();
+
+        let e1 = Expr::Binary {
+            left: Box::new(Expr::Column("price".into())),
+            op: ArithOp::Mul,
+            right: Box::new(Expr::Binary {
+                left: Box::new(Expr::Literal(100)),
+                op: ArithOp::Sub,
+                right: Box::new(Expr::Column("discount".into())),
+            }),
+        };
+        let e2 = Expr::Binary {
+            left: Box::new(Expr::Column("price".into())),
+            op: ArithOp::Mul,
+            right: Box::new(Expr::Binary {
+                left: Box::new(Expr::Param(1)),
+                op: ArithOp::Sub,
+                right: Box::new(Expr::Column("discount".into())),
+            }),
+        };
+
+        let b1 = e1.bind(AggKind::Sum, &schema, &[]).unwrap();
+        let b2 = e2.bind(AggKind::Sum, &schema, &[200]).unwrap();
+        assert_eq!(b1.shape, b2.shape);
+        assert_eq!(b1.consts, vec![100]);
+        assert_eq!(b2.consts, vec![200]);
+
+        let seg = compile_segment(
+            1,
+            &schema,
+            &[
+                Row::new(vec![ScalarValue::U32(1), ScalarValue::U32(10), ScalarValue::U8(5)]),
+                Row::new(vec![ScalarValue::U32(2), ScalarValue::U32(20), ScalarValue::U8(10)]),
+            ],
+        )
+        .unwrap();
+        let mask = Bitmap::new_ones(2);
+        let (st, _) = eval_masked_expr_agg_cpu(&seg, &b1, &mask).unwrap();
+        // 10 * (100 - 5) + 20 * (100 - 10) = 950 + 1800 = 2750
+        assert_eq!(st.finalize(), AggValue::Int(2750));
+    }
+}

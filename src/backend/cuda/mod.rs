@@ -1,6 +1,9 @@
-use crate::backend::{ExecutionBackend, ExecutionResult, Strategy};
+pub mod jit;
+
+use crate::backend::{AggPlanItem, ExecutionBackend, ExecutionResult, SegmentAggOutput, Strategy};
 use crate::bitmap::Bitmap;
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
+use crate::expr::{AggKind, BoundExpr, ExprShape, PartialAggState};
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
 use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
@@ -36,6 +39,12 @@ const KERNEL_NAMES: &[&str] = &[
     "masked_sum_mul_u32_u8",
     "fused_tpch_q1",
     "masked_tpch_q1",
+    "bsi_slice_any",
+    "bsi_slice_narrow",
+    "grouped_agg_u8_count",
+    "grouped_agg_u8_u8",
+    "grouped_agg_u8_u16",
+    "grouped_agg_u8_u32",
 ];
 
 pub struct CudaBsi {
@@ -77,11 +86,12 @@ pub struct CudaResidentSegment {
 }
 
 pub struct CudaBackend {
-    _ctx: Arc<CudaContext>,
+    ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     _module: Arc<CudaModule>,
     funcs: HashMap<&'static str, CudaFunction>,
     cache: BitmapCache<Arc<CudaSlice<u64>>>,
+    jit_cache: jit::JitKernelCache,
 }
 
 impl CudaBackend {
@@ -104,12 +114,24 @@ impl CudaBackend {
         }
 
         Ok(Self {
-            _ctx: ctx,
+            ctx,
             stream,
             _module: module,
             funcs,
             cache: BitmapCache::new(policy),
+            jit_cache: jit::JitKernelCache::new(),
         })
+    }
+
+    /// Eagerly compile and cache a Tier 2 NVRTC kernel for `shape` during `PREPARE`
+    /// so live execution incurs 0 ms compile overhead (ADR-0010).
+    pub fn prepare_tier2_shape(&mut self, shape: &ExprShape) -> Result<bool, String> {
+        let (_, compiled) = self.jit_cache.get_or_compile(&self.ctx, shape)?;
+        Ok(compiled)
+    }
+
+    pub fn jit_cache_len(&self) -> usize {
+        self.jit_cache.len()
     }
 
     #[inline]
@@ -1501,5 +1523,483 @@ impl ExecutionBackend for CudaBackend {
             }
         }
         Ok(TpchQ1Result { groups })
+    }
+}
+
+impl CudaBackend {
+    /// Phase 3 unified Tier 1 + Tier 2 aggregate executor on CUDA (ADR-0010).
+    /// Returns `Ok(Some(out))` if executed on GPU, or `Ok(None)` if the `GROUP BY`
+    /// shape requires CPU fallback (e.g. multi-column or high-cardinality keys).
+    pub fn execute_aggs(
+        &mut self,
+        res: &CudaResidentSegment,
+        filter: Option<&Filter>,
+        group_by: &[String],
+        aggs: &[AggPlanItem],
+        strategy: Strategy,
+    ) -> Result<Option<SegmentAggOutput>, String> {
+        let mut bytes_accessed = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mut jit_compiled = 0usize;
+
+        let mask: Arc<CudaSlice<u64>> = match filter {
+            Some(f) => {
+                let use_bsi = matches!(strategy, Strategy::Bsi | Strategy::BsiWithCache);
+                let use_cache = !matches!(strategy, Strategy::RawFusedScan | Strategy::Bsi);
+                self.eval_filter_gpu(
+                    res,
+                    f,
+                    use_bsi,
+                    use_cache,
+                    &mut bytes_accessed,
+                    &mut hits,
+                    &mut misses,
+                )?
+            }
+            None => {
+                let zero = self.alloc_zero_bitmap(res.num_words)?;
+                Arc::new(self.gpu_not(&zero, res.num_rows, res.num_words)?)
+            }
+        };
+
+        if group_by.is_empty() {
+            let row_count = self.gpu_popcount(mask.as_ref(), res.num_words)?;
+            let mut states = Vec::with_capacity(aggs.len());
+            for agg in aggs {
+                let st = match agg.kind {
+                    AggKind::Count => PartialAggState::Count(row_count),
+                    _ => {
+                        if let Some(col_name) = agg.expr.as_ref().and_then(|e| e.as_simple_column())
+                        {
+                            match agg.kind {
+                                AggKind::Sum => {
+                                    let (s, sb) = self.gpu_masked_sum_bsi(res, col_name, mask.as_ref())?;
+                                    bytes_accessed += sb;
+                                    PartialAggState::Sum {
+                                        sum: s as i64,
+                                        count: row_count,
+                                    }
+                                }
+                                AggKind::Avg => {
+                                    let (s, sb) = self.gpu_masked_sum_bsi(res, col_name, mask.as_ref())?;
+                                    bytes_accessed += sb;
+                                    PartialAggState::Avg {
+                                        sum: s as i64,
+                                        count: row_count,
+                                    }
+                                }
+                                AggKind::Min => {
+                                    let (v, mb) =
+                                        self.gpu_bsi_min_max(res, col_name, mask.as_ref(), false)?;
+                                    bytes_accessed += mb;
+                                    PartialAggState::Min(v.map(|x| x as i64))
+                                }
+                                AggKind::Max => {
+                                    let (v, mb) =
+                                        self.gpu_bsi_min_max(res, col_name, mask.as_ref(), true)?;
+                                    bytes_accessed += mb;
+                                    PartialAggState::Max(v.map(|x| x as i64))
+                                }
+                                AggKind::Count => unreachable!(),
+                            }
+                        } else if let Some(bound) = &agg.bound {
+                            let (st, eb, compiled) =
+                                self.gpu_jit_masked_agg(res, bound, mask.as_ref())?;
+                            bytes_accessed += eb;
+                            if compiled {
+                                jit_compiled += 1;
+                            }
+                            st
+                        } else {
+                            return Err(format!("missing expression for aggregate '{}'", agg.alias));
+                        }
+                    }
+                };
+                states.push(st);
+            }
+            let mut groups = HashMap::with_capacity(1);
+            groups.insert(Vec::new(), states);
+            return Ok(Some(SegmentAggOutput {
+                groups,
+                bytes_accessed,
+                cache_hits: hits,
+                cache_misses: misses,
+                jit_compiled,
+            }));
+        }
+
+        // Tier 1 Generic low-cardinality u8 GROUP BY on GPU.
+        if group_by.len() == 1 {
+            if let Some((groups, gb)) =
+                self.gpu_grouped_agg_u8(res, mask.as_ref(), &group_by[0], aggs)?
+            {
+                bytes_accessed += gb;
+                return Ok(Some(SegmentAggOutput {
+                    groups,
+                    bytes_accessed,
+                    cache_hits: hits,
+                    cache_misses: misses,
+                    jit_compiled,
+                }));
+            }
+        }
+
+        // Unsupported GROUP BY shape on GPU -> signal caller to run CPU fallback seamlessly.
+        Ok(None)
+    }
+
+    fn gpu_bsi_min_max(
+        &self,
+        res: &CudaResidentSegment,
+        col_name: &str,
+        mask: &CudaSlice<u64>,
+        is_max: bool,
+    ) -> Result<(Option<u64>, usize), String> {
+        if self.gpu_popcount(mask, res.num_words)? == 0 {
+            return Ok((None, res.num_words * 8));
+        }
+        let bsi = match res.columns.get(col_name) {
+            Some(CudaColumn::U8 { bsi: Some(b), .. })
+            | Some(CudaColumn::U16 { bsi: Some(b), .. })
+            | Some(CudaColumn::U32 { bsi: Some(b), .. }) => b,
+            _ => return Err(format!("missing BSI on GPU for MIN/MAX column '{col_name}'")),
+        };
+
+        let mut candidates = self
+            .stream
+            .clone_dtod(mask)
+            .map_err(|e| format!("clone_dtod mask failed: {e}"))?;
+        let want_one: i32 = if is_max { 1 } else { 0 };
+        let num_words = res.num_words;
+        let cfg = Self::grid_for_words(num_words);
+        let f_any = self.func("bsi_slice_any");
+        let f_narrow = self.func("bsi_slice_narrow");
+
+        let mut result = 0u64;
+        for k in (0..bsi.bit_width).rev() {
+            let slice_view = bsi
+                .slices_flat
+                .slice(k * num_words..(k + 1) * num_words);
+            let mut flag = self
+                .stream
+                .alloc_zeros::<u32>(1)
+                .map_err(|e| format!("alloc flag failed: {e}"))?;
+            let mut bld = self.stream.launch_builder(f_any);
+            bld.arg(&candidates)
+                .arg(&slice_view)
+                .arg(&want_one)
+                .arg(&mut flag)
+                .arg(&num_words);
+            unsafe { bld.launch(cfg) }.map_err(|e| format!("bsi_slice_any failed: {e}"))?;
+
+            let host_flag = self
+                .stream
+                .clone_dtoh(&flag)
+                .map_err(|e| format!("dtoh flag failed: {e}"))?;
+            if host_flag[0] != 0 {
+                if is_max {
+                    result |= 1u64 << k;
+                }
+                let mut nbld = self.stream.launch_builder(f_narrow);
+                nbld.arg(&mut candidates)
+                    .arg(&slice_view)
+                    .arg(&want_one)
+                    .arg(&num_words);
+                unsafe { nbld.launch(cfg) }
+                    .map_err(|e| format!("bsi_slice_narrow failed: {e}"))?;
+            } else if !is_max {
+                result |= 1u64 << k;
+            }
+        }
+
+        Ok((Some(result), res.num_words * 8 + bsi.byte_len))
+    }
+
+    fn gpu_jit_masked_agg(
+        &mut self,
+        res: &CudaResidentSegment,
+        bound: &BoundExpr,
+        mask: &CudaSlice<u64>,
+    ) -> Result<(PartialAggState, usize, bool), String> {
+        let (func, compiled) = self.jit_cache.get_or_compile(&self.ctx, &bound.shape)?;
+        let func = func.clone();
+
+        let init_acc: i64 = match bound.shape.agg_kind {
+            AggKind::Min => i64::MAX,
+            AggKind::Max => i64::MIN,
+            _ => 0,
+        };
+        let mut out_acc = self
+            .stream
+            .clone_htod(&[init_acc])
+            .map_err(|e| format!("htod out_acc failed: {e}"))?;
+        let mut out_cnt = self
+            .stream
+            .alloc_zeros::<u64>(1)
+            .map_err(|e| format!("alloc out_cnt failed: {e}"))?;
+
+        let num_words = res.num_words;
+        let mut bytes_accessed = num_words * 8;
+
+        let mut bld = self.stream.launch_builder(&func);
+        bld.arg(mask).arg(&num_words);
+        for name in &bound.col_names {
+            match res.columns.get(name) {
+                Some(CudaColumn::Bool { bitmap, byte_len }) => {
+                    bytes_accessed += *byte_len;
+                    bld.arg(bitmap.as_ref());
+                }
+                Some(CudaColumn::U8 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::U16 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                None => return Err(format!("missing column '{name}' on GPU for Tier 2 JIT")),
+            }
+        }
+        for k in &bound.consts {
+            bld.arg(k);
+        }
+        bld.arg(&mut out_acc).arg(&mut out_cnt);
+
+        let cfg = LaunchConfig {
+            grid_dim: (num_words.div_ceil(BLOCK_SIZE as usize).min(1024).max(1) as u32, 1, 1),
+            block_dim: (BLOCK_SIZE, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { bld.launch(cfg) }.map_err(|e| format!("Tier 2 jit_masked_agg launch failed: {e}"))?;
+
+        let acc_host = self
+            .stream
+            .clone_dtoh(&out_acc)
+            .map_err(|e| format!("dtoh out_acc failed: {e}"))?;
+        let cnt_host = self
+            .stream
+            .clone_dtoh(&out_cnt)
+            .map_err(|e| format!("dtoh out_cnt failed: {e}"))?;
+        let cnt = cnt_host[0];
+        let acc = acc_host[0];
+
+        let state = match bound.shape.agg_kind {
+            AggKind::Count => PartialAggState::Count(cnt),
+            AggKind::Sum => PartialAggState::Sum {
+                sum: acc,
+                count: cnt,
+            },
+            AggKind::Avg => PartialAggState::Avg {
+                sum: acc,
+                count: cnt,
+            },
+            AggKind::Min => PartialAggState::Min(if cnt > 0 { Some(acc) } else { None }),
+            AggKind::Max => PartialAggState::Max(if cnt > 0 { Some(acc) } else { None }),
+        };
+        Ok((state, bytes_accessed, compiled))
+    }
+
+    fn gpu_grouped_agg_u8(
+        &self,
+        res: &CudaResidentSegment,
+        mask: &CudaSlice<u64>,
+        group_col: &str,
+        aggs: &[AggPlanItem],
+    ) -> Result<Option<(HashMap<Vec<i64>, Vec<PartialAggState>>, usize)>, String> {
+        let (key_raw, key_bytes) = match res.columns.get(group_col) {
+            Some(CudaColumn::U8 { raw, raw_bytes, .. }) => (raw, *raw_bytes),
+            _ => return Ok(None),
+        };
+        // Only handle simple column aggregates in Tier 1 grouped kernel.
+        for agg in aggs {
+            if agg.kind != AggKind::Count {
+                let Some(cn) = agg.expr.as_ref().and_then(|e| e.as_simple_column()) else {
+                    return Ok(None);
+                };
+                if !matches!(
+                    res.columns.get(cn),
+                    Some(CudaColumn::U8 { .. } | CudaColumn::U16 { .. } | CudaColumn::U32 { .. })
+                ) {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let num_words = res.num_words;
+        let cfg = LaunchConfig {
+            grid_dim: (num_words.div_ceil(BLOCK_SIZE as usize).min(512).max(1) as u32, 1, 1),
+            block_dim: (BLOCK_SIZE, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut bytes_accessed = num_words * 8 + key_bytes;
+
+        // Deduplicate per-column GPU grouped scans (e.g. SUM(income), AVG(income), MIN(income), MAX(income)
+        // on the same column run only ONE kernel!).
+        struct ColGroupStats {
+            cnt: Vec<u64>,
+            sum: Vec<u64>,
+            min: Vec<u64>,
+            max: Vec<u64>,
+        }
+        let mut col_stats: HashMap<String, ColGroupStats> = HashMap::new();
+        let mut count_only: Option<Vec<u64>> = None;
+
+        for agg in aggs {
+            if agg.kind == AggKind::Count {
+                if count_only.is_none() {
+                    let mut out_cnt = self
+                        .stream
+                        .alloc_zeros::<u64>(256)
+                        .map_err(|e| format!("alloc group cnt failed: {e}"))?;
+                    let f = self.func("grouped_agg_u8_count");
+                    let mut bld = self.stream.launch_builder(f);
+                    bld.arg(mask).arg(key_raw).arg(&mut out_cnt).arg(&num_words);
+                    unsafe { bld.launch(cfg) }
+                        .map_err(|e| format!("grouped_agg_u8_count failed: {e}"))?;
+                    count_only = Some(
+                        self.stream
+                            .clone_dtoh(&out_cnt)
+                            .map_err(|e| format!("dtoh group cnt failed: {e}"))?,
+                    );
+                }
+            } else if let Some(cn) = agg.expr.as_ref().and_then(|e| e.as_simple_column()) {
+                if !col_stats.contains_key(cn) {
+                    let mut out_cnt = self
+                        .stream
+                        .alloc_zeros::<u64>(256)
+                        .map_err(|e| format!("alloc group cnt failed: {e}"))?;
+                    let mut out_sum = self
+                        .stream
+                        .alloc_zeros::<u64>(256)
+                        .map_err(|e| format!("alloc group sum failed: {e}"))?;
+                    let mut out_min = self
+                        .stream
+                        .clone_htod(&vec![u64::MAX; 256])
+                        .map_err(|e| format!("htod group min failed: {e}"))?;
+                    let mut out_max = self
+                        .stream
+                        .alloc_zeros::<u64>(256)
+                        .map_err(|e| format!("alloc group max failed: {e}"))?;
+
+                    match res.columns.get(cn) {
+                        Some(CudaColumn::U8 { raw, raw_bytes, .. }) => {
+                            bytes_accessed += *raw_bytes;
+                            let f = self.func("grouped_agg_u8_u8");
+                            let mut bld = self.stream.launch_builder(f);
+                            bld.arg(mask)
+                                .arg(key_raw)
+                                .arg(raw)
+                                .arg(&mut out_cnt)
+                                .arg(&mut out_sum)
+                                .arg(&mut out_min)
+                                .arg(&mut out_max)
+                                .arg(&num_words);
+                            unsafe { bld.launch(cfg) }
+                                .map_err(|e| format!("grouped_agg_u8_u8 failed: {e}"))?;
+                        }
+                        Some(CudaColumn::U16 { raw, raw_bytes, .. }) => {
+                            bytes_accessed += *raw_bytes;
+                            let f = self.func("grouped_agg_u8_u16");
+                            let mut bld = self.stream.launch_builder(f);
+                            bld.arg(mask)
+                                .arg(key_raw)
+                                .arg(raw)
+                                .arg(&mut out_cnt)
+                                .arg(&mut out_sum)
+                                .arg(&mut out_min)
+                                .arg(&mut out_max)
+                                .arg(&num_words);
+                            unsafe { bld.launch(cfg) }
+                                .map_err(|e| format!("grouped_agg_u8_u16 failed: {e}"))?;
+                        }
+                        Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
+                            bytes_accessed += *raw_bytes;
+                            let f = self.func("grouped_agg_u8_u32");
+                            let mut bld = self.stream.launch_builder(f);
+                            bld.arg(mask)
+                                .arg(key_raw)
+                                .arg(raw)
+                                .arg(&mut out_cnt)
+                                .arg(&mut out_sum)
+                                .arg(&mut out_min)
+                                .arg(&mut out_max)
+                                .arg(&num_words);
+                            unsafe { bld.launch(cfg) }
+                                .map_err(|e| format!("grouped_agg_u8_u32 failed: {e}"))?;
+                        }
+                        _ => return Ok(None),
+                    }
+
+                    let cnt = self
+                        .stream
+                        .clone_dtoh(&out_cnt)
+                        .map_err(|e| format!("dtoh group cnt failed: {e}"))?;
+                    let sum = self
+                        .stream
+                        .clone_dtoh(&out_sum)
+                        .map_err(|e| format!("dtoh group sum failed: {e}"))?;
+                    let min = self
+                        .stream
+                        .clone_dtoh(&out_min)
+                        .map_err(|e| format!("dtoh group min failed: {e}"))?;
+                    let max = self
+                        .stream
+                        .clone_dtoh(&out_max)
+                        .map_err(|e| format!("dtoh group max failed: {e}"))?;
+                    col_stats.insert(cn.to_string(), ColGroupStats { cnt, sum, min, max });
+                }
+            }
+        }
+
+        // Determine active groups from any computed count vector.
+        let mut groups: HashMap<Vec<i64>, Vec<PartialAggState>> = HashMap::new();
+        for g in 0..256usize {
+            let active = count_only
+                .as_ref()
+                .map(|v| v[g] > 0)
+                .or_else(|| col_stats.values().next().map(|s| s.cnt[g] > 0))
+                .unwrap_or(false);
+            if !active {
+                continue;
+            }
+            let mut states = Vec::with_capacity(aggs.len());
+            for agg in aggs {
+                let st = match agg.kind {
+                    AggKind::Count => {
+                        let c = count_only
+                            .as_ref()
+                            .map(|v| v[g])
+                            .unwrap_or_else(|| col_stats.values().next().map(|s| s.cnt[g]).unwrap_or(0));
+                        PartialAggState::Count(c)
+                    }
+                    _ => {
+                        let cn = agg.expr.as_ref().unwrap().as_simple_column().unwrap();
+                        let s = &col_stats[cn];
+                        match agg.kind {
+                            AggKind::Sum => PartialAggState::Sum {
+                                sum: s.sum[g] as i64,
+                                count: s.cnt[g],
+                            },
+                            AggKind::Avg => PartialAggState::Avg {
+                                sum: s.sum[g] as i64,
+                                count: s.cnt[g],
+                            },
+                            AggKind::Min => PartialAggState::Min(Some(s.min[g] as i64)),
+                            AggKind::Max => PartialAggState::Max(Some(s.max[g] as i64)),
+                            AggKind::Count => unreachable!(),
+                        }
+                    }
+                };
+                states.push(st);
+            }
+            groups.insert(vec![g as i64], states);
+        }
+
+        Ok(Some((groups, bytes_accessed)))
     }
 }

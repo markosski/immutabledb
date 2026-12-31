@@ -1,13 +1,21 @@
 use crate::backend::cpu::{CpuBackend, CpuResidentSegment};
 #[cfg(feature = "cuda")]
 use crate::backend::cuda::{CudaBackend, CudaResidentSegment};
-use crate::backend::{ExecutionBackend, Strategy};
+use crate::backend::{AggPlanItem, ExecutionBackend, SegmentAggOutput, Strategy};
 use crate::cache::CachePolicy;
-use crate::query::{Aggregation, Predicate, Query};
+use crate::expr::{AggValue, PartialAggState};
+use crate::query::{Aggregation, Filter, Predicate, Query};
 use crate::segment::Segment;
-use crate::storage::{reconcile_and_compile, Row, StagedMutation, StagingLog, TableSchema};
-use crate::zonemap::SegmentZoneMap;
+use crate::sql::{
+    parse_sql, ExecutionTier, ParsedSql, PreparedQuery, ProjectionItem, SelectPlan, SqlQueryResult,
+};
+use crate::storage::{
+    compile_columnar_slice, reconcile_and_compile, ColumnarBatch, Row, ScalarValue, StagedMutation,
+    StagingLog, TableSchema,
+};
+use crate::zonemap::{ColumnZoneMap, SegmentZoneMap};
 use arc_swap::ArcSwap;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -149,11 +157,29 @@ pub struct PromotionReport {
     pub manifest_version: u64,
 }
 
-/// Phase 2 `immutabledb` engine:
+#[derive(Debug, Clone)]
+pub enum SqlResponse {
+    Query(SqlQueryResult),
+    Staged {
+        kind: &'static str,
+        count: usize,
+        pending_total: usize,
+    },
+    Optimized(OptimizeReport),
+    Prepared {
+        name: String,
+        tier: ExecutionTier,
+        kernels_compiled: usize,
+        compile_ms: f64,
+    },
+}
+
+/// Phase 2 + Phase 3 `immutabledb` engine:
 /// - Staged append-log mutations orthogonal to live queries (ADR-0009 Option A)
 /// - Lock-free `ArcSwap<Manifest>` snapshots of immutable BSI segments
 /// - Zone-map pruning + hybrid GPU/CPU execution across residency tiers (ADR-0008)
 /// - Manual `OPTIMIZE` with untouched-segment isolation & top-K cache pre-warming
+/// - Two-Tier SQL Query Engine + Prepared Statements (ADR-0010)
 pub struct ImmutableDb {
     schema: TableSchema,
     config: EngineConfig,
@@ -161,6 +187,7 @@ pub struct ImmutableDb {
     staging: StagingLog,
     next_segment_id: AtomicU64,
     optimize_lock: Mutex<()>,
+    prepared_store: Mutex<HashMap<String, PreparedQuery>>,
     cpu: Mutex<CpuBackend>,
     #[cfg(feature = "cuda")]
     cuda: Option<Mutex<CudaBackend>>,
@@ -188,6 +215,7 @@ impl ImmutableDb {
             staging: StagingLog::new(),
             next_segment_id: AtomicU64::new(1),
             optimize_lock: Mutex::new(()),
+            prepared_store: Mutex::new(HashMap::new()),
             cpu: Mutex::new(cpu),
             #[cfg(feature = "cuda")]
             cuda,
@@ -274,9 +302,20 @@ impl ImmutableDb {
         self.staging.append_update(&self.schema, row)
     }
 
+    /// Stage a partial-column `UPDATE` (orthogonal to live queries until `OPTIMIZE`).
+    pub fn patch(&self, primary_key: u64, updates: Vec<(usize, ScalarValue)>) -> Result<(), String> {
+        self.staging.append_patch(&self.schema, primary_key, updates)
+    }
+
     /// Stage a `DELETE` tombstone by primary key (orthogonal to live queries until `OPTIMIZE`).
     pub fn delete(&self, primary_key: u64) {
         self.staging.append_delete(primary_key);
+    }
+
+    /// Stage a columnar bulk batch (from `COPY ... FROM`) without per-row allocations.
+    /// Remains completely invisible to live queries until `OPTIMIZE` (ADR-0009 Option A).
+    pub fn stage_bulk_batch(&self, batch: ColumnarBatch) {
+        self.staging.append_bulk_batch(batch);
     }
 
     /// Execute an analytical query against the current published `Manifest`:
@@ -367,8 +406,10 @@ impl ImmutableDb {
         let _opt_guard = self.optimize_lock.lock().unwrap();
         let t_total = Instant::now();
 
-        let mutations = self.staging.take_batch();
-        let mutations_applied = mutations.len();
+        let mut mutations = self.staging.take_batch();
+        let bulk_batches = self.staging.take_bulk_batches();
+        let bulk_rows: usize = bulk_batches.iter().map(|b| b.num_rows).sum();
+        let mutations_applied = mutations.len() + bulk_rows;
         let current = self.manifest.load_full();
 
         if mutations_applied == 0 {
@@ -391,14 +432,22 @@ impl ImmutableDb {
         let mut affected_entries: Vec<Arc<SegmentEntry>> = Vec::new();
 
         for entry in &current.segments {
-            let is_affected = mutations.iter().any(|m| {
+            let mut is_affected = mutations.iter().any(|m| {
                 let key = m.key();
                 match m {
                     StagedMutation::Update { .. }
+                    | StagedMutation::Patch { .. }
                     | StagedMutation::Delete { .. }
                     | StagedMutation::Insert { .. } => entry.zone_map.contains_key(pk_col, key),
                 }
             });
+            if !is_affected && !bulk_batches.is_empty() {
+                if let Some(ColumnZoneMap::Int { min, max }) = entry.zone_map.columns.get(pk_col) {
+                    is_affected = bulk_batches
+                        .iter()
+                        .any(|b| b.max_pk >= *min && b.min_pk <= *max);
+                }
+            }
             if is_affected {
                 affected_entries.push(Arc::clone(entry));
             } else {
@@ -411,18 +460,53 @@ impl ImmutableDb {
 
         // Compile replacement immutable BSI segments on CPU threads (live queries unaffected).
         let t_compile = Instant::now();
-        let affected_segments: Vec<Arc<Segment>> = affected_entries
-            .iter()
-            .map(|e| e.load_host_segment())
-            .collect::<Result<Vec<_>, _>>()?;
+        let new_segments = if mutations.is_empty() && affected_entries.is_empty() {
+            // Fast path: pure bulk append (e.g. COPY FROM CSV) with zero PK overlap ->
+            // compile directly from columnar buffers in parallel without Row/BTreeMap overhead!
+            let chunk_size = self.config.target_segment_rows.max(1);
+            let mut jobs: Vec<(&ColumnarBatch, usize, usize, u64)> = Vec::new();
+            for batch in &bulk_batches {
+                let mut start = 0;
+                while start < batch.num_rows {
+                    let end = (start + chunk_size).min(batch.num_rows);
+                    let id = self.next_segment_id.fetch_add(1, Ordering::Relaxed);
+                    jobs.push((batch, start, end, id));
+                    start = end;
+                }
+            }
+            jobs.into_par_iter()
+                .map(|(batch, start, end, id)| {
+                    compile_columnar_slice(id, &self.schema, batch, start, end).map(Arc::new)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let affected_segments: Vec<Arc<Segment>> = affected_entries
+                .iter()
+                .map(|e| e.load_host_segment())
+                .collect::<Result<Vec<_>, _>>()?;
 
-        let new_segments = reconcile_and_compile(
-            &self.schema,
-            &affected_segments,
-            mutations,
-            self.config.target_segment_rows,
-            &self.next_segment_id,
-        )?;
+            // Convert any bulk batches into StagedMutation::Insert so PK reconciliation is exact.
+            let pk_idx = self.schema.pk_index();
+            for batch in bulk_batches {
+                for r in 0..batch.num_rows {
+                    let vals: Vec<ScalarValue> =
+                        batch.columns.iter().map(|c| c.get_scalar(r)).collect();
+                    let key = vals[pk_idx].as_u64().unwrap_or(0);
+                    mutations.push(StagedMutation::Insert {
+                        key,
+                        row: Row::new(vals),
+                    });
+                }
+            }
+
+            reconcile_and_compile(
+                &self.schema,
+                &affected_segments,
+                mutations,
+                self.config.target_segment_rows,
+                &self.next_segment_id,
+            )?
+        };
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
 
         // Upload new segments to VRAM (within budget) and pre-warm hot predicates BEFORE swap.
@@ -841,6 +925,392 @@ impl ImmutableDb {
         }
         let _ = segment_id;
     }
+
+    // ========================================================================
+    // Phase 3: Two-Tier SQL Query Engine & Prepared Statements (ADR-0010)
+    // ========================================================================
+
+    /// Parse, validate, and eagerly compile any required Tier 2 NVRTC kernels
+    /// ahead of time so live execution incurs 0 ms compile overhead.
+    pub fn prepare_sql(&self, sql: &str) -> Result<PreparedQuery, String> {
+        let ParsedSql::Select(plan) = parse_sql(sql, &self.schema)? else {
+            return Err("PREPARE only supports SELECT queries".into());
+        };
+        let t0 = Instant::now();
+        #[allow(unused_mut)]
+        let mut kernels_compiled = 0usize;
+
+        #[cfg(feature = "cuda")]
+        if let Some(cuda_lock) = &self.cuda {
+            if !plan.tier2_shapes.is_empty() {
+                let mut cuda = cuda_lock.lock().unwrap();
+                for shape in &plan.tier2_shapes {
+                    if cuda.prepare_tier2_shape(shape)? {
+                        kernels_compiled += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(PreparedQuery {
+            sql: sql.to_string(),
+            plan,
+            compile_ms: t0.elapsed().as_secs_f64() * 1e3,
+            kernels_compiled,
+        })
+    }
+
+    /// Execute a previously prepared query with runtime `$1, $2, ...` parameters
+    /// (0 ms SQL parse time, 0 ms Tier 2 compile time).
+    pub fn execute_prepared(
+        &self,
+        prepared: &PreparedQuery,
+        params: &[i64],
+        strategy: Strategy,
+    ) -> Result<SqlQueryResult, String> {
+        self.execute_select_plan(&prepared.plan, params, strategy)
+    }
+
+    /// Execute any SQL statement (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `OPTIMIZE`,
+    /// `PREPARE`, `EXECUTE`) against `ImmutableDb`.
+    pub fn execute_sql(&self, sql: &str, strategy: Strategy) -> Result<SqlResponse, String> {
+        match parse_sql(sql, &self.schema)? {
+            ParsedSql::Select(plan) => {
+                let res = self.execute_select_plan(&plan, &[], strategy)?;
+                Ok(SqlResponse::Query(res))
+            }
+            ParsedSql::Insert(rows) => {
+                let count = rows.len();
+                for row in rows {
+                    self.insert(row)?;
+                }
+                Ok(SqlResponse::Staged {
+                    kind: "INSERT",
+                    count,
+                    pending_total: self.pending_mutations(),
+                })
+            }
+            ParsedSql::Update { key, updates } => {
+                self.patch(key, updates)?;
+                Ok(SqlResponse::Staged {
+                    kind: "UPDATE",
+                    count: 1,
+                    pending_total: self.pending_mutations(),
+                })
+            }
+            ParsedSql::Delete { key } => {
+                self.delete(key);
+                Ok(SqlResponse::Staged {
+                    kind: "DELETE",
+                    count: 1,
+                    pending_total: self.pending_mutations(),
+                })
+            }
+            ParsedSql::Optimize => {
+                let report = self.optimize()?;
+                Ok(SqlResponse::Optimized(report))
+            }
+            ParsedSql::Prepare { name, inner_sql } => {
+                let prepared = self.prepare_sql(&inner_sql)?;
+                let tier = prepared.plan.tier;
+                let kernels_compiled = prepared.kernels_compiled;
+                let compile_ms = prepared.compile_ms;
+                self.prepared_store
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), prepared);
+                Ok(SqlResponse::Prepared {
+                    name,
+                    tier,
+                    kernels_compiled,
+                    compile_ms,
+                })
+            }
+            ParsedSql::Execute { name, params } => {
+                let prepared = self
+                    .prepared_store
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| format!("prepared statement '{name}' not found"))?;
+                let res = self.execute_prepared(&prepared, &params, strategy)?;
+                Ok(SqlResponse::Query(res))
+            }
+        }
+    }
+
+    fn execute_select_plan(
+        &self,
+        plan: &SelectPlan,
+        params: &[i64],
+        strategy: Strategy,
+    ) -> Result<SqlQueryResult, String> {
+        let t0 = Instant::now();
+        let bound_filter: Option<Filter> = match &plan.filter {
+            Some(pf) => Some(pf.bind(params)?),
+            None => None,
+        };
+        let bound_aggs = plan.bind_aggs(&self.schema, params)?;
+
+        let manifest = self.manifest.load();
+        let total_segments = manifest.segments.len();
+
+        let mut pruned_segments = 0usize;
+        let mut gpu_entries: Vec<Arc<SegmentEntry>> = Vec::new();
+        let mut cpu_entries: Vec<Arc<SegmentEntry>> = Vec::new();
+        let mut disk_segments = 0usize;
+
+        for entry in &manifest.segments {
+            if let Some(f) = &bound_filter {
+                if !entry.zone_map.may_match_filter(f) {
+                    pruned_segments += 1;
+                    continue;
+                }
+            }
+            entry.heat.fetch_add(1, Ordering::Relaxed);
+            match entry.tier {
+                ResidencyTier::Vram if self.cuda_active() => gpu_entries.push(Arc::clone(entry)),
+                ResidencyTier::Disk => {
+                    disk_segments += 1;
+                    cpu_entries.push(Arc::clone(entry));
+                }
+                _ => cpu_entries.push(Arc::clone(entry)),
+            }
+        }
+
+        let gpu_count = gpu_entries.len();
+        let cpu_count = cpu_entries.len();
+
+        let (gpu_out, cpu_out) = std::thread::scope(|s| {
+            let gpu_handle = if !gpu_entries.is_empty() {
+                Some(s.spawn(|| {
+                    self.execute_gpu_aggs_batch(
+                        &gpu_entries,
+                        bound_filter.as_ref(),
+                        &plan.group_by,
+                        &bound_aggs,
+                        strategy,
+                    )
+                }))
+            } else {
+                None
+            };
+
+            let cpu_res = if !cpu_entries.is_empty() {
+                self.execute_cpu_aggs_batch(
+                    &cpu_entries,
+                    bound_filter.as_ref(),
+                    &plan.group_by,
+                    &bound_aggs,
+                    strategy,
+                )
+            } else {
+                Ok(empty_agg_output())
+            };
+
+            let gpu_res = match gpu_handle {
+                Some(h) => h.join().unwrap_or_else(|_| Err("GPU worker thread panicked".into())),
+                None => Ok(empty_agg_output()),
+            };
+            (gpu_res, cpu_res)
+        });
+
+        let mut merged = gpu_out?;
+        merge_agg_outputs(&mut merged, cpu_out?);
+
+        // For ungrouped SQL aggregates, always emit 1 row even when 0 segments/rows matched.
+        if plan.group_by.is_empty() && merged.groups.is_empty() {
+            let empty_states = bound_aggs
+                .iter()
+                .map(|a| PartialAggState::empty(a.kind))
+                .collect();
+            merged.groups.insert(Vec::new(), empty_states);
+        }
+
+        let columns: Vec<String> = plan
+            .projections
+            .iter()
+            .map(|p| match p {
+                ProjectionItem::GroupCol { alias, .. } | ProjectionItem::Agg { alias, .. } => {
+                    alias.clone()
+                }
+            })
+            .collect();
+
+        let mut rows: Vec<Vec<AggValue>> = merged
+            .groups
+            .into_iter()
+            .map(|(gkey, states)| {
+                plan.projections
+                    .iter()
+                    .map(|p| match p {
+                        ProjectionItem::GroupCol { group_idx, .. } => {
+                            AggValue::Int(gkey[*group_idx])
+                        }
+                        ProjectionItem::Agg { agg_idx, .. } => states[*agg_idx].finalize(),
+                    })
+                    .collect()
+            })
+            .collect();
+
+        if !plan.order_by.is_empty() {
+            rows.sort_by(|a, b| {
+                for ob in &plan.order_by {
+                    let ord = cmp_agg_value(&a[ob.col_idx], &b[ob.col_idx]);
+                    if ord != std::cmp::Ordering::Equal {
+                        return if ob.asc { ord } else { ord.reverse() };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        } else if !plan.group_by.is_empty() {
+            // Deterministic default ordering by group columns for clean output.
+            rows.sort_by(|a, b| {
+                for i in 0..plan.group_by.len().min(a.len()) {
+                    let ord = cmp_agg_value(&a[i], &b[i]);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+
+        if let Some(lim) = plan.limit {
+            rows.truncate(lim);
+        }
+
+        Ok(SqlQueryResult {
+            columns,
+            rows,
+            tier: plan.tier,
+            manifest_version: manifest.version,
+            total_segments,
+            pruned_segments,
+            gpu_segments: gpu_count,
+            cpu_segments: cpu_count,
+            disk_segments,
+            cache_hits: merged.cache_hits,
+            cache_misses: merged.cache_misses,
+            jit_compiled: merged.jit_compiled,
+            exec_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    fn execute_cpu_aggs_batch(
+        &self,
+        entries: &[Arc<SegmentEntry>],
+        filter: Option<&Filter>,
+        group_by: &[String],
+        aggs: &[AggPlanItem],
+        strategy: Strategy,
+    ) -> Result<SegmentAggOutput, String> {
+        let mut cpu = self.cpu.lock().unwrap();
+        let mut acc = empty_agg_output();
+        for entry in entries {
+            let seg = entry.load_host_segment()?;
+            let res = CpuResidentSegment { segment: seg };
+            let out = cpu.execute_aggs(&res, filter, group_by, aggs, strategy)?;
+            merge_agg_outputs(&mut acc, out);
+        }
+        Ok(acc)
+    }
+
+    fn execute_gpu_aggs_batch(
+        &self,
+        entries: &[Arc<SegmentEntry>],
+        filter: Option<&Filter>,
+        group_by: &[String],
+        aggs: &[AggPlanItem],
+        strategy: Strategy,
+    ) -> Result<SegmentAggOutput, String> {
+        #[cfg(feature = "cuda")]
+        {
+            let Some(cuda_lock) = &self.cuda else {
+                return self.execute_cpu_aggs_batch(entries, filter, group_by, aggs, strategy);
+            };
+            let mut acc = empty_agg_output();
+            let mut fallback_entries = Vec::new();
+            {
+                let mut cuda = cuda_lock.lock().unwrap();
+                let residents = self.cuda_residents.lock().unwrap();
+                for entry in entries {
+                    if let Some(res) = residents.get(&entry.id) {
+                        match cuda.execute_aggs(res, filter, group_by, aggs, strategy)? {
+                            Some(out) => merge_agg_outputs(&mut acc, out),
+                            None => fallback_entries.push(Arc::clone(entry)),
+                        }
+                    } else {
+                        fallback_entries.push(Arc::clone(entry));
+                    }
+                }
+            }
+            if !fallback_entries.is_empty() {
+                let cpu_out = self.execute_cpu_aggs_batch(
+                    &fallback_entries,
+                    filter,
+                    group_by,
+                    aggs,
+                    strategy,
+                )?;
+                merge_agg_outputs(&mut acc, cpu_out);
+            }
+            Ok(acc)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.execute_cpu_aggs_batch(entries, filter, group_by, aggs, strategy)
+        }
+    }
+}
+
+fn empty_agg_output() -> SegmentAggOutput {
+    SegmentAggOutput {
+        groups: HashMap::new(),
+        bytes_accessed: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        jit_compiled: 0,
+    }
+}
+
+fn merge_agg_outputs(dst: &mut SegmentAggOutput, src: SegmentAggOutput) {
+    dst.bytes_accessed += src.bytes_accessed;
+    dst.cache_hits += src.cache_hits;
+    dst.cache_misses += src.cache_misses;
+    dst.jit_compiled += src.jit_compiled;
+    for (k, states) in src.groups {
+        match dst.groups.get_mut(&k) {
+            Some(existing) => {
+                for (a, b) in existing.iter_mut().zip(states) {
+                    a.merge(b);
+                }
+            }
+            None => {
+                dst.groups.insert(k, states);
+            }
+        }
+    }
+}
+
+fn cmp_agg_value(a: &AggValue, b: &AggValue) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (AggValue::Int(x), AggValue::Int(y)) => x.cmp(y),
+        (AggValue::Float(x), AggValue::Float(y)) => {
+            x.partial_cmp(y).unwrap_or(Ordering::Equal)
+        }
+        (AggValue::Int(x), AggValue::Float(y)) => {
+            (*x as f64).partial_cmp(y).unwrap_or(Ordering::Equal)
+        }
+        (AggValue::Float(x), AggValue::Int(y)) => {
+            x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Equal)
+        }
+        (AggValue::Null, AggValue::Null) => Ordering::Equal,
+        (AggValue::Null, _) => Ordering::Greater,
+        (_, AggValue::Null) => Ordering::Less,
+    }
 }
 
 #[cfg(test)]
@@ -982,5 +1452,110 @@ mod tests {
         assert_eq!(r_all.value, 50 * 100 + 50 * 200);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn phase3_sql_tier1_tier2_prepare_execute_and_dml() {
+        let schema = customers_schema();
+        let config = EngineConfig {
+            target_segment_rows: 100,
+            enable_cuda: false,
+            ..Default::default()
+        };
+        let db = ImmutableDb::new(schema, config).unwrap();
+
+        // Insert via SQL, then OPTIMIZE
+        db.execute_sql(
+            "INSERT INTO customers VALUES \
+             (1, 20, 100, true), \
+             (2, 30, 200, true), \
+             (3, 30, 400, false), \
+             (4, 50, 500, true)",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        db.execute_sql("OPTIMIZE customers", Strategy::BsiWithCache)
+            .unwrap();
+
+        // Tier 1: COUNT, SUM, MIN, MAX, AVG
+        let SqlResponse::Query(r1) = db
+            .execute_sql(
+                "SELECT COUNT(*), SUM(income), MIN(age), MAX(age), AVG(income) \
+                 FROM customers WHERE married = true",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query response");
+        };
+        assert_eq!(r1.tier, ExecutionTier::Tier1PreCompiled);
+        assert_eq!(r1.rows.len(), 1);
+        assert_eq!(r1.rows[0][0], AggValue::Int(3));
+        assert_eq!(r1.rows[0][1], AggValue::Int(800));
+        assert_eq!(r1.rows[0][2], AggValue::Int(20));
+        assert_eq!(r1.rows[0][3], AggValue::Int(50));
+
+        // Tier 1 GROUP BY + ORDER BY + LIMIT
+        let SqlResponse::Query(rg) = db
+            .execute_sql(
+                "SELECT age, COUNT(*) AS cnt, SUM(income) AS total \
+                 FROM customers GROUP BY age ORDER BY total DESC LIMIT 2",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query response");
+        };
+        assert_eq!(rg.rows.len(), 2);
+        // age=30 has total=600, age=50 has total=500
+        assert_eq!(rg.rows[0][0], AggValue::Int(30));
+        assert_eq!(rg.rows[0][1], AggValue::Int(2));
+        assert_eq!(rg.rows[0][2], AggValue::Int(600));
+        assert_eq!(rg.rows[1][0], AggValue::Int(50));
+        assert_eq!(rg.rows[1][2], AggValue::Int(500));
+
+        // Tier 2 + PREPARE / EXECUTE with $1, $2
+        db.execute_sql(
+            "PREPARE weighted AS SELECT SUM(income * ($1 - age)) AS score FROM customers WHERE age >= $2",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        let SqlResponse::Query(rt2) = db
+            .execute_sql("EXECUTE weighted(100, 30)", Strategy::BsiWithCache)
+            .unwrap()
+        else {
+            panic!("expected query response");
+        };
+        assert_eq!(rt2.tier, ExecutionTier::Tier2Jit);
+        // age>=30: (200*70) + (400*70) + (500*50) = 14000 + 28000 + 25000 = 67000
+        assert_eq!(rt2.rows[0][0], AggValue::Int(67_000));
+
+        // SQL UPDATE + DELETE -> invisible before OPTIMIZE, visible after OPTIMIZE
+        db.execute_sql(
+            "UPDATE customers SET income = 1000 WHERE id = 4",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        db.execute_sql("DELETE FROM customers WHERE id = 1", Strategy::BsiWithCache)
+            .unwrap();
+
+        let SqlResponse::Query(r_pre) = db
+            .execute_sql("SELECT SUM(income) FROM customers", Strategy::BsiWithCache)
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(r_pre.rows[0][0], AggValue::Int(1200));
+
+        db.execute_sql("OPTIMIZE", Strategy::BsiWithCache).unwrap();
+
+        let SqlResponse::Query(r_post) = db
+            .execute_sql("SELECT SUM(income) FROM customers", Strategy::BsiWithCache)
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        // Surviving: id=2 (200), id=3 (400), id=4 (1000) -> 1600
+        assert_eq!(r_post.rows[0][0], AggValue::Int(1600));
     }
 }
