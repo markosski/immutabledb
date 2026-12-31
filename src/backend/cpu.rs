@@ -1,0 +1,943 @@
+use crate::backend::{ExecutionBackend, ExecutionResult, Strategy};
+use crate::bitmap::{AlignedVec, Bitmap};
+use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
+use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
+use crate::segment::{ColumnData, Segment};
+use rayon::prelude::*;
+use std::sync::Arc;
+
+const PARALLEL_WORD_THRESHOLD: usize = 25_000;
+
+pub struct CpuResidentSegment {
+    pub segment: Arc<Segment>,
+}
+
+pub struct CpuBackend {
+    cache: BitmapCache<Arc<Bitmap>>,
+}
+
+impl CpuBackend {
+    pub fn new(policy: CachePolicy) -> Self {
+        Self {
+            cache: BitmapCache::new(policy),
+        }
+    }
+}
+
+impl Default for CpuBackend {
+    fn default() -> Self {
+        Self::new(CachePolicy::default())
+    }
+}
+
+impl ExecutionBackend for CpuBackend {
+    type Resident = CpuResidentSegment;
+
+    fn name(&self) -> &'static str {
+        "cpu"
+    }
+
+    fn load_segment(&self, segment: Arc<Segment>) -> Result<Self::Resident, String> {
+        Ok(CpuResidentSegment { segment })
+    }
+
+    fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    fn execute(
+        &mut self,
+        resident: &Self::Resident,
+        query: &Query,
+        strategy: Strategy,
+    ) -> Result<ExecutionResult, String> {
+        let seg = &resident.segment;
+        match strategy {
+            Strategy::RawFusedScan => execute_raw_fused(seg, query),
+            Strategy::FusedScanPersistCache => self.execute_fused_persist(seg, query),
+            Strategy::CachedBitmaps => self.execute_cached_bitmaps(seg, query),
+            Strategy::Bsi => execute_bsi(seg, query),
+            Strategy::BsiWithCache => self.execute_bsi_with_cache(seg, query),
+        }
+    }
+}
+
+#[inline]
+fn eval_int_op(v: u64, op: CompareOp, target: u64, high: Option<u64>) -> bool {
+    match op {
+        CompareOp::Eq => v == target,
+        CompareOp::Ne => v != target,
+        CompareOp::Lt => v < target,
+        CompareOp::LtEq => v <= target,
+        CompareOp::Gt => v > target,
+        CompareOp::GtEq => v >= target,
+        CompareOp::Between => v >= target && v <= high.unwrap_or(target),
+    }
+}
+
+/// Evaluate a single atomic predicate over a 64-row word `w` from raw column data.
+#[inline]
+fn eval_pred_word_raw(seg: &Segment, pred: &Predicate, w: usize) -> u64 {
+    let row_start = w * 64;
+    let row_end = (row_start + 64).min(seg.num_rows);
+    match pred {
+        Predicate::Bool { column, value } => {
+            let Some(ColumnData::Bool { bitmap }) = seg.column(column) else {
+                panic!("missing bool column: {column}");
+            };
+            let word = bitmap.words()[w];
+            if *value {
+                word
+            } else {
+                let mut inv = !word;
+                if row_end - row_start < 64 {
+                    inv &= Bitmap::tail_mask(seg.num_rows);
+                }
+                inv
+            }
+        }
+        Predicate::Int {
+            column,
+            op,
+            value,
+            high,
+        } => match seg.column(column) {
+            Some(ColumnData::U8 { raw, .. }) => {
+                let mut mask = 0u64;
+                let slice = &raw[row_start..row_end];
+                for (bit, &v) in slice.iter().enumerate() {
+                    if eval_int_op(v as u64, *op, *value, *high) {
+                        mask |= 1u64 << bit;
+                    }
+                }
+                mask
+            }
+            Some(ColumnData::U32 { raw, .. }) => {
+                let mut mask = 0u64;
+                let slice = &raw[row_start..row_end];
+                for (bit, &v) in slice.iter().enumerate() {
+                    if eval_int_op(v as u64, *op, *value, *high) {
+                        mask |= 1u64 << bit;
+                    }
+                }
+                mask
+            }
+            _ => panic!("missing int column: {column}"),
+        },
+    }
+}
+
+#[inline]
+fn eval_filter_word_raw(seg: &Segment, filter: &Filter, w: usize) -> u64 {
+    match filter {
+        Filter::Pred(p) => eval_pred_word_raw(seg, p, w),
+        Filter::And(children) => {
+            let mut acc = u64::MAX;
+            for c in children {
+                acc &= eval_filter_word_raw(seg, c, w);
+                if acc == 0 {
+                    return 0;
+                }
+            }
+            if (w + 1) * 64 > seg.num_rows {
+                acc &= Bitmap::tail_mask(seg.num_rows);
+            }
+            acc
+        }
+        Filter::Or(children) => {
+            let mut acc = 0u64;
+            for c in children {
+                acc |= eval_filter_word_raw(seg, c, w);
+            }
+            acc
+        }
+        Filter::Not(inner) => {
+            let mut inv = !eval_filter_word_raw(seg, inner, w);
+            if (w + 1) * 64 > seg.num_rows {
+                inv &= Bitmap::tail_mask(seg.num_rows);
+            }
+            inv
+        }
+    }
+}
+
+fn collect_filter_raw_bytes(seg: &Segment, filter: &Filter) -> usize {
+    match filter {
+        Filter::Pred(p) => seg.column(p.column()).map(|c| c.raw_byte_len()).unwrap_or(0),
+        Filter::And(cs) | Filter::Or(cs) => {
+            cs.iter().map(|c| collect_filter_raw_bytes(seg, c)).sum()
+        }
+        Filter::Not(inner) => collect_filter_raw_bytes(seg, inner),
+    }
+}
+
+/// Strategy 1: Fused scan over raw columns — evaluates 64 rows at a time in registers
+/// and accumulates COUNT or SUM without writing any intermediate bitmap to RAM.
+fn execute_raw_fused(seg: &Segment, query: &Query) -> Result<ExecutionResult, String> {
+    let num_words = Bitmap::word_count_for(seg.num_rows);
+    let mut bytes_accessed = collect_filter_raw_bytes(seg, &query.filter);
+
+    let value = match &query.agg {
+        Aggregation::Count => {
+            let eval_w = |w: usize| eval_filter_word_raw(seg, &query.filter, w).count_ones() as u64;
+            if num_words >= PARALLEL_WORD_THRESHOLD {
+                (0..num_words).into_par_iter().map(eval_w).sum()
+            } else {
+                (0..num_words).map(eval_w).sum()
+            }
+        }
+        Aggregation::Sum(col_name) => {
+            let col = seg
+                .column(col_name)
+                .ok_or_else(|| format!("missing sum column: {col_name}"))?;
+            bytes_accessed += col.raw_byte_len();
+            match col {
+                ColumnData::U32 { raw, .. } => {
+                    let raw_slice = raw.as_slice();
+                    let eval_w = |w: usize| -> u64 {
+                        let mut m = eval_filter_word_raw(seg, &query.filter, w);
+                        let base = w * 64;
+                        let mut sum = 0u64;
+                        while m != 0 {
+                            let tz = m.trailing_zeros() as usize;
+                            sum += raw_slice[base + tz] as u64;
+                            m &= m - 1;
+                        }
+                        sum
+                    };
+                    if num_words >= PARALLEL_WORD_THRESHOLD {
+                        (0..num_words).into_par_iter().map(eval_w).sum()
+                    } else {
+                        (0..num_words).map(eval_w).sum()
+                    }
+                }
+                ColumnData::U8 { raw, .. } => {
+                    let raw_slice = raw.as_slice();
+                    let eval_w = |w: usize| -> u64 {
+                        let mut m = eval_filter_word_raw(seg, &query.filter, w);
+                        let base = w * 64;
+                        let mut sum = 0u64;
+                        while m != 0 {
+                            let tz = m.trailing_zeros() as usize;
+                            sum += raw_slice[base + tz] as u64;
+                            m &= m - 1;
+                        }
+                        sum
+                    };
+                    if num_words >= PARALLEL_WORD_THRESHOLD {
+                        (0..num_words).into_par_iter().map(eval_w).sum()
+                    } else {
+                        (0..num_words).map(eval_w).sum()
+                    }
+                }
+                ColumnData::Bool { .. } => {
+                    return Err(format!("cannot SUM bool column: {col_name}"))
+                }
+            }
+        }
+    };
+
+    Ok(ExecutionResult {
+        value,
+        bytes_accessed,
+        cache_hits: 0,
+        cache_misses: 0,
+    })
+}
+
+/// Evaluate a raw atomic predicate into a materialized `Bitmap` (parallelized across words).
+fn eval_pred_to_bitmap_raw(seg: &Segment, pred: &Predicate) -> Bitmap {
+    let num_words = Bitmap::word_count_for(seg.num_rows);
+    let mut out = AlignedVec::<u64>::new_zeroed(num_words);
+    if num_words >= PARALLEL_WORD_THRESHOLD {
+        out.as_mut_slice()
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(w, dst)| *dst = eval_pred_word_raw(seg, pred, w));
+    } else {
+        for (w, dst) in out.as_mut_slice().iter_mut().enumerate() {
+            *dst = eval_pred_word_raw(seg, pred, w);
+        }
+    }
+    Bitmap::from_words(seg.num_rows, out)
+}
+
+fn masked_sum_raw(seg: &Segment, col_name: &str, mask: &Bitmap) -> Result<(u64, usize), String> {
+    let col = seg
+        .column(col_name)
+        .ok_or_else(|| format!("missing sum column: {col_name}"))?;
+    let m_words = mask.words();
+    let bytes = mask.byte_len() + col.raw_byte_len();
+
+    let sum = match col {
+        ColumnData::U32 { raw, .. } => {
+            let slice = raw.as_slice();
+            let eval_w = |(w, &m): (usize, &u64)| -> u64 {
+                let mut m = m;
+                let base = w * 64;
+                let mut s = 0u64;
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    s += slice[base + tz] as u64;
+                    m &= m - 1;
+                }
+                s
+            };
+            if m_words.len() >= PARALLEL_WORD_THRESHOLD {
+                m_words.par_iter().enumerate().map(eval_w).sum()
+            } else {
+                m_words.iter().enumerate().map(eval_w).sum()
+            }
+        }
+        ColumnData::U8 { raw, .. } => {
+            let slice = raw.as_slice();
+            let eval_w = |(w, &m): (usize, &u64)| -> u64 {
+                let mut m = m;
+                let base = w * 64;
+                let mut s = 0u64;
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    s += slice[base + tz] as u64;
+                    m &= m - 1;
+                }
+                s
+            };
+            if m_words.len() >= PARALLEL_WORD_THRESHOLD {
+                m_words.par_iter().enumerate().map(eval_w).sum()
+            } else {
+                m_words.iter().enumerate().map(eval_w).sum()
+            }
+        }
+        ColumnData::Bool { .. } => return Err(format!("cannot SUM bool column: {col_name}")),
+    };
+
+    Ok((sum, bytes))
+}
+
+impl CpuBackend {
+    /// Strategy 2: Fused column scan that checks the BitmapCache for each atomic predicate,
+    /// scans uncached predicates from raw columns while simultaneously persisting their
+    /// bitmaps into the cache (subject to CachePolicy admission/eviction), and computes
+    /// the aggregation in one fused pass over words.
+    fn execute_fused_persist(
+        &mut self,
+        seg: &Segment,
+        query: &Query,
+    ) -> Result<ExecutionResult, String> {
+        let Some(preds) = query.filter.as_conjunction() else {
+            // Fall back to general cached bitmap tree for arbitrary OR/NOT filters.
+            return self.execute_cached_bitmaps(seg, query);
+        };
+
+        let num_words = Bitmap::word_count_for(seg.num_rows);
+        let bitmap_bytes = num_words * std::mem::size_of::<u64>();
+        let mut cached_bms: Vec<Arc<Bitmap>> = Vec::new();
+        let mut uncached_preds: Vec<(&Predicate, bool, usize)> = Vec::new();
+        let mut bytes_accessed = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+
+        for &p in &preds {
+            if let Some(pre) = lookup_precomputed_bitmap(seg, p) {
+                cached_bms.push(pre);
+                bytes_accessed += bitmap_bytes;
+                hits += 1;
+                continue;
+            }
+            let key = CacheKey {
+                segment_id: seg.id,
+                predicate: p.clone(),
+            };
+            if let Some(bm) = self.cache.get(&key) {
+                cached_bms.push(Arc::clone(bm));
+                bytes_accessed += bitmap_bytes;
+                hits += 1;
+            } else {
+                misses += 1;
+                let admit = self.cache.record_miss_and_should_admit(&key);
+                let raw_bytes = seg.column(p.column()).map(|c| c.raw_byte_len()).unwrap_or(0);
+                bytes_accessed += raw_bytes;
+                if admit {
+                    bytes_accessed += bitmap_bytes; // write overhead
+                }
+                uncached_preds.push((p, admit, raw_bytes));
+            }
+        }
+
+        // Allocate output buffers for uncached predicates that should be admitted.
+        let mut persist_bufs: Vec<Option<AlignedVec<u64>>> = uncached_preds
+            .iter()
+            .map(|&(_, admit, _)| {
+                if admit {
+                    Some(AlignedVec::new_zeroed(num_words))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Compute per-predicate persisted bitmaps in parallel for admitted misses.
+        for (idx, &(pred, admit, _)) in uncached_preds.iter().enumerate() {
+            if admit {
+                let buf = persist_bufs[idx].as_mut().unwrap();
+                if num_words >= PARALLEL_WORD_THRESHOLD {
+                    buf.as_mut_slice()
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(w, dst)| *dst = eval_pred_word_raw(seg, pred, w));
+                } else {
+                    for (w, dst) in buf.as_mut_slice().iter_mut().enumerate() {
+                        *dst = eval_pred_word_raw(seg, pred, w);
+                    }
+                }
+            }
+        }
+
+        // Insert newly persisted bitmaps into cache and collect them into `all_bms`.
+        let mut non_admitted: Vec<&Predicate> = Vec::new();
+        for ((pred, admit, raw_bytes), buf_opt) in
+            uncached_preds.into_iter().zip(persist_bufs.into_iter())
+        {
+            if admit {
+                let bm = Arc::new(Bitmap::from_words(seg.num_rows, buf_opt.unwrap()));
+                let key = CacheKey {
+                    segment_id: seg.id,
+                    predicate: pred.clone(),
+                };
+                self.cache
+                    .insert(key, Arc::clone(&bm), bm.byte_len(), raw_bytes);
+                cached_bms.push(bm);
+            } else {
+                non_admitted.push(pred);
+            }
+        }
+        let all_slices: Vec<&[u64]> = cached_bms.iter().map(|b| b.words()).collect();
+
+        let eval_mask_word = |w: usize| -> u64 {
+            let mut acc = u64::MAX;
+            for s in &all_slices {
+                acc &= s[w];
+                if acc == 0 {
+                    return 0;
+                }
+            }
+            for &p in &non_admitted {
+                acc &= eval_pred_word_raw(seg, p, w);
+                if acc == 0 {
+                    return 0;
+                }
+            }
+            if (w + 1) * 64 > seg.num_rows {
+                acc &= Bitmap::tail_mask(seg.num_rows);
+            }
+            acc
+        };
+
+        let value = match &query.agg {
+            Aggregation::Count => {
+                if num_words >= PARALLEL_WORD_THRESHOLD {
+                    (0..num_words)
+                        .into_par_iter()
+                        .map(|w| eval_mask_word(w).count_ones() as u64)
+                        .sum()
+                } else {
+                    (0..num_words)
+                        .map(|w| eval_mask_word(w).count_ones() as u64)
+                        .sum()
+                }
+            }
+            Aggregation::Sum(col_name) => {
+                let col = seg
+                    .column(col_name)
+                    .ok_or_else(|| format!("missing sum column: {col_name}"))?;
+                bytes_accessed += col.raw_byte_len();
+                match col {
+                    ColumnData::U32 { raw, .. } => {
+                        let slice = raw.as_slice();
+                        let eval_w = |w: usize| -> u64 {
+                            let mut m = eval_mask_word(w);
+                            let base = w * 64;
+                            let mut s = 0u64;
+                            while m != 0 {
+                                let tz = m.trailing_zeros() as usize;
+                                s += slice[base + tz] as u64;
+                                m &= m - 1;
+                            }
+                            s
+                        };
+                        if num_words >= PARALLEL_WORD_THRESHOLD {
+                            (0..num_words).into_par_iter().map(eval_w).sum()
+                        } else {
+                            (0..num_words).map(eval_w).sum()
+                        }
+                    }
+                    ColumnData::U8 { raw, .. } => {
+                        let slice = raw.as_slice();
+                        let eval_w = |w: usize| -> u64 {
+                            let mut m = eval_mask_word(w);
+                            let base = w * 64;
+                            let mut s = 0u64;
+                            while m != 0 {
+                                let tz = m.trailing_zeros() as usize;
+                                s += slice[base + tz] as u64;
+                                m &= m - 1;
+                            }
+                            s
+                        };
+                        if num_words >= PARALLEL_WORD_THRESHOLD {
+                            (0..num_words).into_par_iter().map(eval_w).sum()
+                        } else {
+                            (0..num_words).map(eval_w).sum()
+                        }
+                    }
+                    ColumnData::Bool { .. } => {
+                        return Err(format!("cannot SUM bool column: {col_name}"))
+                    }
+                }
+            }
+        };
+
+        Ok(ExecutionResult {
+            value,
+            bytes_accessed,
+            cache_hits: hits,
+            cache_misses: misses,
+        })
+    }
+
+    /// Strategy 3: Bitmap-first execution using bool columns, precomputed equality bitmaps,
+    /// and the predicate BitmapCache. Uses fused multi-bitmap AND+popcount for COUNT.
+    fn execute_cached_bitmaps(
+        &mut self,
+        seg: &Segment,
+        query: &Query,
+    ) -> Result<ExecutionResult, String> {
+        let mut bytes_accessed = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+
+        // Fast path: flat conjunction + COUNT => fused multi-bitmap AND + popcount (zero intermediate writes).
+        if let (Some(preds), Aggregation::Count) = (query.filter.as_conjunction(), &query.agg) {
+            let mut bms = Vec::with_capacity(preds.len());
+            for &p in &preds {
+                let bm = self.resolve_pred_bitmap_raw(
+                    seg,
+                    p,
+                    &mut bytes_accessed,
+                    &mut hits,
+                    &mut misses,
+                )?;
+                bms.push(bm);
+            }
+            let refs: Vec<&Bitmap> = bms.iter().map(|b| b.as_ref()).collect();
+            let value = Bitmap::and_all_count(&refs);
+            return Ok(ExecutionResult {
+                value,
+                bytes_accessed,
+                cache_hits: hits,
+                cache_misses: misses,
+            });
+        }
+
+        let mask = self.eval_filter_bitmap(
+            seg,
+            &query.filter,
+            false,
+            &mut bytes_accessed,
+            &mut hits,
+            &mut misses,
+        )?;
+
+        let value = match &query.agg {
+            Aggregation::Count => mask.count_ones(),
+            Aggregation::Sum(col_name) => {
+                let (sum, sum_bytes) = masked_sum_raw(seg, col_name, &mask)?;
+                bytes_accessed += sum_bytes;
+                sum
+            }
+        };
+
+        Ok(ExecutionResult {
+            value,
+            bytes_accessed,
+            cache_hits: hits,
+            cache_misses: misses,
+        })
+    }
+
+    /// Strategy 5: Hybrid BSI + BitmapCache (uses cache on hit, BSI on miss, BSI SUM).
+    fn execute_bsi_with_cache(
+        &mut self,
+        seg: &Segment,
+        query: &Query,
+    ) -> Result<ExecutionResult, String> {
+        let mut bytes_accessed = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+
+        let mask = self.eval_filter_bitmap(
+            seg,
+            &query.filter,
+            true,
+            &mut bytes_accessed,
+            &mut hits,
+            &mut misses,
+        )?;
+
+        let value = match &query.agg {
+            Aggregation::Count => mask.count_ones(),
+            Aggregation::Sum(col_name) => {
+                let (sum, sum_bytes) = masked_sum_bsi(seg, col_name, &mask)?;
+                bytes_accessed += sum_bytes;
+                sum
+            }
+        };
+
+        Ok(ExecutionResult {
+            value,
+            bytes_accessed,
+            cache_hits: hits,
+            cache_misses: misses,
+        })
+    }
+
+    fn resolve_pred_bitmap_raw(
+        &mut self,
+        seg: &Segment,
+        pred: &Predicate,
+        bytes_accessed: &mut usize,
+        hits: &mut u64,
+        misses: &mut u64,
+    ) -> Result<Arc<Bitmap>, String> {
+        let bitmap_bytes = Bitmap::word_count_for(seg.num_rows) * 8;
+        if let Some(pre) = lookup_precomputed_bitmap(seg, pred) {
+            *bytes_accessed += bitmap_bytes;
+            *hits += 1;
+            return Ok(pre);
+        }
+        let key = CacheKey {
+            segment_id: seg.id,
+            predicate: pred.clone(),
+        };
+        if let Some(bm) = self.cache.get(&key) {
+            *bytes_accessed += bitmap_bytes;
+            *hits += 1;
+            return Ok(Arc::clone(bm));
+        }
+        *misses += 1;
+        let admit = self.cache.record_miss_and_should_admit(&key);
+        let raw_bytes = seg
+            .column(pred.column())
+            .map(|c| c.raw_byte_len())
+            .ok_or_else(|| format!("missing column: {}", pred.column()))?;
+        *bytes_accessed += raw_bytes + bitmap_bytes;
+        let bm = Arc::new(eval_pred_to_bitmap_raw(seg, pred));
+        if admit {
+            self.cache
+                .insert(key, Arc::clone(&bm), bm.byte_len(), raw_bytes);
+        }
+        Ok(bm)
+    }
+
+    fn resolve_pred_bitmap_bsi(
+        &mut self,
+        seg: &Segment,
+        pred: &Predicate,
+        bytes_accessed: &mut usize,
+        hits: &mut u64,
+        misses: &mut u64,
+    ) -> Result<Arc<Bitmap>, String> {
+        let bitmap_bytes = Bitmap::word_count_for(seg.num_rows) * 8;
+        if let Some(pre) = lookup_precomputed_bitmap(seg, pred) {
+            *bytes_accessed += bitmap_bytes;
+            *hits += 1;
+            return Ok(pre);
+        }
+        let key = CacheKey {
+            segment_id: seg.id,
+            predicate: pred.clone(),
+        };
+        if let Some(bm) = self.cache.get(&key) {
+            *bytes_accessed += bitmap_bytes;
+            *hits += 1;
+            return Ok(Arc::clone(bm));
+        }
+        *misses += 1;
+        let admit = self.cache.record_miss_and_should_admit(&key);
+        let (bm, bsi_bytes) = eval_pred_bsi(seg, pred)?;
+        *bytes_accessed += bsi_bytes + bitmap_bytes;
+        let bm = Arc::new(bm);
+        if admit {
+            self.cache
+                .insert(key, Arc::clone(&bm), bm.byte_len(), bsi_bytes);
+        }
+        Ok(bm)
+    }
+
+    fn eval_filter_bitmap(
+        &mut self,
+        seg: &Segment,
+        filter: &Filter,
+        use_bsi: bool,
+        bytes_accessed: &mut usize,
+        hits: &mut u64,
+        misses: &mut u64,
+    ) -> Result<Arc<Bitmap>, String> {
+        match filter {
+            Filter::Pred(p) => {
+                if use_bsi {
+                    self.resolve_pred_bitmap_bsi(seg, p, bytes_accessed, hits, misses)
+                } else {
+                    self.resolve_pred_bitmap_raw(seg, p, bytes_accessed, hits, misses)
+                }
+            }
+            Filter::And(children) => {
+                let mut iter = children.iter();
+                let first = iter
+                    .next()
+                    .ok_or_else(|| "empty AND filter".to_string())?;
+                let mut acc =
+                    self.eval_filter_bitmap(seg, first, use_bsi, bytes_accessed, hits, misses)?;
+                for c in iter {
+                    let rhs =
+                        self.eval_filter_bitmap(seg, c, use_bsi, bytes_accessed, hits, misses)?;
+                    acc = Arc::new(acc.and(&rhs));
+                }
+                Ok(acc)
+            }
+            Filter::Or(children) => {
+                let mut iter = children.iter();
+                let first = iter.next().ok_or_else(|| "empty OR filter".to_string())?;
+                let mut acc =
+                    self.eval_filter_bitmap(seg, first, use_bsi, bytes_accessed, hits, misses)?;
+                for c in iter {
+                    let rhs =
+                        self.eval_filter_bitmap(seg, c, use_bsi, bytes_accessed, hits, misses)?;
+                    acc = Arc::new(acc.or(&rhs));
+                }
+                Ok(acc)
+            }
+            Filter::Not(inner) => {
+                let bm =
+                    self.eval_filter_bitmap(seg, inner, use_bsi, bytes_accessed, hits, misses)?;
+                Ok(Arc::new(bm.not()))
+            }
+        }
+    }
+}
+
+/// Check if a predicate is directly satisfied by a bool column or precomputed equality bitmap.
+fn lookup_precomputed_bitmap(seg: &Segment, pred: &Predicate) -> Option<Arc<Bitmap>> {
+    match pred {
+        Predicate::Bool { column, value } => match seg.column(column) {
+            Some(ColumnData::Bool { bitmap }) => {
+                if *value {
+                    Some(Arc::new(bitmap.clone()))
+                } else {
+                    Some(Arc::new(bitmap.not()))
+                }
+            }
+            _ => None,
+        },
+        Predicate::Int {
+            column,
+            op: CompareOp::Eq,
+            value,
+            ..
+        } => match seg.column(column) {
+            Some(ColumnData::U8 {
+                eq_bitmaps: Some(bms),
+                ..
+            }) => {
+                let idx = *value as usize;
+                bms.get(idx).map(|b| Arc::new(b.clone()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn eval_pred_bsi(seg: &Segment, pred: &Predicate) -> Result<(Bitmap, usize), String> {
+    match pred {
+        Predicate::Bool { column, value } => {
+            let Some(ColumnData::Bool { bitmap }) = seg.column(column) else {
+                return Err(format!("missing bool column: {column}"));
+            };
+            let bm = if *value {
+                bitmap.clone()
+            } else {
+                bitmap.not()
+            };
+            Ok((bm, bitmap.byte_len()))
+        }
+        Predicate::Int {
+            column,
+            op,
+            value,
+            high,
+        } => {
+            let bsi = match seg.column(column) {
+                Some(ColumnData::U8 { bsi: Some(b), .. })
+                | Some(ColumnData::U32 { bsi: Some(b), .. }) => b,
+                _ => return Err(format!("missing BSI for column: {column}")),
+            };
+            let bm = match op {
+                CompareOp::Eq => bsi.eq(*value),
+                CompareOp::Ne => bsi.ne(*value),
+                CompareOp::Lt => bsi.lt(*value),
+                CompareOp::LtEq => bsi.lte(*value),
+                CompareOp::Gt => bsi.gt(*value),
+                CompareOp::GtEq => bsi.gte(*value),
+                CompareOp::Between => bsi.between(*value, high.unwrap_or(*value)),
+            };
+            Ok((bm, bsi.byte_len()))
+        }
+    }
+}
+
+fn eval_filter_bsi(
+    seg: &Segment,
+    filter: &Filter,
+    bytes_accessed: &mut usize,
+) -> Result<Bitmap, String> {
+    match filter {
+        Filter::Pred(p) => {
+            let (bm, b) = eval_pred_bsi(seg, p)?;
+            *bytes_accessed += b;
+            Ok(bm)
+        }
+        Filter::And(children) => {
+            let mut iter = children.iter();
+            let first = iter.next().ok_or_else(|| "empty AND filter".to_string())?;
+            let mut acc = eval_filter_bsi(seg, first, bytes_accessed)?;
+            for c in iter {
+                let rhs = eval_filter_bsi(seg, c, bytes_accessed)?;
+                acc = acc.and(&rhs);
+            }
+            Ok(acc)
+        }
+        Filter::Or(children) => {
+            let mut iter = children.iter();
+            let first = iter.next().ok_or_else(|| "empty OR filter".to_string())?;
+            let mut acc = eval_filter_bsi(seg, first, bytes_accessed)?;
+            for c in iter {
+                let rhs = eval_filter_bsi(seg, c, bytes_accessed)?;
+                acc = acc.or(&rhs);
+            }
+            Ok(acc)
+        }
+        Filter::Not(inner) => Ok(eval_filter_bsi(seg, inner, bytes_accessed)?.not()),
+    }
+}
+
+fn masked_sum_bsi(seg: &Segment, col_name: &str, mask: &Bitmap) -> Result<(u64, usize), String> {
+    let bsi = match seg.column(col_name) {
+        Some(ColumnData::U8 { bsi: Some(b), .. }) | Some(ColumnData::U32 { bsi: Some(b), .. }) => {
+            b
+        }
+        _ => return Err(format!("missing BSI for sum column: {col_name}")),
+    };
+    let sum = bsi.sum_masked(mask);
+    Ok((sum, mask.byte_len() + bsi.byte_len()))
+}
+
+/// Strategy 4: Pure Bit-Sliced Index execution (cold, no cache).
+fn execute_bsi(seg: &Segment, query: &Query) -> Result<ExecutionResult, String> {
+    let mut bytes_accessed = 0usize;
+    let mask = eval_filter_bsi(seg, &query.filter, &mut bytes_accessed)?;
+    let value = match &query.agg {
+        Aggregation::Count => mask.count_ones(),
+        Aggregation::Sum(col_name) => {
+            let (sum, sum_bytes) = masked_sum_bsi(seg, col_name, &mask)?;
+            bytes_accessed += sum_bytes;
+            sum
+        }
+    };
+    Ok(ExecutionResult {
+        value,
+        bytes_accessed,
+        cache_hits: 0,
+        cache_misses: 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datagen::{generate_customers_segment, BuildOptions};
+    use crate::query::col;
+
+    #[test]
+    fn all_cpu_strategies_match_exactly() {
+        let seg = Arc::new(generate_customers_segment(
+            25_003, // non-multiple of 64 to exercise tail masks
+            BuildOptions::default(),
+        ));
+        let mut backend = CpuBackend::default();
+        let res = backend.load_segment(seg).unwrap();
+
+        let queries = vec![
+            Query::new(
+                "q1_bool_eq_count",
+                Filter::and(vec![
+                    col("married").is_true(),
+                    col("owns_house").is_true(),
+                    col("state").eq(5),
+                ]),
+                Aggregation::Count,
+            ),
+            Query::new(
+                "q2_range_bool_count",
+                Filter::and(vec![
+                    col("age").gte(30),
+                    col("married").is_true(),
+                    col("owns_house").is_true(),
+                ]),
+                Aggregation::Count,
+            ),
+            Query::new(
+                "q3_range_bool_sum",
+                Filter::and(vec![
+                    col("age").gte(30),
+                    col("married").is_true(),
+                    col("owns_house").is_true(),
+                ]),
+                Aggregation::Sum("income".into()),
+            ),
+            Query::new(
+                "q4_between_income_sum",
+                Filter::and(vec![
+                    col("age").between(25, 55),
+                    col("income").gte(500_000),
+                    col("married").is_false(),
+                ]),
+                Aggregation::Sum("income".into()),
+            ),
+            Query::new(
+                "q5_or_not",
+                Filter::and(vec![
+                    Filter::or(vec![col("state").eq(1), col("state").eq(2)]),
+                    Filter::not(col("age").lt(40)),
+                ]),
+                Aggregation::Count,
+            ),
+        ];
+
+        for q in &queries {
+            backend.clear_cache();
+            let baseline = backend.execute(&res, q, Strategy::RawFusedScan).unwrap().value;
+            for &strat in &Strategy::ALL {
+                // Run twice per strategy to test both cold (cache miss) and warm (cache hit) paths.
+                let cold = backend.execute(&res, q, strat).unwrap().value;
+                let warm = backend.execute(&res, q, strat).unwrap().value;
+                assert_eq!(cold, baseline, "cold mismatch for {} on {}", strat, q.name);
+                assert_eq!(warm, baseline, "warm mismatch for {} on {}", strat, q.name);
+            }
+        }
+    }
+}

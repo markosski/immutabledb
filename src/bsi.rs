@@ -1,0 +1,357 @@
+use crate::bitmap::{AlignedVec, Bitmap};
+use rayon::prelude::*;
+
+const PARALLEL_WORD_THRESHOLD: usize = 25_000;
+
+/// Bit-Sliced Index (BSI) storing an unsigned integer column as `bit_width`
+/// packed `u64` bit-planes (index 0 = LSB, index `bit_width - 1` = MSB).
+#[derive(Clone, Debug)]
+pub struct BitSlicedIndex {
+    num_rows: usize,
+    bit_width: usize,
+    slices: Vec<Bitmap>,
+}
+
+impl BitSlicedIndex {
+    pub fn from_parts(num_rows: usize, slices: Vec<Bitmap>) -> Self {
+        let bit_width = slices.len();
+        for s in &slices {
+            assert_eq!(s.num_rows(), num_rows);
+        }
+        Self {
+            num_rows,
+            bit_width,
+            slices,
+        }
+    }
+
+    pub fn from_u8(values: &[u8], bit_width: usize) -> Self {
+        assert!(bit_width <= 8);
+        let num_rows = values.len();
+        let num_words = Bitmap::word_count_for(num_rows);
+        let mut raw_slices: Vec<AlignedVec<u64>> = (0..bit_width)
+            .map(|_| AlignedVec::new_zeroed(num_words))
+            .collect();
+
+        // Transpose word-by-word across threads (each thread owns disjoint word ranges).
+        let chunk_words = 4096;
+        let num_chunks = num_words.div_ceil(chunk_words);
+        let chunk_results: Vec<Vec<Vec<u64>>> = (0..num_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let w_start = c * chunk_words;
+                let w_end = (w_start + chunk_words).min(num_words);
+                let len = w_end - w_start;
+                let mut local = vec![vec![0u64; len]; bit_width];
+                for (offset, w) in (w_start..w_end).enumerate() {
+                    let row_start = w * 64;
+                    let row_end = (row_start + 64).min(num_rows);
+                    for r in row_start..row_end {
+                        let v = values[r] as u64;
+                        let bit_pos = 1u64 << (r - row_start);
+                        for k in 0..bit_width {
+                            if (v >> k) & 1 != 0 {
+                                local[k][offset] |= bit_pos;
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+
+        for (c, local) in chunk_results.into_iter().enumerate() {
+            let w_start = c * chunk_words;
+            for k in 0..bit_width {
+                let dst = &mut raw_slices[k][w_start..w_start + local[k].len()];
+                dst.copy_from_slice(&local[k]);
+            }
+        }
+
+        let slices = raw_slices
+            .into_iter()
+            .map(|w| Bitmap::from_words(num_rows, w))
+            .collect();
+        Self {
+            num_rows,
+            bit_width,
+            slices,
+        }
+    }
+
+    pub fn from_u32(values: &[u32], bit_width: usize) -> Self {
+        assert!(bit_width <= 32);
+        let num_rows = values.len();
+        let num_words = Bitmap::word_count_for(num_rows);
+        let mut raw_slices: Vec<AlignedVec<u64>> = (0..bit_width)
+            .map(|_| AlignedVec::new_zeroed(num_words))
+            .collect();
+
+        let chunk_words = 4096;
+        let num_chunks = num_words.div_ceil(chunk_words);
+        let chunk_results: Vec<Vec<Vec<u64>>> = (0..num_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let w_start = c * chunk_words;
+                let w_end = (w_start + chunk_words).min(num_words);
+                let len = w_end - w_start;
+                let mut local = vec![vec![0u64; len]; bit_width];
+                for (offset, w) in (w_start..w_end).enumerate() {
+                    let row_start = w * 64;
+                    let row_end = (row_start + 64).min(num_rows);
+                    for r in row_start..row_end {
+                        let v = values[r] as u64;
+                        let bit_pos = 1u64 << (r - row_start);
+                        for k in 0..bit_width {
+                            if (v >> k) & 1 != 0 {
+                                local[k][offset] |= bit_pos;
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+
+        for (c, local) in chunk_results.into_iter().enumerate() {
+            let w_start = c * chunk_words;
+            for k in 0..bit_width {
+                let dst = &mut raw_slices[k][w_start..w_start + local[k].len()];
+                dst.copy_from_slice(&local[k]);
+            }
+        }
+
+        let slices = raw_slices
+            .into_iter()
+            .map(|w| Bitmap::from_words(num_rows, w))
+            .collect();
+        Self {
+            num_rows,
+            bit_width,
+            slices,
+        }
+    }
+
+    #[inline]
+    pub fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+
+    #[inline]
+    pub fn bit_width(&self) -> usize {
+        self.bit_width
+    }
+
+    #[inline]
+    pub fn slices(&self) -> &[Bitmap] {
+        &self.slices
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.slices.iter().map(|s| s.byte_len()).sum()
+    }
+
+    #[inline]
+    fn max_representable(&self) -> u64 {
+        if self.bit_width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.bit_width) - 1
+        }
+    }
+
+    /// Evaluate `value >= threshold` word-by-word across bit-planes (MSB -> LSB).
+    /// Automatically skips trailing zero bits of `threshold`.
+    pub fn gte(&self, threshold: u64) -> Bitmap {
+        if threshold == 0 {
+            return Bitmap::new_ones(self.num_rows);
+        }
+        if threshold > self.max_representable() {
+            return Bitmap::new_zeroed(self.num_rows);
+        }
+        let low_bit = threshold.trailing_zeros() as usize;
+        let num_words = Bitmap::word_count_for(self.num_rows);
+        let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
+        let mut out = AlignedVec::new_zeroed(num_words);
+
+        let eval_word = |w: usize| -> u64 {
+            let mut gt = 0u64;
+            let mut eq = u64::MAX;
+            for k in (low_bit..self.bit_width).rev() {
+                let b = slice_refs[k][w];
+                if (threshold >> k) & 1 != 0 {
+                    // Must have b == 1 to remain equal; cannot become strictly greater here.
+                    eq &= b;
+                } else {
+                    // If b == 1 and previously equal, row is strictly greater.
+                    gt |= eq & b;
+                    eq &= !b;
+                }
+            }
+            gt | eq
+        };
+
+        if num_words >= PARALLEL_WORD_THRESHOLD {
+            out.as_mut_slice()
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(w, dst)| *dst = eval_word(w));
+        } else {
+            for (w, dst) in out.as_mut_slice().iter_mut().enumerate() {
+                *dst = eval_word(w);
+            }
+        }
+        Bitmap::from_words(self.num_rows, out)
+    }
+
+    pub fn gt(&self, threshold: u64) -> Bitmap {
+        match threshold.checked_add(1) {
+            Some(t) => self.gte(t),
+            None => Bitmap::new_zeroed(self.num_rows),
+        }
+    }
+
+    pub fn lt(&self, threshold: u64) -> Bitmap {
+        self.gte(threshold).not()
+    }
+
+    pub fn lte(&self, threshold: u64) -> Bitmap {
+        self.gt(threshold).not()
+    }
+
+    pub fn eq(&self, value: u64) -> Bitmap {
+        if value > self.max_representable() {
+            return Bitmap::new_zeroed(self.num_rows);
+        }
+        let num_words = Bitmap::word_count_for(self.num_rows);
+        let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
+        let mut out = AlignedVec::new_zeroed(num_words);
+
+        let eval_word = |w: usize| -> u64 {
+            let mut eq = u64::MAX;
+            for k in (0..self.bit_width).rev() {
+                let b = slice_refs[k][w];
+                if (value >> k) & 1 != 0 {
+                    eq &= b;
+                } else {
+                    eq &= !b;
+                }
+            }
+            eq
+        };
+
+        if num_words >= PARALLEL_WORD_THRESHOLD {
+            out.as_mut_slice()
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(w, dst)| *dst = eval_word(w));
+        } else {
+            for (w, dst) in out.as_mut_slice().iter_mut().enumerate() {
+                *dst = eval_word(w);
+            }
+        }
+        Bitmap::from_words(self.num_rows, out)
+    }
+
+    pub fn ne(&self, value: u64) -> Bitmap {
+        self.eq(value).not()
+    }
+
+    /// Inclusive range: `low <= value <= high`.
+    pub fn between(&self, low: u64, high: u64) -> Bitmap {
+        if low > high || low > self.max_representable() {
+            return Bitmap::new_zeroed(self.num_rows);
+        }
+        let ge_low = self.gte(low);
+        if high >= self.max_representable() {
+            return ge_low;
+        }
+        let gt_high = self.gt(high);
+        let mut out = AlignedVec::new_zeroed(ge_low.num_words());
+        let a = ge_low.words();
+        let b = gt_high.words();
+        if a.len() >= PARALLEL_WORD_THRESHOLD {
+            out.as_mut_slice()
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, dst)| *dst = a[i] & !b[i]);
+        } else {
+            for (dst, (&x, &y)) in out.as_mut_slice().iter_mut().zip(a.iter().zip(b.iter())) {
+                *dst = x & !y;
+            }
+        }
+        Bitmap::from_words(self.num_rows, out)
+    }
+
+    /// Compute `SUM(col)` over rows where `mask` is 1 using:
+    /// `SUM = sum_{k=0}^{bit_width-1} (1 << k) * popcount(mask & slice[k])`.
+    /// Skips zero words of `mask` for fast sparse reductions.
+    pub fn sum_masked(&self, mask: &Bitmap) -> u64 {
+        assert_eq!(mask.num_rows(), self.num_rows);
+        let m_words = mask.words();
+        let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
+        let bw = self.bit_width;
+
+        if m_words.len() >= PARALLEL_WORD_THRESHOLD {
+            m_words
+                .par_iter()
+                .enumerate()
+                .map(|(w, &m)| {
+                    if m == 0 {
+                        return 0u64;
+                    }
+                    let mut acc = 0u64;
+                    for k in 0..bw {
+                        acc += ((m & slice_refs[k][w]).count_ones() as u64) << k;
+                    }
+                    acc
+                })
+                .sum()
+        } else {
+            let mut total = 0u64;
+            for (w, &m) in m_words.iter().enumerate() {
+                if m == 0 {
+                    continue;
+                }
+                for k in 0..bw {
+                    total += ((m & slice_refs[k][w]).count_ones() as u64) << k;
+                }
+            }
+            total
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bsi_comparisons_and_sum_match_raw() {
+        let vals: Vec<u32> = (0..5000).map(|i| (i * 197 + 13) % 100_000).collect();
+        let bsi = BitSlicedIndex::from_u32(&vals, 17);
+
+        let ge = bsi.gte(50_000);
+        let expected_ge: u64 = vals.iter().filter(|&&v| v >= 50_000).count() as u64;
+        assert_eq!(ge.count_ones(), expected_ge);
+
+        let btw = bsi.between(20_000, 60_000);
+        let expected_btw: u64 = vals
+            .iter()
+            .filter(|&&v| (20_000..=60_000).contains(&v))
+            .count() as u64;
+        assert_eq!(btw.count_ones(), expected_btw);
+
+        let eq = bsi.eq(vals[123] as u64);
+        let expected_eq: u64 = vals.iter().filter(|&&v| v == vals[123]).count() as u64;
+        assert_eq!(eq.count_ones(), expected_eq);
+
+        let sum = bsi.sum_masked(&btw);
+        let expected_sum: u64 = vals
+            .iter()
+            .filter(|&&v| (20_000..=60_000).contains(&v))
+            .map(|&v| v as u64)
+            .sum();
+        assert_eq!(sum, expected_sum);
+    }
+}

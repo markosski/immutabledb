@@ -1,0 +1,73 @@
+pub mod cpu;
+#[cfg(feature = "cuda")]
+pub mod cuda;
+
+use crate::cache::CacheStats;
+use crate::query::Query;
+use crate::segment::Segment;
+use std::fmt;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Strategy {
+    /// Fused scan directly over raw columns (no intermediate bitmaps, no cache).
+    RawFusedScan,
+    /// Fused scan that also emits uncached predicate bitmaps into the BitmapCache.
+    FusedScanPersistCache,
+    /// Bitmap-first execution using bool columns, precomputed eq-bitmaps, and BitmapCache.
+    CachedBitmaps,
+    /// Pure Bit-Sliced Index execution for integer predicates and BSI SUM.
+    Bsi,
+    /// Hybrid: BitmapCache on hit, BSI on miss (persisting into cache), BSI SUM.
+    BsiWithCache,
+}
+
+impl Strategy {
+    pub const ALL: [Strategy; 5] = [
+        Strategy::RawFusedScan,
+        Strategy::FusedScanPersistCache,
+        Strategy::CachedBitmaps,
+        Strategy::Bsi,
+        Strategy::BsiWithCache,
+    ];
+}
+
+impl fmt::Display for Strategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Strategy::RawFusedScan => write!(f, "raw-fused"),
+            Strategy::FusedScanPersistCache => write!(f, "fused+persist"),
+            Strategy::CachedBitmaps => write!(f, "cached-bitmaps"),
+            Strategy::Bsi => write!(f, "bsi"),
+            Strategy::BsiWithCache => write!(f, "bsi+cache"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionResult {
+    pub value: u64,
+    /// Estimated logical bytes read + written from main memory / VRAM.
+    pub bytes_accessed: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+pub trait ExecutionBackend {
+    type Resident;
+
+    fn name(&self) -> &'static str;
+
+    fn load_segment(&self, segment: Arc<Segment>) -> Result<Self::Resident, String>;
+
+    fn execute(
+        &mut self,
+        resident: &Self::Resident,
+        query: &Query,
+        strategy: Strategy,
+    ) -> Result<ExecutionResult, String>;
+
+    fn clear_cache(&mut self);
+
+    fn cache_stats(&self) -> CacheStats;
+}
