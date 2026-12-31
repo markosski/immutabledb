@@ -22,6 +22,7 @@ Initial design discussion was captured here: https://chatgpt.com/share/6b36830c-
 | [ADR-0006](docs/adr/0006-bsi-plus-predicate-cache-as-primary-gpu-strategy.md) | Adopt BSI + Predicate Bitmap Cache as Primary GPU Execution Strategy | Accepted |
 | [ADR-0007](docs/adr/0007-tpch-validation-and-hybrid-bsi-raw-execution.md) | TPC-H Validation and Hybrid BSI + Raw Expression Execution | Accepted |
 | [ADR-0008](docs/adr/0008-tiered-residency-and-hybrid-gpu-cpu-spilling.md) | Tiered Residency and Hybrid GPU/CPU Spilling Model | Accepted |
+| [ADR-0009](docs/adr/0009-staged-append-log-mutations-and-manual-optimize.md) | Staged Append-Log Mutations and Manual `OPTIMIZE` Publish (Option A) | Accepted |
 
 ## Benchmarks
 
