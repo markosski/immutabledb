@@ -3,8 +3,9 @@ use immutabledb::backend::Strategy;
 use immutabledb::cache::CachePolicy;
 use immutabledb::catalog::{Catalog, CatalogResponse};
 use immutabledb::engine::EngineConfig;
+use rustyline::{DefaultEditor, error::ReadlineError};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -280,20 +281,38 @@ fn main() -> Result<(), String> {
     println!("  SELECT state, COUNT(*), SUM(income) FROM customers WHERE age >= 30 GROUP BY state ORDER BY state;\n");
 
     let stdin = io::stdin();
+    let mut editor = if stdin.is_terminal() && io::stdout().is_terminal() {
+        Some(DefaultEditor::new().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let mut buf = String::new();
     loop {
-        if buf.is_empty() {
-            print!("immutabledb> ");
+        let prompt = if buf.is_empty() {
+            "immutabledb> "
         } else {
-            print!("          -> ");
-        }
-        io::stdout().flush().ok();
+            "          -> "
+        };
 
-        let mut line = String::new();
-        let n = stdin.lock().read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
+        let line = if let Some(editor) = &mut editor {
+            match editor.readline(prompt) {
+                Ok(line) => line,
+                Err(ReadlineError::Eof) => break,
+                Err(ReadlineError::Interrupted) => {
+                    buf.clear();
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        } else {
+            print!("{prompt}");
+            io::stdout().flush().ok();
+            let mut line = String::new();
+            if stdin.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                break;
+            }
+            line
+        };
         let trimmed = line.trim();
         if buf.is_empty()
             && (trimmed.eq_ignore_ascii_case("quit")
@@ -301,6 +320,11 @@ fn main() -> Result<(), String> {
                 || trimmed == "\\q")
         {
             break;
+        }
+        if let Some(editor) = &mut editor {
+            editor
+                .add_history_entry(trimmed)
+                .map_err(|e| e.to_string())?;
         }
         buf.push_str(trimmed);
         buf.push(' ');
