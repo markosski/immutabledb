@@ -2069,15 +2069,35 @@ impl ImmutableDb {
         aggs: &[AggPlanItem],
         strategy: Strategy,
     ) -> Result<SegmentAggOutput, String> {
-        let mut cpu = self.cpu.lock().unwrap();
-        let mut acc = empty_agg_output();
-        for entry in entries {
-            let seg = entry.load_host_segment()?;
-            let res = CpuResidentSegment { segment: seg };
-            let out = cpu.execute_aggs(&res, filter, group_by, aggs, strategy)?;
-            merge_agg_outputs(&mut acc, out);
+        if entries.len() <= 1 {
+            let mut cpu = self.cpu.lock().expect("cpu backend lock poisoned");
+            let mut acc = empty_agg_output();
+            for entry in entries {
+                let seg = entry.load_host_segment()?;
+                let res = CpuResidentSegment { segment: seg };
+                let out = cpu.execute_aggs(&res, filter, group_by, aggs, strategy)?;
+                merge_agg_outputs(&mut acc, out);
+            }
+            return Ok(acc);
         }
-        Ok(acc)
+
+        // Morsel-driven parallelism: one coarse Rayon fan-out across segments where each
+        // worker runs the entire segment pipeline sequentially into a thread-local accumulator,
+        // avoiding per-segment Rayon barriers and P/E-core straggler stalls.
+        entries
+            .par_iter()
+            .try_fold(empty_agg_output, |mut acc, entry| -> Result<_, String> {
+                let seg = entry.load_host_segment()?;
+                let out = CpuBackend::execute_aggs_morsel(
+                    &self.cpu, &seg, filter, group_by, aggs, strategy,
+                )?;
+                merge_agg_outputs(&mut acc, out);
+                Ok(acc)
+            })
+            .try_reduce(empty_agg_output, |mut a, b| {
+                merge_agg_outputs(&mut a, b);
+                Ok(a)
+            })
     }
 
     fn execute_gpu_aggs_batch(

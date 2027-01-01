@@ -235,41 +235,85 @@ impl Bitmap {
         }
     }
 
+    /// Single-threaded popcount (used inside morsel-parallel segment workers).
+    pub fn count_ones_seq(&self) -> u64 {
+        crate::simd::popcount_words(self.words.as_slice())
+    }
+
     pub fn and(&self, other: &Bitmap) -> Bitmap {
         assert_eq!(self.num_rows, other.num_rows);
-        let mut out = AlignedVec::new_zeroed(self.words.len());
-        let a = self.words.as_slice();
-        let b = other.words.as_slice();
-        if a.len() >= PARALLEL_WORD_THRESHOLD {
+        if self.words.len() >= PARALLEL_WORD_THRESHOLD {
+            let mut out = AlignedVec::new_zeroed(self.words.len());
+            let a = self.words.as_slice();
+            let b = other.words.as_slice();
             out.as_mut_slice()
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(i, dst)| *dst = a[i] & b[i]);
-        } else {
-            for (dst, (&x, &y)) in out.as_mut_slice().iter_mut().zip(a.iter().zip(b.iter())) {
-                *dst = x & y;
+            Bitmap {
+                num_rows: self.num_rows,
+                words: out,
             }
+        } else {
+            self.and_seq(other)
+        }
+    }
+
+    /// Single-threaded bitwise AND (used inside morsel-parallel segment workers).
+    pub fn and_seq(&self, other: &Bitmap) -> Bitmap {
+        assert_eq!(self.num_rows, other.num_rows);
+        let mut out = AlignedVec::new_zeroed(self.words.len());
+        let a = self.words.as_slice();
+        let b = other.words.as_slice();
+        for (dst, (&x, &y)) in out.as_mut_slice().iter_mut().zip(a.iter().zip(b.iter())) {
+            *dst = x & y;
         }
         Bitmap {
             num_rows: self.num_rows,
             words: out,
+        }
+    }
+
+    /// In-place single-threaded bitwise AND, avoiding intermediate allocations.
+    pub fn and_assign_seq(&mut self, other: &Bitmap) {
+        assert_eq!(self.num_rows, other.num_rows);
+        for (dst, &rhs) in self
+            .words
+            .as_mut_slice()
+            .iter_mut()
+            .zip(other.words.as_slice().iter())
+        {
+            *dst &= rhs;
         }
     }
 
     pub fn or(&self, other: &Bitmap) -> Bitmap {
         assert_eq!(self.num_rows, other.num_rows);
-        let mut out = AlignedVec::new_zeroed(self.words.len());
-        let a = self.words.as_slice();
-        let b = other.words.as_slice();
-        if a.len() >= PARALLEL_WORD_THRESHOLD {
+        if self.words.len() >= PARALLEL_WORD_THRESHOLD {
+            let mut out = AlignedVec::new_zeroed(self.words.len());
+            let a = self.words.as_slice();
+            let b = other.words.as_slice();
             out.as_mut_slice()
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(i, dst)| *dst = a[i] | b[i]);
-        } else {
-            for (dst, (&x, &y)) in out.as_mut_slice().iter_mut().zip(a.iter().zip(b.iter())) {
-                *dst = x | y;
+            Bitmap {
+                num_rows: self.num_rows,
+                words: out,
             }
+        } else {
+            self.or_seq(other)
+        }
+    }
+
+    /// Single-threaded bitwise OR (used inside morsel-parallel segment workers).
+    pub fn or_seq(&self, other: &Bitmap) -> Bitmap {
+        assert_eq!(self.num_rows, other.num_rows);
+        let mut out = AlignedVec::new_zeroed(self.words.len());
+        let a = self.words.as_slice();
+        let b = other.words.as_slice();
+        for (dst, (&x, &y)) in out.as_mut_slice().iter_mut().zip(a.iter().zip(b.iter())) {
+            *dst = x | y;
         }
         Bitmap {
             num_rows: self.num_rows,
@@ -277,18 +321,44 @@ impl Bitmap {
         }
     }
 
+    /// In-place single-threaded bitwise OR, avoiding intermediate allocations.
+    pub fn or_assign_seq(&mut self, other: &Bitmap) {
+        assert_eq!(self.num_rows, other.num_rows);
+        for (dst, &rhs) in self
+            .words
+            .as_mut_slice()
+            .iter_mut()
+            .zip(other.words.as_slice().iter())
+        {
+            *dst |= rhs;
+        }
+    }
+
     pub fn not(&self) -> Bitmap {
-        let mut out = AlignedVec::new_zeroed(self.words.len());
-        let a = self.words.as_slice();
-        if a.len() >= PARALLEL_WORD_THRESHOLD {
+        if self.words.len() >= PARALLEL_WORD_THRESHOLD {
+            let mut out = AlignedVec::new_zeroed(self.words.len());
+            let a = self.words.as_slice();
             out.as_mut_slice()
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(i, dst)| *dst = !a[i]);
+            let mut bm = Bitmap {
+                num_rows: self.num_rows,
+                words: out,
+            };
+            bm.clear_tail();
+            bm
         } else {
-            for (dst, &x) in out.as_mut_slice().iter_mut().zip(a.iter()) {
-                *dst = !x;
-            }
+            self.not_seq()
+        }
+    }
+
+    /// Single-threaded bitwise NOT (used inside morsel-parallel segment workers).
+    pub fn not_seq(&self) -> Bitmap {
+        let mut out = AlignedVec::new_zeroed(self.words.len());
+        let a = self.words.as_slice();
+        for (dst, &x) in out.as_mut_slice().iter_mut().zip(a.iter()) {
+            *dst = !x;
         }
         let mut bm = Bitmap {
             num_rows: self.num_rows,

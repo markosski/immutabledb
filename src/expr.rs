@@ -584,6 +584,61 @@ fn reduce_batch_into(local: &mut PartialAggState, vals: &[i64]) {
     }
 }
 
+fn eval_masked_expr_range(
+    bound: &BoundExpr,
+    cols: &[&ColumnData],
+    m_words: &[u64],
+    num_rows: usize,
+    ws: usize,
+    we: usize,
+) -> PartialAggState {
+    let mut local = PartialAggState::empty(bound.shape.agg_kind);
+    let mut sel = [0usize; EXPR_BATCH];
+    let mut sel_len = 0usize;
+    let mut out = [0i64; EXPR_BATCH];
+
+    for (w, &word) in m_words[ws..we].iter().enumerate() {
+        let mut m = word;
+        if m == 0 {
+            continue;
+        }
+        let base = (ws + w) * 64;
+        if m == u64::MAX && base + 64 <= num_rows {
+            eval_norm_batch_contig(&bound.shape.body, cols, &bound.consts, base, &mut out);
+            reduce_batch_into(&mut local, &out);
+            continue;
+        }
+        while m != 0 {
+            let tz = m.trailing_zeros() as usize;
+            sel[sel_len] = base + tz;
+            sel_len += 1;
+            if sel_len == EXPR_BATCH {
+                eval_norm_batch_sel(
+                    &bound.shape.body,
+                    cols,
+                    &bound.consts,
+                    &sel[..EXPR_BATCH],
+                    &mut out,
+                );
+                reduce_batch_into(&mut local, &out);
+                sel_len = 0;
+            }
+            m &= m - 1;
+        }
+    }
+    if sel_len > 0 {
+        eval_norm_batch_sel(
+            &bound.shape.body,
+            cols,
+            &bound.consts,
+            &sel[..sel_len],
+            &mut out,
+        );
+        reduce_batch_into(&mut local, &out[..sel_len]);
+    }
+    local
+}
+
 /// Bit-exact vectorized CPU masked expression evaluator (parallel via `rayon`,
 /// contiguous 64-row fast path for full words, selection-vector batching for partial words).
 pub fn eval_masked_expr_agg_cpu(
@@ -611,51 +666,7 @@ pub fn eval_masked_expr_agg_cpu(
         .map(|c| {
             let ws = c * chunk_w;
             let we = (ws + chunk_w).min(m_words.len());
-            let mut local = PartialAggState::empty(kind);
-            let mut sel = [0usize; EXPR_BATCH];
-            let mut sel_len = 0usize;
-            let mut out = [0i64; EXPR_BATCH];
-
-            for w in ws..we {
-                let mut m = m_words[w];
-                if m == 0 {
-                    continue;
-                }
-                let base = w * 64;
-                if m == u64::MAX && base + 64 <= num_rows {
-                    eval_norm_batch_contig(&bound.shape.body, &cols, &bound.consts, base, &mut out);
-                    reduce_batch_into(&mut local, &out);
-                    continue;
-                }
-                while m != 0 {
-                    let tz = m.trailing_zeros() as usize;
-                    sel[sel_len] = base + tz;
-                    sel_len += 1;
-                    if sel_len == EXPR_BATCH {
-                        eval_norm_batch_sel(
-                            &bound.shape.body,
-                            &cols,
-                            &bound.consts,
-                            &sel[..EXPR_BATCH],
-                            &mut out,
-                        );
-                        reduce_batch_into(&mut local, &out);
-                        sel_len = 0;
-                    }
-                    m &= m - 1;
-                }
-            }
-            if sel_len > 0 {
-                eval_norm_batch_sel(
-                    &bound.shape.body,
-                    &cols,
-                    &bound.consts,
-                    &sel[..sel_len],
-                    &mut out,
-                );
-                reduce_batch_into(&mut local, &out[..sel_len]);
-            }
-            local
+            eval_masked_expr_range(bound, &cols, m_words, num_rows, ws, we)
         })
         .reduce(
             || PartialAggState::empty(kind),
@@ -665,6 +676,28 @@ pub fn eval_masked_expr_agg_cpu(
             },
         );
 
+    Ok((state, raw_bytes))
+}
+
+/// Single-threaded vectorized CPU masked expression evaluator (used inside
+/// morsel-parallel segment workers to avoid nested Rayon barriers).
+pub fn eval_masked_expr_agg_cpu_seq(
+    seg: &Segment,
+    bound: &BoundExpr,
+    mask: &Bitmap,
+) -> Result<(PartialAggState, usize), String> {
+    let cols: Vec<&ColumnData> = bound
+        .col_names
+        .iter()
+        .map(|name| {
+            seg.column(name)
+                .ok_or_else(|| format!("missing column '{name}' in segment {}", seg.id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let raw_bytes: usize = cols.iter().map(|c| c.raw_byte_len()).sum::<usize>() + mask.byte_len();
+    let m_words = mask.words();
+    let state = eval_masked_expr_range(bound, &cols, m_words, seg.num_rows, 0, m_words.len());
     Ok((state, raw_bytes))
 }
 
