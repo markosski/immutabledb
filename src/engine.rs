@@ -13,8 +13,8 @@ use crate::sql::{
     parse_sql, ExecutionTier, ParsedSql, PreparedQuery, ProjectionItem, SelectPlan, SqlQueryResult,
 };
 use crate::storage::{
-    compile_columnar_slice, reconcile_and_compile, ColumnarBatch, Row, ScalarValue, StagedMutation,
-    StagingLog, TableSchema,
+    ColumnarBatch, Row, ScalarValue, StagedMutation, StagingLog, TableSchema,
+    compile_columnar_slice, reconcile_batches,
 };
 use crate::zonemap::{ColumnZoneMap, SegmentZoneMap};
 use arc_swap::ArcSwap;
@@ -361,14 +361,10 @@ impl ImmutableDb {
         self.staging.pending_count()
     }
 
-    fn record_staged_lsn(&self, lsn: u64) {
-        let mut guard = self.staged_max_lsn.lock().unwrap();
-        *guard = Some(guard.map_or(lsn, |cur| cur.max(lsn)));
-    }
-
     /// Stage an `INSERT` (orthogonal to live queries until `OPTIMIZE`).
     pub fn insert(&self, row: Row) -> Result<u64, String> {
         let key = self.schema.validate_row(&row)?;
+        let mut staged_lsn = self.staged_max_lsn.lock().unwrap();
         if let Some(p) = &self.persistence {
             let lsn = p.wal.append_and_sync(
                 p.partition_id,
@@ -377,7 +373,7 @@ impl ImmutableDb {
                     row: row.clone(),
                 }),
             )?;
-            self.record_staged_lsn(lsn);
+            *staged_lsn = Some(staged_lsn.map_or(lsn, |cur| cur.max(lsn)));
         }
         self.staging.append_raw_mutation(StagedMutation::Insert { key, row });
         Ok(key)
@@ -386,6 +382,7 @@ impl ImmutableDb {
     /// Stage an `UPDATE` (orthogonal to live queries until `OPTIMIZE`).
     pub fn update(&self, row: Row) -> Result<u64, String> {
         let key = self.schema.validate_row(&row)?;
+        let mut staged_lsn = self.staged_max_lsn.lock().unwrap();
         if let Some(p) = &self.persistence {
             let lsn = p.wal.append_and_sync(
                 p.partition_id,
@@ -394,7 +391,7 @@ impl ImmutableDb {
                     row: row.clone(),
                 }),
             )?;
-            self.record_staged_lsn(lsn);
+            *staged_lsn = Some(staged_lsn.map_or(lsn, |cur| cur.max(lsn)));
         }
         self.staging.append_raw_mutation(StagedMutation::Update { key, row });
         Ok(key)
@@ -423,6 +420,7 @@ impl ImmutableDb {
                 ));
             }
         }
+        let mut staged_lsn = self.staged_max_lsn.lock().unwrap();
         if let Some(p) = &self.persistence {
             let lsn = p.wal.append_and_sync(
                 p.partition_id,
@@ -431,7 +429,7 @@ impl ImmutableDb {
                     updates: updates.clone(),
                 }),
             )?;
-            self.record_staged_lsn(lsn);
+            *staged_lsn = Some(staged_lsn.map_or(lsn, |cur| cur.max(lsn)));
         }
         self.staging.append_raw_mutation(StagedMutation::Patch {
             key: primary_key,
@@ -442,12 +440,13 @@ impl ImmutableDb {
 
     /// Stage a `DELETE` tombstone by primary key (orthogonal to live queries until `OPTIMIZE`).
     pub fn delete(&self, primary_key: u64) {
+        let mut staged_lsn = self.staged_max_lsn.lock().unwrap();
         if let Some(p) = &self.persistence {
             if let Ok(lsn) = p.wal.append_and_sync(
                 p.partition_id,
                 WalEntry::Mutation(StagedMutation::Delete { key: primary_key }),
             ) {
-                self.record_staged_lsn(lsn);
+                *staged_lsn = Some(staged_lsn.map_or(lsn, |cur| cur.max(lsn)));
             }
         }
         self.staging.append_delete(primary_key);
@@ -459,6 +458,7 @@ impl ImmutableDb {
         if batch.num_rows == 0 {
             return Ok(());
         }
+        let mut staged_lsn = self.staged_max_lsn.lock().unwrap();
         if let Some(p) = &self.persistence {
             if let Some(lsn) = p.wal.append_bulk_chunks(
                 p.partition_id,
@@ -466,7 +466,7 @@ impl ImmutableDb {
                 self.schema.pk_index(),
                 DEFAULT_WAL_BULK_CHUNK_ROWS,
             )? {
-                self.record_staged_lsn(lsn);
+                *staged_lsn = Some(staged_lsn.map_or(lsn, |cur| cur.max(lsn)));
             }
         }
         self.staging.append_bulk_batch(batch);
@@ -561,9 +561,41 @@ impl ImmutableDb {
         let _opt_guard = self.optimize_lock.lock().unwrap();
         let t_total = Instant::now();
 
-        let drained_lsn = self.staged_max_lsn.lock().unwrap().take();
-        let mut mutations = self.staging.take_batch();
-        let bulk_batches = self.staging.take_bulk_batches();
+        let (drained_lsn, mutations, bulk_batches) = {
+            // A writer holds this lock from WAL append through staging in memory.
+            let mut staged_lsn = self.staged_max_lsn.lock().unwrap();
+            (
+                staged_lsn.take(),
+                self.staging.take_batch(),
+                self.staging.take_bulk_batches(),
+            )
+        };
+        let first_new_id = self.next_segment_id.load(Ordering::Relaxed);
+        let result = self.optimize_batch(&mutations, &bulk_batches, drained_lsn, t_total);
+        if result.is_err() {
+            let mut staged_lsn = self.staged_max_lsn.lock().unwrap();
+            self.staging.restore_batch(mutations, bulk_batches);
+            *staged_lsn = (*staged_lsn).max(drained_lsn);
+            drop(staged_lsn);
+
+            let next_id = self.next_segment_id.load(Ordering::Relaxed);
+            for id in first_new_id..next_id {
+                self.reclaim_retired_segment(id);
+                if let Some(p) = &self.persistence {
+                    p.remove_segment(id);
+                }
+            }
+        }
+        result
+    }
+
+    fn optimize_batch(
+        &self,
+        mutations: &[StagedMutation],
+        bulk_batches: &[ColumnarBatch],
+        drained_lsn: Option<u64>,
+        t_total: Instant,
+    ) -> Result<OptimizeReport, String> {
         let bulk_rows: usize = bulk_batches.iter().map(|b| b.num_rows).sum();
         let mutations_applied = mutations.len() + bulk_rows;
         let current = self.manifest.load_full();
@@ -621,7 +653,7 @@ impl ImmutableDb {
             // compile directly from columnar buffers in parallel without Row/BTreeMap overhead!
             let chunk_size = self.config.target_segment_rows.max(1);
             let mut jobs: Vec<(&ColumnarBatch, usize, usize, u64)> = Vec::new();
-            for batch in &bulk_batches {
+            for batch in bulk_batches {
                 let mut start = 0;
                 while start < batch.num_rows {
                     let end = (start + chunk_size).min(batch.num_rows);
@@ -641,24 +673,11 @@ impl ImmutableDb {
                 .map(|e| e.load_host_segment())
                 .collect::<Result<Vec<_>, _>>()?;
 
-            // Convert any bulk batches into StagedMutation::Insert so PK reconciliation is exact.
-            let pk_idx = self.schema.pk_index();
-            for batch in bulk_batches {
-                for r in 0..batch.num_rows {
-                    let vals: Vec<ScalarValue> =
-                        batch.columns.iter().map(|c| c.get_scalar(r)).collect();
-                    let key = vals[pk_idx].as_u64().unwrap_or(0);
-                    mutations.push(StagedMutation::Insert {
-                        key,
-                        row: Row::new(vals),
-                    });
-                }
-            }
-
-            reconcile_and_compile(
+            reconcile_batches(
                 &self.schema,
                 &affected_segments,
                 mutations,
+                bulk_batches,
                 self.config.target_segment_rows,
                 &self.next_segment_id,
             )?
@@ -667,7 +686,9 @@ impl ImmutableDb {
 
         // Upload new segments to VRAM (within budget) and pre-warm hot predicates BEFORE swap.
         let t_up = Instant::now();
-        let mut vram_used: usize = untouched
+        // Affected segments still occupy VRAM until the manifest is published.
+        let mut vram_used: usize = current
+            .segments
             .iter()
             .filter(|e| e.tier == ResidencyTier::Vram)
             .map(|e| e.vram_bytes)
@@ -851,7 +872,7 @@ impl ImmutableDb {
             .sum();
 
         let mut promoted = 0usize;
-        let mut evicted_ids: Vec<u64> = Vec::new();
+        let mut evicted = Vec::new();
 
         for cand in candidates {
             let seg = cand.load_host_segment()?;
@@ -860,7 +881,8 @@ impl ImmutableDb {
                 continue;
             }
 
-            // Evict coldest VRAM segments whose heat is strictly lower than candidate's heat.
+            // Plan evictions of colder segments for this candidate.
+            let first_eviction = evicted.len();
             while vram_used + needed > self.config.vram_budget_bytes {
                 let victim = current
                     .segments
@@ -881,7 +903,7 @@ impl ImmutableDb {
                 let vbytes = tier_map.get(&vid).map(|(_, b)| *b).unwrap_or(0);
                 vram_used = vram_used.saturating_sub(vbytes);
                 tier_map.insert(vid, (ResidencyTier::HostRam, 0));
-                evicted_ids.push(vid);
+                evicted.push((vid, vbytes));
             }
 
             if vram_used + needed <= self.config.vram_budget_bytes {
@@ -889,7 +911,14 @@ impl ImmutableDb {
                 if tier == ResidencyTier::Vram {
                     tier_map.insert(cand.id, (ResidencyTier::Vram, vbytes));
                     promoted += 1;
+                    continue;
                 }
+            }
+
+            // Preserve current residents when this candidate could not be uploaded.
+            for (id, bytes) in evicted.drain(first_eviction..) {
+                tier_map.insert(id, (ResidencyTier::Vram, bytes));
+                vram_used += bytes;
             }
         }
 
@@ -928,13 +957,13 @@ impl ImmutableDb {
             segments: next_segments,
         }));
 
-        for vid in &evicted_ids {
+        for (vid, _) in &evicted {
             self.reclaim_vram_only(*vid);
         }
 
         Ok(PromotionReport {
             promoted_segments: promoted,
-            evicted_to_ram: evicted_ids.len(),
+            evicted_to_ram: evicted.len(),
             manifest_version: next_version,
         })
     }
@@ -1018,16 +1047,18 @@ impl ImmutableDb {
         #[cfg(feature = "cuda")]
         {
             if let Some(cuda_lock) = &self.cuda {
-                if *vram_used + est_bytes <= self.config.vram_budget_bytes {
+                if est_bytes <= self.config.vram_budget_bytes.saturating_sub(*vram_used) {
                     let cuda = cuda_lock.lock().unwrap();
-                    let resident = Arc::new(cuda.load_segment(Arc::clone(seg))?);
-                    let actual_vram = resident.vram_bytes;
-                    self.cuda_residents
-                        .lock()
-                        .unwrap()
-                        .insert(seg.id, resident);
-                    *vram_used += actual_vram;
-                    return Ok((ResidencyTier::Vram, actual_vram));
+                    let resident = cuda.load_segment_if_fits(seg, est_bytes)?;
+                    if let Some(resident) = resident {
+                        let actual_vram = resident.vram_bytes;
+                        self.cuda_residents
+                            .lock()
+                            .unwrap()
+                            .insert(seg.id, Arc::new(resident));
+                        *vram_used += actual_vram;
+                        return Ok((ResidencyTier::Vram, actual_vram));
+                    }
                 }
             }
         }
@@ -1079,9 +1110,9 @@ impl ImmutableDb {
         #[cfg(feature = "cuda")]
         if tier == ResidencyTier::Vram {
             if let Some(cuda_lock) = &self.cuda {
+                let mut cuda = cuda_lock.lock().unwrap();
                 let residents = self.cuda_residents.lock().unwrap();
                 if let Some(res) = residents.get(&seg.id) {
-                    let mut cuda = cuda_lock.lock().unwrap();
                     return cuda.prewarm_predicates(res, predicates);
                 }
             }

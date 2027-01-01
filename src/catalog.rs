@@ -641,6 +641,56 @@ mod tests {
     }
 
     #[test]
+    fn failed_optimize_restores_staging_and_removes_unpublished_segments() {
+        let data_dir =
+            std::env::temp_dir().join(format!("immutabledb_optimize_retry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data_dir);
+        let config = EngineConfig {
+            enable_cuda: false,
+            ..EngineConfig::default()
+        };
+        let strategy = Strategy::BsiWithCache;
+        let mut cat = Catalog::open(data_dir.clone(), config.clone()).unwrap();
+        cat.execute_sql(
+            "CREATE TABLE users (id INT PRIMARY KEY, age TINYINT)",
+            strategy,
+        )
+        .unwrap();
+
+        let csv_path = data_dir.join("users.csv");
+        fs::write(&csv_path, "id,age\n2,30\n").unwrap();
+        cat.execute_sql(
+            &format!(
+                "COPY users FROM '{}' (FORMAT CSV, HEADER true)",
+                csv_path.display()
+            ),
+            strategy,
+        )
+        .unwrap();
+        cat.execute_sql("INSERT INTO users VALUES (1, 20)", strategy)
+            .unwrap();
+
+        // Fail after writing segment files, before the manifest can commit.
+        let table_dir = data_dir.join("tables").join("users");
+        let blocker = table_dir.join("manifest.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        assert!(cat.execute_sql("OPTIMIZE users", strategy).is_err());
+        let summary = &cat.table_summaries()[0];
+        assert_eq!((summary.rows, summary.pending_mutations), (0, 2));
+        assert_eq!(fs::read_dir(table_dir.join("segments")).unwrap().count(), 0);
+
+        fs::remove_dir(&blocker).unwrap();
+        cat.execute_sql("OPTIMIZE users", strategy).unwrap();
+        drop(cat);
+
+        let cat = Catalog::open(data_dir.clone(), config).unwrap();
+        let summary = &cat.table_summaries()[0];
+        assert_eq!((summary.rows, summary.pending_mutations), (2, 0));
+        drop(cat);
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
     fn durable_data_dir_persists_segments_and_recovers_unoptimized_pwal_mutations() {
         let data_dir = std::env::temp_dir().join("immutabledb_persist_wal_test");
         let csv_path = std::env::temp_dir().join("immutabledb_persist_wal_test.csv");

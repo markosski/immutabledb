@@ -1,9 +1,9 @@
 use crate::bitmap::{AlignedVec, Bitmap};
 use crate::bsi::BitSlicedIndex;
 use crate::segment::{ColumnData, Segment};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -418,6 +418,19 @@ impl StagingLog {
         let mut guard = self.bulk_batches.lock().unwrap();
         std::mem::take(&mut *guard)
     }
+
+    pub(crate) fn restore_batch(
+        &self,
+        mut mutations: Vec<StagedMutation>,
+        mut bulk_batches: Vec<ColumnarBatch>,
+    ) {
+        let mut entries = self.entries.lock().unwrap();
+        let mut batches = self.bulk_batches.lock().unwrap();
+        mutations.append(&mut entries);
+        bulk_batches.append(&mut batches);
+        *entries = mutations;
+        *batches = bulk_batches;
+    }
 }
 
 /// Compile a slice of typed rows into an immutable `Segment` with raw arrays,
@@ -536,45 +549,124 @@ pub fn compile_segment(id: u64, schema: &TableSchema, rows: &[Row]) -> Result<Se
     Ok(seg)
 }
 
-/// Extract typed `(primary_key, Row)` pairs from an existing immutable segment
-/// when that segment is affected by staged `UPDATE`/`DELETE` mutations during `OPTIMIZE`.
-pub fn extract_rows_from_segment(
+fn segment_columns<'a>(
     schema: &TableSchema,
-    seg: &Segment,
-) -> Result<Vec<(u64, Row)>, String> {
-    let n = seg.num_rows;
-    let pk_idx = schema.pk_index();
-    let cols: Vec<&ColumnData> = schema
+    seg: &'a Segment,
+) -> Result<Vec<&'a ColumnData>, String> {
+    schema
         .columns
         .iter()
         .map(|spec| {
             seg.column(&spec.name)
                 .ok_or_else(|| format!("segment {} missing column '{}'", seg.id, spec.name))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut out = Vec::with_capacity(n);
-    for r in 0..n {
-        let mut vals = Vec::with_capacity(cols.len());
-        for col in &cols {
-            let v = match col {
-                ColumnData::Bool { bitmap } => ScalarValue::Bool(bitmap.get(r)),
-                ColumnData::U8 { raw, .. } => ScalarValue::U8(raw[r]),
-                ColumnData::U16 { raw, .. } => ScalarValue::U16(raw[r]),
-                ColumnData::U32 { raw, .. } => ScalarValue::U32(raw[r]),
-            };
-            vals.push(v);
-        }
-        let pk = vals[pk_idx]
-            .as_u64()
-            .ok_or_else(|| "primary key value is not integer".to_string())?;
-        out.push((pk, Row { values: vals }));
-    }
-    Ok(out)
+        .collect()
 }
 
-/// Reconcile affected segments with a drained batch of staged mutations, producing
-/// new primary-key-sorted immutable segments chunked by `target_segment_rows`.
+fn segment_scalar(col: &ColumnData, row: usize) -> ScalarValue {
+    match col {
+        ColumnData::Bool { bitmap } => ScalarValue::Bool(bitmap.get(row)),
+        ColumnData::U8 { raw, .. } => ScalarValue::U8(raw[row]),
+        ColumnData::U16 { raw, .. } => ScalarValue::U16(raw[row]),
+        ColumnData::U32 { raw, .. } => ScalarValue::U32(raw[row]),
+    }
+}
+
+/// Extract typed `(primary_key, Row)` pairs from an existing immutable segment.
+pub fn extract_rows_from_segment(
+    schema: &TableSchema,
+    seg: &Segment,
+) -> Result<Vec<(u64, Row)>, String> {
+    let pk_idx = schema.pk_index();
+    let cols = segment_columns(schema, seg)?;
+    (0..seg.num_rows)
+        .map(|r| {
+            let values = cols.iter().map(|col| segment_scalar(col, r)).collect();
+            let row = Row::new(values);
+            let key = row.values[pk_idx]
+                .as_u64()
+                .ok_or_else(|| "primary key value is not integer".to_string())?;
+            Ok((key, row))
+        })
+        .collect()
+}
+
+enum ReconcileSource<'a> {
+    Segment(Vec<&'a ColumnData>),
+    Mutations(&'a [StagedMutation]),
+    Bulk(&'a ColumnarBatch),
+}
+
+impl ReconcileSource<'_> {
+    fn key(&self, row: usize, pk_idx: usize) -> u64 {
+        match self {
+            Self::Segment(cols) => segment_scalar(cols[pk_idx], row).as_u64().unwrap(),
+            Self::Mutations(mutations) => mutations[row].key(),
+            Self::Bulk(batch) => batch.columns[pk_idx].get_scalar(row).as_u64().unwrap_or(0),
+        }
+    }
+
+    fn apply(&self, index: usize, row: &mut Option<Row>) {
+        match self {
+            Self::Segment(cols) => {
+                *row = Some(Row::new(
+                    cols.iter().map(|col| segment_scalar(col, index)).collect(),
+                ));
+            }
+            Self::Bulk(batch) => {
+                *row = Some(Row::new(
+                    batch
+                        .columns
+                        .iter()
+                        .map(|col| col.get_scalar(index))
+                        .collect(),
+                ));
+            }
+            Self::Mutations(mutations) => match &mutations[index] {
+                StagedMutation::Insert { row: value, .. }
+                | StagedMutation::Update { row: value, .. } => {
+                    *row = Some(value.clone());
+                }
+                StagedMutation::Patch { updates, .. } => {
+                    if let Some(existing) = row {
+                        for &(col_idx, val) in updates {
+                            existing.values[col_idx] = val;
+                        }
+                    }
+                }
+                StagedMutation::Delete { .. } => *row = None,
+            },
+        }
+    }
+}
+
+struct ReconcileCursor<'a> {
+    source: ReconcileSource<'a>,
+    len: usize,
+    order: Option<Vec<usize>>,
+}
+
+impl<'a> ReconcileCursor<'a> {
+    fn new(source: ReconcileSource<'a>, len: usize, pk_idx: usize) -> Self {
+        // Published segments and bulk files may arrive in either order. Only
+        // unsorted inputs need an index, and equal keys retain input precedence.
+        let key = |row| source.key(row, pk_idx);
+        let order = if (1..len).all(|row| key(row - 1) <= key(row)) {
+            None
+        } else {
+            let mut order: Vec<_> = (0..len).collect();
+            order.sort_unstable_by_key(|&row| (key(row), row));
+            Some(order)
+        };
+        Self { source, len, order }
+    }
+
+    fn row_index(&self, offset: usize) -> usize {
+        self.order.as_ref().map_or(offset, |order| order[offset])
+    }
+}
+
+/// Reconcile affected segments with staged row mutations.
 pub fn reconcile_and_compile(
     schema: &TableSchema,
     affected_segments: &[Arc<Segment>],
@@ -582,50 +674,91 @@ pub fn reconcile_and_compile(
     target_segment_rows: usize,
     next_segment_id: &AtomicU64,
 ) -> Result<Vec<Arc<Segment>>, String> {
-    let mut live_rows: BTreeMap<u64, Row> = BTreeMap::new();
+    reconcile_batches(
+        schema,
+        affected_segments,
+        &mutations,
+        &[],
+        target_segment_rows,
+        next_segment_id,
+    )
+}
 
+/// Merge inputs in primary-key order and expand only one output segment's rows at a time.
+pub(crate) fn reconcile_batches(
+    schema: &TableSchema,
+    affected_segments: &[Arc<Segment>],
+    mutations: &[StagedMutation],
+    bulk_batches: &[ColumnarBatch],
+    target_segment_rows: usize,
+    next_segment_id: &AtomicU64,
+) -> Result<Vec<Arc<Segment>>, String> {
+    let pk_idx = schema.pk_index();
+    let mut cursors = Vec::new();
     for seg in affected_segments {
-        for (pk, row) in extract_rows_from_segment(schema, seg)? {
-            live_rows.insert(pk, row);
+        let columns = segment_columns(schema, seg)?;
+        if matches!(columns[pk_idx], ColumnData::Bool { .. }) {
+            return Err("primary key value is not integer".into());
+        }
+        cursors.push(ReconcileCursor::new(
+            ReconcileSource::Segment(columns),
+            seg.num_rows,
+            pk_idx,
+        ));
+    }
+    // Existing rows are followed by staged row mutations, then bulk rows.
+    cursors.push(ReconcileCursor::new(
+        ReconcileSource::Mutations(mutations),
+        mutations.len(),
+        pk_idx,
+    ));
+    for batch in bulk_batches {
+        cursors.push(ReconcileCursor::new(
+            ReconcileSource::Bulk(batch),
+            batch.num_rows,
+            pk_idx,
+        ));
+    }
+
+    let mut next = BinaryHeap::new();
+    for (source, cursor) in cursors.iter().enumerate() {
+        if cursor.len > 0 {
+            next.push(Reverse((
+                cursor.source.key(cursor.row_index(0), pk_idx),
+                source,
+                0,
+            )));
         }
     }
 
-    for m in mutations {
-        match m {
-            StagedMutation::Insert { key, row } | StagedMutation::Update { key, row } => {
-                live_rows.insert(key, row);
-            }
-            StagedMutation::Patch { key, updates } => {
-                if let Some(existing) = live_rows.get_mut(&key) {
-                    for (col_idx, val) in updates {
-                        existing.values[col_idx] = val;
-                    }
-                }
-            }
-            StagedMutation::Delete { key } => {
-                live_rows.remove(&key);
-            }
-        }
-    }
-
-    if live_rows.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let sorted_rows: Vec<Row> = live_rows.into_values().collect();
     let chunk_size = target_segment_rows.max(1);
-    let chunks: Vec<&[Row]> = sorted_rows.chunks(chunk_size).collect();
-    let seg_ids: Vec<u64> = (0..chunks.len())
-        .map(|_| next_segment_id.fetch_add(1, Ordering::Relaxed))
-        .collect();
-
-    let compiled: Result<Vec<Arc<Segment>>, String> = chunks
-        .into_par_iter()
-        .zip(seg_ids.into_par_iter())
-        .map(|(chunk, id)| compile_segment(id, schema, chunk).map(Arc::new))
-        .collect();
-
-    compiled
+    let mut rows = Vec::new();
+    let mut compiled = Vec::new();
+    while let Some(&Reverse((key, _, _))) = next.peek() {
+        let mut row = None;
+        while let Some(&Reverse((next_key, source, offset))) = next.peek() {
+            if next_key != key {
+                break;
+            }
+            next.pop();
+            let cursor = &cursors[source];
+            cursor.source.apply(cursor.row_index(offset), &mut row);
+            let offset = offset + 1;
+            if offset < cursor.len {
+                let key = cursor.source.key(cursor.row_index(offset), pk_idx);
+                next.push(Reverse((key, source, offset)));
+            }
+        }
+        if let Some(row) = row {
+            rows.push(row);
+        }
+        if rows.len() == chunk_size || (next.is_empty() && !rows.is_empty()) {
+            let id = next_segment_id.fetch_add(1, Ordering::Relaxed);
+            compiled.push(Arc::new(compile_segment(id, schema, &rows)?));
+            rows.clear();
+        }
+    }
+    Ok(compiled)
 }
 
 #[cfg(test)]
@@ -652,6 +785,63 @@ mod tests {
             ScalarValue::U32(income),
             ScalarValue::Bool(active),
         ])
+    }
+
+    #[test]
+    fn reconcile_merges_unsorted_bulk_and_keeps_duplicate_precedence() {
+        let schema = test_schema();
+        let initial = compile_segment(
+            1,
+            &schema,
+            &[
+                row(9, 40, 900, true),
+                row(2, 30, 200, true),
+                row(1, 20, 100, false),
+            ],
+        )
+        .unwrap();
+        let bulk = ColumnarBatch {
+            num_rows: 3,
+            columns: vec![
+                ColumnBuffer::U32(vec![4, 2, 4]),
+                ColumnBuffer::U8(vec![40, 21, 45]),
+                ColumnBuffer::U32(vec![400, 210, 450]),
+                ColumnBuffer::Bool(vec![true, false, false]),
+            ],
+            min_pk: 2,
+            max_pk: 4,
+        };
+        let mutations = [
+            StagedMutation::Delete { key: 9 },
+            StagedMutation::Delete { key: 2 },
+            StagedMutation::Patch {
+                key: 1,
+                updates: vec![(2, ScalarValue::U32(110))],
+            },
+            StagedMutation::Patch {
+                key: 1,
+                updates: vec![(2, ScalarValue::U32(120))],
+            },
+        ];
+
+        let segments = reconcile_batches(
+            &schema,
+            &[Arc::new(initial)],
+            &mutations,
+            &[bulk],
+            2,
+            &AtomicU64::new(10),
+        )
+        .unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(
+            extract_rows_from_segment(&schema, &segments[0]).unwrap(),
+            vec![(1, row(1, 20, 120, false)), (2, row(2, 21, 210, false))]
+        );
+        assert_eq!(
+            extract_rows_from_segment(&schema, &segments[1]).unwrap(),
+            vec![(4, row(4, 45, 450, false))]
+        );
     }
 
     #[test]

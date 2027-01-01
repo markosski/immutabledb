@@ -8,8 +8,8 @@ use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
 use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtrMut, LaunchConfig,
-    PushKernelArg,
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtrMut, DriverError,
+    LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::compile_ptx;
 use std::collections::{BTreeMap, HashMap};
@@ -896,6 +896,170 @@ impl CudaBackend {
             }
         }
     }
+    pub(crate) fn load_segment_if_fits(
+        &self,
+        segment: &Segment,
+        bytes: usize,
+    ) -> Result<Option<CudaResidentSegment>, String> {
+        let (free, total) = self
+            .ctx
+            .mem_get_info()
+            .map_err(|e| format!("failed to read CUDA memory availability: {e}"))?;
+        // Leave device memory for query scratch space, caches, and other GPU users.
+        if bytes > free.saturating_sub(total / 10) {
+            return Ok(None);
+        }
+        match self.upload_segment(segment) {
+            Ok(resident) => Ok(Some(resident)),
+            Err((_, error))
+                if error.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY =>
+            {
+                // Any partially uploaded columns were dropped. Flush their queued frees.
+                self.stream.synchronize().map_err(|e| {
+                    format!("CUDA synchronize after upload allocation failure: {e}")
+                })?;
+                Ok(None)
+            }
+            Err((operation, error)) => Err(format!("{operation}: {error}")),
+        }
+    }
+
+    fn upload_segment(
+        &self,
+        segment: &Segment,
+    ) -> Result<CudaResidentSegment, (String, DriverError)> {
+        let num_words = Bitmap::word_count_for(segment.num_rows);
+        let mut columns = BTreeMap::new();
+        let mut vram_bytes = 0usize;
+
+        let upload_bsi =
+            |bsi: &crate::bsi::BitSlicedIndex| -> Result<CudaBsi, (String, DriverError)> {
+                let mut flat = Vec::with_capacity(bsi.bit_width() * num_words);
+                for s in bsi.slices() {
+                    flat.extend_from_slice(s.words());
+                }
+                let byte_len = flat.len() * 8;
+                let slices_flat = self
+                    .stream
+                    .clone_htod(&flat)
+                    .map_err(|e| ("htod BSI failed".into(), e))?;
+                Ok(CudaBsi {
+                    bit_width: bsi.bit_width(),
+                    slices_flat,
+                    byte_len,
+                })
+            };
+
+        for (name, col) in &segment.columns {
+            let gpu_col = match col {
+                ColumnData::Bool { bitmap } => {
+                    let dev_bm = self
+                        .stream
+                        .clone_htod(bitmap.words())
+                        .map_err(|e| (format!("htod bool {name} failed"), e))?;
+                    let byte_len = bitmap.byte_len();
+                    vram_bytes += byte_len;
+                    CudaColumn::Bool {
+                        bitmap: Arc::new(dev_bm),
+                        byte_len,
+                    }
+                }
+                ColumnData::U8 {
+                    raw,
+                    bsi,
+                    eq_bitmaps,
+                } => {
+                    let dev_raw = self
+                        .stream
+                        .clone_htod(raw.as_slice())
+                        .map_err(|e| (format!("htod u8 {name} failed"), e))?;
+                    vram_bytes += raw.byte_len();
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    let dev_eq = match eq_bitmaps {
+                        Some(bms) => {
+                            let mut out = Vec::with_capacity(bms.len());
+                            for bm in bms {
+                                let d = self
+                                    .stream
+                                    .clone_htod(bm.words())
+                                    .map_err(|e| ("htod eq bitmap failed".into(), e))?;
+                                vram_bytes += bm.byte_len();
+                                out.push(Arc::new(d));
+                            }
+                            Some(out)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::U8 {
+                        raw: dev_raw,
+                        raw_bytes: raw.byte_len(),
+                        bsi: dev_bsi,
+                        eq_bitmaps: dev_eq,
+                    }
+                }
+                ColumnData::U16 { raw, bsi } => {
+                    let dev_raw = self
+                        .stream
+                        .clone_htod(raw.as_slice())
+                        .map_err(|e| (format!("htod u16 {name} failed"), e))?;
+                    vram_bytes += raw.byte_len();
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::U16 {
+                        raw: dev_raw,
+                        raw_bytes: raw.byte_len(),
+                        bsi: dev_bsi,
+                    }
+                }
+                ColumnData::U32 { raw, bsi } => {
+                    let dev_raw = self
+                        .stream
+                        .clone_htod(raw.as_slice())
+                        .map_err(|e| (format!("htod u32 {name} failed"), e))?;
+                    vram_bytes += raw.byte_len();
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::U32 {
+                        raw: dev_raw,
+                        raw_bytes: raw.byte_len(),
+                        bsi: dev_bsi,
+                    }
+                }
+            };
+            columns.insert(name.clone(), gpu_col);
+        }
+
+        self.stream
+            .synchronize()
+            .map_err(|e| ("CUDA synchronize after load_segment failed".into(), e))?;
+
+        Ok(CudaResidentSegment {
+            id: segment.id,
+            num_rows: segment.num_rows,
+            num_words,
+            columns,
+            vram_bytes,
+        })
+    }
 }
 
 impl ExecutionBackend for CudaBackend {
@@ -944,136 +1108,8 @@ impl ExecutionBackend for CudaBackend {
     }
 
     fn load_segment(&self, segment: Arc<Segment>) -> Result<Self::Resident, String> {
-        let num_words = Bitmap::word_count_for(segment.num_rows);
-        let mut columns = BTreeMap::new();
-        let mut vram_bytes = 0usize;
-
-        let upload_bsi = |bsi: &crate::bsi::BitSlicedIndex| -> Result<CudaBsi, String> {
-            let mut flat = Vec::with_capacity(bsi.bit_width() * num_words);
-            for s in bsi.slices() {
-                flat.extend_from_slice(s.words());
-            }
-            let byte_len = flat.len() * 8;
-            let slices_flat = self
-                .stream
-                .clone_htod(&flat)
-                .map_err(|e| format!("htod BSI failed: {e}"))?;
-            Ok(CudaBsi {
-                bit_width: bsi.bit_width(),
-                slices_flat,
-                byte_len,
-            })
-        };
-
-        for (name, col) in &segment.columns {
-            let gpu_col = match col {
-                ColumnData::Bool { bitmap } => {
-                    let dev_bm = self
-                        .stream
-                        .clone_htod(bitmap.words())
-                        .map_err(|e| format!("htod bool {name} failed: {e}"))?;
-                    let byte_len = bitmap.byte_len();
-                    vram_bytes += byte_len;
-                    CudaColumn::Bool {
-                        bitmap: Arc::new(dev_bm),
-                        byte_len,
-                    }
-                }
-                ColumnData::U8 {
-                    raw,
-                    bsi,
-                    eq_bitmaps,
-                } => {
-                    let dev_raw = self
-                        .stream
-                        .clone_htod(raw.as_slice())
-                        .map_err(|e| format!("htod u8 {name} failed: {e}"))?;
-                    vram_bytes += raw.byte_len();
-                    let dev_bsi = match bsi {
-                        Some(b) => {
-                            let cb = upload_bsi(b)?;
-                            vram_bytes += cb.byte_len;
-                            Some(cb)
-                        }
-                        None => None,
-                    };
-                    let dev_eq = match eq_bitmaps {
-                        Some(bms) => {
-                            let mut out = Vec::with_capacity(bms.len());
-                            for bm in bms {
-                                let d = self
-                                    .stream
-                                    .clone_htod(bm.words())
-                                    .map_err(|e| format!("htod eq bitmap failed: {e}"))?;
-                                vram_bytes += bm.byte_len();
-                                out.push(Arc::new(d));
-                            }
-                            Some(out)
-                        }
-                        None => None,
-                    };
-                    CudaColumn::U8 {
-                        raw: dev_raw,
-                        raw_bytes: raw.byte_len(),
-                        bsi: dev_bsi,
-                        eq_bitmaps: dev_eq,
-                    }
-                }
-                ColumnData::U16 { raw, bsi } => {
-                    let dev_raw = self
-                        .stream
-                        .clone_htod(raw.as_slice())
-                        .map_err(|e| format!("htod u16 {name} failed: {e}"))?;
-                    vram_bytes += raw.byte_len();
-                    let dev_bsi = match bsi {
-                        Some(b) => {
-                            let cb = upload_bsi(b)?;
-                            vram_bytes += cb.byte_len;
-                            Some(cb)
-                        }
-                        None => None,
-                    };
-                    CudaColumn::U16 {
-                        raw: dev_raw,
-                        raw_bytes: raw.byte_len(),
-                        bsi: dev_bsi,
-                    }
-                }
-                ColumnData::U32 { raw, bsi } => {
-                    let dev_raw = self
-                        .stream
-                        .clone_htod(raw.as_slice())
-                        .map_err(|e| format!("htod u32 {name} failed: {e}"))?;
-                    vram_bytes += raw.byte_len();
-                    let dev_bsi = match bsi {
-                        Some(b) => {
-                            let cb = upload_bsi(b)?;
-                            vram_bytes += cb.byte_len;
-                            Some(cb)
-                        }
-                        None => None,
-                    };
-                    CudaColumn::U32 {
-                        raw: dev_raw,
-                        raw_bytes: raw.byte_len(),
-                        bsi: dev_bsi,
-                    }
-                }
-            };
-            columns.insert(name.clone(), gpu_col);
-        }
-
-        self.stream
-            .synchronize()
-            .map_err(|e| format!("CUDA synchronize after load_segment failed: {e}"))?;
-
-        Ok(CudaResidentSegment {
-            id: segment.id,
-            num_rows: segment.num_rows,
-            num_words,
-            columns,
-            vram_bytes,
-        })
+        self.upload_segment(&segment)
+            .map_err(|(operation, error)| format!("{operation}: {error}"))
     }
 
     fn execute(
