@@ -250,7 +250,7 @@ Measures single-user interactive / BI dashboard wake-up latency with a 500 ms id
 
 | Query | DuckDB CPU p50 (ms) | DuckDB Sirius Cold / p50 / p99 (ms) | ImmutableDB CUDA Cold / p50 / p99 (ms) | CUDA vs DuckDB CPU (p50) | CUDA vs Sirius (p50) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **TPC-H Q6** (~1.9% sel) | 34.652 | 36.054 / 35.027 / 36.248 | **6.996** / **1.554** / **2.222** | **22.30×** | **22.54×** |
-| **TPC-H Q1** (~98.6% sel) | 141.791 | 213.883 / 215.243 / 236.510 | 82.746* / **11.149** / **12.122** | **12.72×** | **19.31×** |
+| **TPC-H Q6** (~1.9% sel) | 34.652 | 36.054 / 35.027 / 36.248 | **3.696** / **0.678** / **1.075** | **51.11×** | **51.66×** |
+| **TPC-H Q1** (~98.6% sel) | 141.791 | 213.883 / 215.243 / 236.510 | **15.142*** / **4.057** / **4.478** | **34.95×** | **53.05×** |
 
-*\*Q1 cold time includes one-time NVRTC JIT compilation (`jit_compiled=1`, ~70 ms) because Q1 was run ad-hoc rather than via `PREPARE`; warm iterations incur 0 ms compile time (`min=10.193 ms`, `p50=11.149 ms`). Q6 (`min=1.280 ms`, `p50=1.554 ms`) uses fused 4-bitmap `AND` inside the Tier 2 NVRTC kernel.*
+*\*Q1 cold time (`15.142 ms`) includes one-time NVRTC JIT compilation (`jit_compiled=1`) because Q1 was run ad-hoc rather than via `PREPARE`; warm iterations incur 0 ms compile time (`min=3.913 ms`, `p50=4.057 ms`). Q6 (`min=0.641 ms`, `p50=0.678 ms`) and Q1 both run via general multi-segment NVRTC JIT with fused mask `AND`, warp-shuffle reduction, and a single shared batch `out_buf` sync.*
