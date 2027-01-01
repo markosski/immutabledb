@@ -52,6 +52,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("csv_path", help="Path to exported customers CSV")
     parser.add_argument("--iters", type=int, default=10)
+    parser.add_argument(
+        "--pause-ms",
+        type=int,
+        default=0,
+        help="Optional sleep duration in ms before each warm iteration (for interactive wake-up latency)",
+    )
     parser.add_argument("--sirius", action="store_true", help="Enable DuckDB Sirius GPU extension")
     args = parser.parse_args()
 
@@ -82,9 +88,12 @@ def main():
     num_rows = con.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
     print(f"Loaded {num_rows:,} rows into in-memory DuckDB in {load_ms:.2f} ms\n")
 
+    if args.pause_ms > 0:
+        print(f"Warm iterations: {args.iters} (pause={args.pause_ms}ms between iterations)\n")
     print(f"{'Query':<22} {'Cold (ms)':>10} {'p50 (ms)':>10} {'p99 (ms)':>10} {'Result':>18}")
     print("-" * 74)
 
+    pause_s = args.pause_ms / 1000.0 if args.pause_ms > 0 else 0.0
     for name, sql in QUERIES:
         t_cold = time.perf_counter()
         result = con.execute(sql).fetchone()[0]
@@ -92,6 +101,8 @@ def main():
 
         warm = []
         for _ in range(args.iters):
+            if pause_s > 0.0:
+                time.sleep(pause_s)
             t1 = time.perf_counter()
             r = con.execute(sql).fetchone()[0]
             warm.append((time.perf_counter() - t1) * 1e3)

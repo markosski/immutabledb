@@ -41,6 +41,11 @@ struct Args {
     /// Number of warm benchmark iterations to run for each SELECT / EXECUTE query (1 = single run).
     #[arg(long, default_value_t = 1)]
     iters: usize,
+
+    /// Optional sleep duration in milliseconds before each warm benchmark iteration
+    /// (e.g., 250-500 ms to measure interactive wake-up latency instead of tight-loop throughput).
+    #[arg(long, default_value_t = 0)]
+    pause_ms: u64,
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -63,7 +68,7 @@ fn format_bytes(bytes: usize) -> String {
     }
 }
 
-fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize) {
+fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize, pause_ms: u64) {
     let t_cold = std::time::Instant::now();
     match catalog.execute_sql(sql, Strategy::BsiWithCache) {
         Ok(CatalogResponse::CreatedTable {
@@ -143,7 +148,11 @@ fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize) {
                 let mut last_misses = res.cache_misses;
                 let mut last_gpu = res.gpu_segments;
                 let mut last_cpu = res.cpu_segments;
+                let pause = (pause_ms > 0).then(|| std::time::Duration::from_millis(pause_ms));
                 for _ in 0..iters {
+                    if let Some(d) = pause {
+                        std::thread::sleep(d);
+                    }
                     let t0 = std::time::Instant::now();
                     match catalog.execute_sql(sql, Strategy::BsiWithCache) {
                         Ok(CatalogResponse::Query(r)) => {
@@ -167,10 +176,17 @@ fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize) {
                 let p50 = percentile(&warm_wall, 0.50);
                 let p95 = percentile(&warm_wall, 0.95);
                 let p99 = percentile(&warm_wall, 0.99);
-                println!(
-                    "  [bench {} warm iters] cold={:.3} ms | min={:.3} ms | p50={:.3} ms | p95={:.3} ms | p99={:.3} ms | gpu={} cpu={} | warm_hits={} warm_misses={}\n",
-                    iters, cold_wall_ms, min_ms, p50, p95, p99, last_gpu, last_cpu, last_hits, last_misses
-                );
+                if pause_ms > 0 {
+                    println!(
+                        "  [bench {} warm iters, pause={}ms] cold={:.3} ms | min={:.3} ms | p50={:.3} ms | p95={:.3} ms | p99={:.3} ms | gpu={} cpu={} | warm_hits={} warm_misses={}\n",
+                        iters, pause_ms, cold_wall_ms, min_ms, p50, p95, p99, last_gpu, last_cpu, last_hits, last_misses
+                    );
+                } else {
+                    println!(
+                        "  [bench {} warm iters] cold={:.3} ms | min={:.3} ms | p50={:.3} ms | p95={:.3} ms | p99={:.3} ms | gpu={} cpu={} | warm_hits={} warm_misses={}\n",
+                        iters, cold_wall_ms, min_ms, p50, p95, p99, last_gpu, last_cpu, last_hits, last_misses
+                    );
+                }
             } else {
                 println!();
             }
@@ -273,7 +289,7 @@ fn strip_sql_line_comments(stmt: &str) -> String {
         .to_string()
 }
 
-fn run_script(catalog: &mut Catalog, script: &str, echo: bool, iters: usize) {
+fn run_script(catalog: &mut Catalog, script: &str, echo: bool, iters: usize, pause_ms: u64) {
     for stmt in script.split(';') {
         let s = strip_sql_line_comments(stmt);
         if s.is_empty() {
@@ -282,7 +298,7 @@ fn run_script(catalog: &mut Catalog, script: &str, echo: bool, iters: usize) {
         if echo {
             println!("> {s};");
         }
-        run_statement(catalog, &s, iters);
+        run_statement(catalog, &s, iters, pause_ms);
     }
 }
 
@@ -328,18 +344,19 @@ fn main() -> Result<(), String> {
     };
 
     let iters = args.iters.max(1);
+    let pause_ms = args.pause_ms;
 
     if let Some(path) = &args.file {
         let contents =
             fs::read_to_string(path).map_err(|e| format!("failed to read {:?}: {e}", path))?;
-        run_script(&mut catalog, &contents, true, iters);
+        run_script(&mut catalog, &contents, true, iters, pause_ms);
         if args.exec.is_none() {
             return Ok(());
         }
     }
 
     if let Some(script) = &args.exec {
-        run_script(&mut catalog, script, true, iters);
+        run_script(&mut catalog, script, true, iters, pause_ms);
         return Ok(());
     }
 
@@ -400,7 +417,7 @@ fn main() -> Result<(), String> {
         buf.push_str(trimmed);
         buf.push(' ');
         if trimmed.ends_with(';') {
-            run_script(&mut catalog, &buf, false, iters);
+            run_script(&mut catalog, &buf, false, iters, pause_ms);
             buf.clear();
         }
     }

@@ -37,3 +37,7 @@ path = "src/bin/phase2_demo.rs"
 [[bin]]
 name = "immutabledb-sql"
 path = "src/bin/sql_repl.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

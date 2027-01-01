@@ -56,11 +56,16 @@ This produces:
 
 ### Mode 1: DuckDB CPU
 
-Run official TPC-H Q6 and Q1 on DuckDB's CPU engine (reports cold, warm p50, and warm p99 latencies):
+Run official TPC-H Q6 and Q1 on DuckDB's CPU engine (reports cold, warm p50, and warm p99 latencies). Pass `--pause-ms 500` to measure interactive wake-up latency instead of tight-loop steady-state throughput:
 
 ```bash
+# Steady-state tight loop (pause=0)
 uv run --with duckdb --with numpy python3 scripts/bench_tpch.py \
   --sf 10 --iters 20
+
+# Interactive paced mode (500 ms idle pause between warm iterations)
+uv run --with duckdb --with numpy python3 scripts/bench_tpch.py \
+  --sf 10 --iters 20 --pause-ms 500
 ```
 
 To benchmark DuckDB CPU directly on the generated CSV file instead of `dbgen`:
@@ -110,11 +115,16 @@ cargo run --release --bin immutabledb-sql -- \
   --data-dir ./tpch_db_cpu --cpu-only -f ./tpch_sf10/tpch_load.sql
 ```
 
-Then (and on any subsequent runs), reload the compiled segments directly without re-parsing the CSV and benchmark Q6 & Q1 with `--iters 20` (1 cold + 20 warm SQL iterations, apples-to-apples with DuckDB):
+Then (and on any subsequent runs), reload the compiled segments directly without re-parsing the CSV and benchmark Q6 & Q1 with `--iters 20` (1 cold + 20 warm SQL iterations, apples-to-apples with DuckDB). Add `--pause-ms 500` for interactive wake-up latency:
 
 ```bash
+# Steady-state tight loop (pause=0)
 cargo run --release --bin immutabledb-sql -- \
   --data-dir ./tpch_db_cpu --cpu-only --iters 20 -f ./tpch_sf10/tpch_query.sql
+
+# Interactive paced mode (500 ms idle pause between warm iterations)
+cargo run --release --bin immutabledb-sql -- \
+  --data-dir ./tpch_db_cpu --cpu-only --iters 20 --pause-ms 500 -f ./tpch_sf10/tpch_query.sql
 ```
 
 Or run individual queries via `-e`:
@@ -228,3 +238,31 @@ cargo run --release --features cuda --bin immutabledb-sql -- \
 - **Hybrid `BSI + Predicate Cache + Masked Raw Expression` won BOTH Q6 and Q1 on GPU:**
   - On **Q6** (cross-column `SUM(price * discount)`), `CUDA bsi+cache` hit **~1.0 ms** (**34.5×** faster than DuckDB), proving that caching BSI predicate bitmaps accelerates even multi-column arithmetic queries.
   - On **Q1** (98.6% selectivity, 4-group `GROUP BY` with 8 simultaneous aggregates), eliminating shared-memory atomic contention via per-thread register accumulators dropped CUDA latency from `23.4 ms` → **`4.244 ms`** (**34.0×** faster than DuckDB), and reading the `7.5 MB` cached `l_shipdate` bitmap beat rescanning the `120 MB` raw `u16` `l_shipdate` column (`4.24 ms` vs `5.57 ms`).
+
+---
+
+## Official CPU-Mode TPC-H Benchmarks (Apple M4, SF=10, 59,986,052 `lineitem` Rows)
+
+**Hardware:** Apple M4 (10 cores: 4 P-cores + 6 E-cores), CPU-only (`--cpu-only`, 60 × 1M-row segments in `./tpch_db_cpu`)  
+**Engines:** `ImmutableDB` (`immutabledb-sql`, `--iters 20`) vs `DuckDB 2.0.1` (CPU, in-memory)  
+**Verification:** Bit-exact identical results verified on Q6 (`1230113636.0101` / `12301136360101`) and all 4 Q1 groups (`59,142,609` matching rows).
+
+### 1. Steady-State Tight Loop (`--iters 20 --pause-ms 0`)
+
+Measures peak steady-state throughput with hot CPU clocks, awake worker threads, and warm L2/SLC (DuckDB run on the identical fixed-point `lineitem.csv` schema & SQL):
+
+| Query | DuckDB Cold (ms) | DuckDB Warm p50 (ms) | ImmutableDB Cold (ms) | ImmutableDB Warm p50 (ms) | ImmutableDB Warm p99 (ms) | Speedup vs DuckDB (p50) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **TPC-H Q6** (~1.9% sel, `SUM(p * d)`) | 274.735 | 25.053 | 16.102 | **2.917** | 3.262 | **8.59×** |
+| **TPC-H Q1** (~98.6% sel, 4-group `GROUP BY`) | 183.384 | 60.615 | 25.982 | **19.851** | 21.444 | **3.05×** |
+
+### 2. Interactive Paced Mode (`--iters 20 --pause-ms 500`)
+
+Measures single-user interactive / BI dashboard wake-up latency with a 500 ms idle pause before every warm iteration (includes OS DVFS frequency ramp-up, thread-pool wakeup, and partial cache cooling; DuckDB run via `scripts/bench_tpch.py --sf 10 --iters 20 --pause-ms 500`):
+
+| Query | DuckDB Cold (ms) | DuckDB Warm p50 (ms) | DuckDB Warm p99 (ms) | ImmutableDB Cold (ms) | ImmutableDB Warm p50 (ms) | ImmutableDB Warm p99 (ms) | Speedup vs DuckDB (p50 / p99) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **TPC-H Q6** (~1.9% sel) | 576.766 | 40.427 | 144.742 | **15.069** | **14.397** | **18.289** | **2.81× / 7.91×** |
+| **TPC-H Q1** (~98.6% sel) | 783.856 | 379.495 | 521.150 | **38.468** | **40.229** | **43.067** | **9.43× / 12.10×** |
+
+> **Note on Q1 schemas:** In the interactive run above, `scripts/bench_tpch.py` executes official DuckDB `dbgen` `DECIMAL` Q1 (including `sum_disc_price` and `sum_charge`), while `immutabledb-sql` runs the fixed-point integer Q1 in `tpch_sf10/tpch_query.sql` (`COUNT/SUM/AVG`). Full incremental optimization history is recorded in [docs/cpu_optimization_log.md](docs/cpu_optimization_log.md).

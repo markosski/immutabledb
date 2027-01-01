@@ -84,6 +84,20 @@ impl<B> BitmapCache<B> {
         self.stats = CacheStats::default();
     }
 
+    /// Look up a cached bitmap without recording a miss in `stats` (used for speculative
+    /// fast-path cache resolution before parallel fallback).
+    pub fn get_if_present(&mut self, key: &CacheKey) -> Option<&B> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.tick += 1;
+            entry.hits += 1;
+            entry.last_access_tick = self.tick;
+            self.stats.hits += 1;
+            Some(&entry.bitmap)
+        } else {
+            None
+        }
+    }
+
     pub fn get(&mut self, key: &CacheKey) -> Option<&B> {
         self.tick += 1;
         if let Some(entry) = self.entries.get_mut(key) {

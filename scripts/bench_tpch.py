@@ -82,6 +82,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sf", type=float, default=1.0, help="TPC-H scale factor (1≈6M, 10≈60M)")
     parser.add_argument("--iters", type=int, default=10)
+    parser.add_argument(
+        "--pause-ms",
+        type=int,
+        default=0,
+        help="Optional sleep duration in ms before each warm iteration (for interactive wake-up latency)",
+    )
     parser.add_argument("--export", type=str, default=None, help="Export binary lineitem path")
     parser.add_argument("--sirius", action="store_true", help="Enable DuckDB Sirius GPU extension")
     args = parser.parse_args()
@@ -107,8 +113,12 @@ def main():
         export_lineitem_bin(con, args.export)
         print()
 
+    if args.pause_ms > 0:
+        print(f"Warm iterations: {args.iters} (pause={args.pause_ms}ms between iterations)\n")
     print(f"{'Query':<12} {'Cold (ms)':>10} {'p50 (ms)':>10} {'p99 (ms)':>10} {'Result':>22}")
     print("-" * 68)
+
+    pause_s = args.pause_ms / 1000.0 if args.pause_ms > 0 else 0.0
 
     # Q6
     t_c = time.perf_counter()
@@ -116,6 +126,8 @@ def main():
     q6_cold = (time.perf_counter() - t_c) * 1e3
     q6_warm = []
     for _ in range(args.iters):
+        if pause_s > 0.0:
+            time.sleep(pause_s)
         t = time.perf_counter()
         r = con.execute(Q6_SQL).fetchone()[0]
         q6_warm.append((time.perf_counter() - t) * 1e3)
@@ -132,6 +144,8 @@ def main():
     q1_cold = (time.perf_counter() - t_c) * 1e3
     q1_warm = []
     for _ in range(args.iters):
+        if pause_s > 0.0:
+            time.sleep(pause_s)
         t = time.perf_counter()
         r = con.execute(Q1_SQL).fetchall()
         q1_warm.append((time.perf_counter() - t) * 1e3)

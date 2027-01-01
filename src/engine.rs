@@ -2081,23 +2081,108 @@ impl ImmutableDb {
             return Ok(acc);
         }
 
-        // Morsel-driven parallelism: one coarse Rayon fan-out across segments where each
-        // worker runs the entire segment pipeline sequentially into a thread-local accumulator,
-        // avoiding per-segment Rayon barriers and P/E-core straggler stalls.
-        entries
-            .par_iter()
-            .try_fold(empty_agg_output, |mut acc, entry| -> Result<_, String> {
+        // Sub-segment morsel-driven parallelism (128K-row / 2048-word morsels):
+        // Phase 1 resolves each segment's filter mask (keeping AND conjunctions un-materialized
+        // so morsels fuse them in registers with zero 125 KB intermediate bitmap writes).
+        // Phase 2 fans out 128K-row morsels across all cores into reusable thread-local
+        // accumulators, eliminating P/E-core tail stragglers on heterogeneous CPUs.
+        const CPU_MORSEL_WORDS: usize = 2_048;
+
+        let dedup = crate::backend::cpu::DedupAggPlan::from_aggs(aggs);
+        let zms: Vec<&SegmentZoneMap> = entries.iter().map(|e| &e.zone_map).collect();
+        let direct_spec = crate::backend::cpu::DirectGroupSpec::from_zone_maps(group_by, &zms);
+        let num_group_cols = group_by.len();
+
+        // Fast path: resolve all already-cached segment masks under ONE lock acquisition
+        // (~5 µs total on warm queries, eliminating both 240× mutex contention and the
+        // Phase-1 Rayon barrier). Only segments with cache misses fall back to parallel BSI.
+        let mut prepared: Vec<Option<(Arc<Segment>, crate::backend::cpu::ResolvedMask, usize, u64, u64)>> =
+            (0..entries.len()).map(|_| None).collect();
+        let mut missed_indices: Vec<usize> = Vec::new();
+        {
+            let mut cpu = self.cpu.lock().expect("cpu backend lock poisoned");
+            for (idx, entry) in entries.iter().enumerate() {
                 let seg = entry.load_host_segment()?;
-                let out = CpuBackend::execute_aggs_morsel(
-                    &self.cpu, &seg, filter, group_by, aggs, strategy,
-                )?;
-                merge_agg_outputs(&mut acc, out);
-                Ok(acc)
-            })
-            .try_reduce(empty_agg_output, |mut a, b| {
-                merge_agg_outputs(&mut a, b);
-                Ok(a)
-            })
+                if let Some((mask, bytes, hits)) =
+                    cpu.try_resolve_filter_cached(&seg, Some(&entry.zone_map), filter, strategy)?
+                {
+                    prepared[idx] = Some((seg, mask, bytes, hits, 0));
+                } else {
+                    missed_indices.push(idx);
+                }
+            }
+        }
+
+        if !missed_indices.is_empty() {
+            let resolved_misses: Vec<(
+                usize,
+                (Arc<Segment>, crate::backend::cpu::ResolvedMask, usize, u64, u64),
+            )> = missed_indices
+                .par_iter()
+                .map(|&idx| -> Result<_, String> {
+                    let entry = &entries[idx];
+                    let seg = entry.load_host_segment()?;
+                    let (mask, bytes, hits, misses) = CpuBackend::resolve_filter_morsel(
+                        &self.cpu,
+                        &seg,
+                        Some(&entry.zone_map),
+                        filter,
+                        strategy,
+                    )?;
+                    Ok((idx, (seg, mask, bytes, hits, misses)))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for (idx, item) in resolved_misses {
+                prepared[idx] = Some(item);
+            }
+        }
+
+        let prepared: Vec<(Arc<Segment>, crate::backend::cpu::ResolvedMask, usize, u64, u64)> =
+            prepared
+                .into_iter()
+                .map(|o| o.expect("every segment entry was resolved"))
+                .collect();
+
+        let mut total_filter_bytes = 0usize;
+        let mut total_hits = 0u64;
+        let mut total_misses = 0u64;
+        let mut morsels: Vec<(usize, usize, usize)> = Vec::new();
+        for (seg_idx, (seg, _, bytes, hits, misses)) in prepared.iter().enumerate() {
+            total_filter_bytes += *bytes;
+            total_hits += *hits;
+            total_misses += *misses;
+            let num_words = crate::bitmap::Bitmap::word_count_for(seg.num_rows);
+            let mut ws = 0usize;
+            while ws < num_words {
+                let we = (ws + CPU_MORSEL_WORDS).min(num_words);
+                morsels.push((seg_idx, ws, we));
+                ws = we;
+            }
+        }
+
+        let mut merged = morsels
+            .par_iter()
+            .try_fold(
+                || crate::backend::cpu::MorselAggAcc::new(num_group_cols, direct_spec, &dedup),
+                |mut acc, &(seg_idx, ws, we)| -> Result<_, String> {
+                    let (seg, mask, _, _, _) = &prepared[seg_idx];
+                    CpuBackend::execute_morsel_range_into(
+                        seg, mask, group_by, aggs, &dedup, ws, we, &mut acc,
+                    )?;
+                    Ok(acc)
+                },
+            )
+            .try_reduce(
+                || crate::backend::cpu::MorselAggAcc::new(num_group_cols, direct_spec, &dedup),
+                |mut a, b| {
+                    a.merge_from(b);
+                    Ok(a)
+                },
+            )?;
+        merged.bytes_accessed += total_filter_bytes;
+        merged.cache_hits += total_hits;
+        merged.cache_misses += total_misses;
+        Ok(merged.into_output(&dedup))
     }
 
     fn execute_gpu_aggs_batch(

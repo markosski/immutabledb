@@ -268,9 +268,32 @@ impl BitSlicedIndex {
         Bitmap::from_words(self.num_rows, out)
     }
 
+    /// Single-threaded `value >= threshold` (used inside morsel-parallel segment workers).
+    pub fn gte_seq(&self, threshold: u64) -> Bitmap {
+        if threshold == 0 {
+            return Bitmap::new_ones(self.num_rows);
+        }
+        if threshold > self.max_representable() {
+            return Bitmap::new_zeroed(self.num_rows);
+        }
+        let low_bit = threshold.trailing_zeros() as usize;
+        let num_words = Bitmap::word_count_for(self.num_rows);
+        let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
+        let mut out = AlignedVec::new_zeroed(num_words);
+        crate::simd::bsi_gte_range(&slice_refs, low_bit, threshold, 0, out.as_mut_slice());
+        Bitmap::from_words(self.num_rows, out)
+    }
+
     pub fn gt(&self, threshold: u64) -> Bitmap {
         match threshold.checked_add(1) {
             Some(t) => self.gte(t),
+            None => Bitmap::new_zeroed(self.num_rows),
+        }
+    }
+
+    pub fn gt_seq(&self, threshold: u64) -> Bitmap {
+        match threshold.checked_add(1) {
+            Some(t) => self.gte_seq(t),
             None => Bitmap::new_zeroed(self.num_rows),
         }
     }
@@ -279,8 +302,16 @@ impl BitSlicedIndex {
         self.gte(threshold).not()
     }
 
+    pub fn lt_seq(&self, threshold: u64) -> Bitmap {
+        self.gte_seq(threshold).not_seq()
+    }
+
     pub fn lte(&self, threshold: u64) -> Bitmap {
         self.gt(threshold).not()
+    }
+
+    pub fn lte_seq(&self, threshold: u64) -> Bitmap {
+        self.gt_seq(threshold).not_seq()
     }
 
     pub fn eq(&self, value: u64) -> Bitmap {
@@ -305,8 +336,23 @@ impl BitSlicedIndex {
         Bitmap::from_words(self.num_rows, out)
     }
 
+    pub fn eq_seq(&self, value: u64) -> Bitmap {
+        if value > self.max_representable() {
+            return Bitmap::new_zeroed(self.num_rows);
+        }
+        let num_words = Bitmap::word_count_for(self.num_rows);
+        let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
+        let mut out = AlignedVec::new_zeroed(num_words);
+        crate::simd::bsi_eq_range(&slice_refs, value, 0, out.as_mut_slice());
+        Bitmap::from_words(self.num_rows, out)
+    }
+
     pub fn ne(&self, value: u64) -> Bitmap {
         self.eq(value).not()
+    }
+
+    pub fn ne_seq(&self, value: u64) -> Bitmap {
+        self.eq_seq(value).not_seq()
     }
 
     /// Inclusive range: `low <= value <= high` (fused single-pass SIMD).
@@ -348,6 +394,22 @@ impl BitSlicedIndex {
         Bitmap::from_words(self.num_rows, out)
     }
 
+    /// Single-threaded inclusive range: `low <= value <= high`.
+    pub fn between_seq(&self, low: u64, high: u64) -> Bitmap {
+        if low > high || low > self.max_representable() {
+            return Bitmap::new_zeroed(self.num_rows);
+        }
+        if high >= self.max_representable() {
+            return self.gte_seq(low);
+        }
+        let high_plus_one = high + 1;
+        let num_words = Bitmap::word_count_for(self.num_rows);
+        let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
+        let mut out = AlignedVec::new_zeroed(num_words);
+        crate::simd::bsi_between_range(&slice_refs, low, high_plus_one, 0, out.as_mut_slice());
+        Bitmap::from_words(self.num_rows, out)
+    }
+
     /// Compute `SUM(col)` over rows where `mask` is 1 using:
     /// `SUM = sum_{k=0}^{bit_width-1} (1 << k) * popcount(mask & slice[k])`.
     /// Skips zero words of `mask` for fast sparse reductions.
@@ -369,6 +431,14 @@ impl BitSlicedIndex {
         } else {
             crate::simd::bsi_sum_masked_range(&slice_refs, m_words, 0, m_words.len())
         }
+    }
+
+    /// Single-threaded `SUM(col)` over rows where `mask` is 1.
+    pub fn sum_masked_seq(&self, mask: &Bitmap) -> u64 {
+        assert_eq!(mask.num_rows(), self.num_rows);
+        let m_words = mask.words();
+        let slice_refs: Vec<&[u64]> = self.slices.iter().map(|s| s.words()).collect();
+        crate::simd::bsi_sum_masked_range(&slice_refs, m_words, 0, m_words.len())
     }
 
     /// Compute `MAX(col)` over rows where `mask` is 1 via MSB -> LSB bit-plane narrowing

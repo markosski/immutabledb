@@ -679,6 +679,182 @@ pub fn eval_masked_expr_agg_cpu(
     Ok((state, raw_bytes))
 }
 
+#[inline(always)]
+fn eval_mask_word_fast(mask_slices: &[&[u64]], w: usize, num_rows: usize) -> u64 {
+    match mask_slices {
+        [] => {
+            if (w + 1) * 64 <= num_rows {
+                u64::MAX
+            } else {
+                Bitmap::tail_mask(num_rows)
+            }
+        }
+        [s0] => s0[w],
+        [s0, s1] => s0[w] & s1[w],
+        [s0, s1, s2] => s0[w] & s1[w] & s2[w],
+        [s0, s1, s2, s3] => s0[w] & s1[w] & s2[w] & s3[w],
+        many => {
+            let mut acc = many[0][w];
+            for s in &many[1..] {
+                acc &= s[w];
+            }
+            acc
+        }
+    }
+}
+
+/// Specialized fused single-pass `SUM(col_a * col_b)` (and `AVG`) kernel avoiding
+/// intermediate `sel[64]` and `[i64; 64]` stack buffers.
+fn try_eval_fused_mul_sum(
+    bound: &BoundExpr,
+    cols: &[&ColumnData],
+    mask_slices: &[&[u64]],
+    num_rows: usize,
+    ws: usize,
+    we: usize,
+) -> Option<PartialAggState> {
+    if !matches!(bound.shape.agg_kind, AggKind::Sum | AggKind::Avg) {
+        return None;
+    }
+    let NormalizedExpr::Binary {
+        left,
+        op: ArithOp::Mul,
+        right,
+    } = &bound.shape.body
+    else {
+        return None;
+    };
+    let (NormalizedExpr::Col(li), NormalizedExpr::Col(ri)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+
+    macro_rules! fused_mul_loop {
+        ($a:expr, $b:expr) => {{
+            let a = $a.as_slice();
+            let b = $b.as_slice();
+            let mut sum = 0i64;
+            let mut count = 0u64;
+            for w in ws..we {
+                let mut m = eval_mask_word_fast(mask_slices, w, num_rows);
+                if m == 0 {
+                    continue;
+                }
+                let base = w * 64;
+                if m == u64::MAX && base + 64 <= num_rows {
+                    let sa = &a[base..base + 64];
+                    let sb = &b[base..base + 64];
+                    let mut local = 0i64;
+                    for i in 0..64 {
+                        local = local.wrapping_add((sa[i] as i64).wrapping_mul(sb[i] as i64));
+                    }
+                    sum = sum.wrapping_add(local);
+                    count += 64;
+                } else {
+                    count += m.count_ones() as u64;
+                    while m != 0 {
+                        let r = base + m.trailing_zeros() as usize;
+                        sum = sum.wrapping_add((a[r] as i64).wrapping_mul(b[r] as i64));
+                        m &= m - 1;
+                    }
+                }
+            }
+            (sum, count)
+        }};
+    }
+
+    let (sum, count) = match (cols[*li], cols[*ri]) {
+        (ColumnData::U32 { raw: a, .. }, ColumnData::U8 { raw: b, .. }) => fused_mul_loop!(a, b),
+        (ColumnData::U8 { raw: a, .. }, ColumnData::U32 { raw: b, .. }) => fused_mul_loop!(a, b),
+        (ColumnData::U32 { raw: a, .. }, ColumnData::U16 { raw: b, .. }) => fused_mul_loop!(a, b),
+        (ColumnData::U16 { raw: a, .. }, ColumnData::U32 { raw: b, .. }) => fused_mul_loop!(a, b),
+        (ColumnData::U32 { raw: a, .. }, ColumnData::U32 { raw: b, .. }) => fused_mul_loop!(a, b),
+        (ColumnData::U16 { raw: a, .. }, ColumnData::U8 { raw: b, .. }) => fused_mul_loop!(a, b),
+        (ColumnData::U8 { raw: a, .. }, ColumnData::U16 { raw: b, .. }) => fused_mul_loop!(a, b),
+        (ColumnData::U8 { raw: a, .. }, ColumnData::U8 { raw: b, .. }) => fused_mul_loop!(a, b),
+        _ => return None,
+    };
+
+    Some(match bound.shape.agg_kind {
+        AggKind::Sum => PartialAggState::Sum { sum, count },
+        AggKind::Avg => PartialAggState::Avg { sum, count },
+        _ => unreachable!(),
+    })
+}
+
+/// Single-threaded vectorized CPU masked expression evaluator over a word range `[ws..we)`.
+/// `mask_slices`: empty = all rows match; 1 slice = single bitmap; 2+ slices = fused on-the-fly
+/// bitwise AND in registers (zero intermediate bitmap allocations).
+pub fn eval_masked_expr_agg_cpu_range(
+    seg: &Segment,
+    bound: &BoundExpr,
+    mask_slices: &[&[u64]],
+    ws: usize,
+    we: usize,
+) -> Result<(PartialAggState, usize), String> {
+    let cols: Vec<&ColumnData> = bound
+        .col_names
+        .iter()
+        .map(|name| {
+            seg.column(name)
+                .ok_or_else(|| format!("missing column '{name}' in segment {}", seg.id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let num_rows = seg.num_rows;
+    let raw_bytes: usize = cols.iter().map(|c| c.raw_byte_len()).sum::<usize>();
+
+    if let Some(st) = try_eval_fused_mul_sum(bound, &cols, mask_slices, num_rows, ws, we) {
+        return Ok((st, raw_bytes));
+    }
+
+    let mut local = PartialAggState::empty(bound.shape.agg_kind);
+    let mut sel = [0usize; EXPR_BATCH];
+    let mut sel_len = 0usize;
+    let mut out = [0i64; EXPR_BATCH];
+
+    for w in ws..we {
+        let mut m = eval_mask_word_fast(mask_slices, w, num_rows);
+        if m == 0 {
+            continue;
+        }
+        let base = w * 64;
+        if m == u64::MAX && base + EXPR_BATCH <= num_rows {
+            eval_norm_batch_contig(&bound.shape.body, &cols, &bound.consts, base, &mut out);
+            reduce_batch_into(&mut local, &out);
+            continue;
+        }
+        while m != 0 {
+            let tz = m.trailing_zeros() as usize;
+            sel[sel_len] = base + tz;
+            sel_len += 1;
+            if sel_len == EXPR_BATCH {
+                eval_norm_batch_sel(
+                    &bound.shape.body,
+                    &cols,
+                    &bound.consts,
+                    &sel[..EXPR_BATCH],
+                    &mut out,
+                );
+                reduce_batch_into(&mut local, &out);
+                sel_len = 0;
+            }
+            m &= m - 1;
+        }
+    }
+    if sel_len > 0 {
+        eval_norm_batch_sel(
+            &bound.shape.body,
+            &cols,
+            &bound.consts,
+            &sel[..sel_len],
+            &mut out,
+        );
+        reduce_batch_into(&mut local, &out[..sel_len]);
+    }
+
+    Ok((local, raw_bytes))
+}
+
 /// Single-threaded vectorized CPU masked expression evaluator (used inside
 /// morsel-parallel segment workers to avoid nested Rayon barriers).
 pub fn eval_masked_expr_agg_cpu_seq(
