@@ -191,7 +191,7 @@ cargo run --release --features cuda --bin immutabledb-sql -- \
 
 ## Phase 1 Benchmarks (100M Rows)
 
-**Hardware:** Linux x86_64 + NVIDIA RTX 4060 (8 GB VRAM, 272 GB/s peak bandwidth), CUDA 13.5  
+**Hardware:** Linux x86_64 — Intel Core i5-12600K (10C/16T: 6 P-cores + 4 E-cores), 32 GB RAM, NVIDIA GeForce RTX 4060 (8 GB VRAM, 272 GB/s peak bandwidth, Driver 620.73.04), CUDA 13.5  
 **Dataset:** 100,000,000 synthetic `customers` rows (`age: u8`, `income: u32`, `state: u8`, `married: bool`, `owns_house: bool`)  
 **Verification:** Bit-exact identical results verified across `CpuBackend`, `CudaBackend` (all 5 strategies), and `DuckDB 2.0.1` (in-memory).
 
@@ -225,7 +225,7 @@ cargo run --release --features cuda --bin immutabledb-sql -- \
 
 ## Official TPC-H Benchmarks (SF=10, 59,986,052 `lineitem` Rows)
 
-**Hardware:** Linux x86_64 + NVIDIA RTX 4060 (8 GB VRAM), CUDA 13.5  
+**Hardware:** Linux x86_64 — Intel Core i5-12600K (10C/16T: 6 P-cores + 4 E-cores), 32 GB RAM, NVIDIA GeForce RTX 4060 (8 GB VRAM), CUDA 13.5  
 **Segment memory:** `raw=629.3 MB`, `bsi=357.5 MB`, `total=986.8 MB` (`load_segment=248.14 ms`)  
 **Verification:** Exact match to the last decimal place across DuckDB 2.0.1, CPU, and CUDA on Q6 (`1230113636.0101`) and all 4 groups of Q1 (`59,142,609` rows).
 
@@ -265,7 +265,7 @@ Measures single-user interactive / BI dashboard wake-up latency with a 500 ms id
 | **TPC-H Q6** (~1.9% sel) | 576.766 | 40.427 | 144.742 | **15.069** | **14.397** | **18.289** | **2.81× / 7.91×** |
 | **TPC-H Q1** (~98.6% sel) | 783.856 | 379.495 | 521.150 | **38.468** | **40.229** | **43.067** | **9.43× / 12.10×** |
 
-> **Note on `pause=0` vs `pause=500ms` discrepancy on macOS (Apple Silicon):** The jump from `2.9 → 14.4 ms` (Q6) and `19.9 → 40.2 ms` (Q1) on Apple M4 is driven by macOS power management rather than engine overhead. During a 500 ms idle window, macOS aggressively drops CPU cluster frequencies (DVFS), parks P-cores, and sleeps Rayon/DuckDB worker threads; when a sub-20 ms query wakes from idle, waking threads initially land on E-cores before migrating to ramping P-cores, and L2/SLC caches cool. By contrast, on Linux x86_64 (symmetric cores + fast hardware P-state scaling), the exact same 500 ms pause adds only ~0.4 ms.
+> **Note on `pause=0` vs `pause=500ms` discrepancy on macOS (Apple Silicon):** The jump from `2.9 → 14.4 ms` (Q6) and `19.9 → 40.2 ms` (Q1) on Apple M4 is driven by macOS power management rather than engine overhead. During a 500 ms idle window, macOS aggressively drops CPU cluster frequencies (DVFS), parks P-cores, and sleeps Rayon/DuckDB worker threads; when a sub-20 ms query wakes from idle, waking threads initially land on E-cores before migrating to ramping P-cores, and L2/SLC caches cool. By contrast, on the Linux x86_64 desktop (fast hardware P-state scaling without aggressive laptop P-core parking), the exact same 500 ms pause adds only ~0.4 ms.
 >
 > **Note on Q1 schemas:** In the interactive run above, `scripts/bench_tpch.py` executes official DuckDB `dbgen` `DECIMAL` Q1 (including `sum_disc_price` and `sum_charge`), while `immutabledb-sql` runs the fixed-point integer Q1 in `tpch_sf10/tpch_query.sql` (`COUNT/SUM/AVG`). Full incremental optimization history is recorded in [docs/cpu_optimization_log.md](docs/cpu_optimization_log.md).
 
@@ -273,7 +273,7 @@ Measures single-user interactive / BI dashboard wake-up latency with a 500 ms id
 
 ## Official CPU-Mode TPC-H Benchmarks (Linux x86_64, SF=10, 59,986,052 `lineitem` Rows)
 
-**Hardware:** Linux x86_64, CPU-only (`--cpu-only`, 60 × 1M-row segments)  
+**Hardware:** Linux x86_64 — Intel Core i5-12600K (10 cores: 6 P-cores + 4 E-cores / 16 threads), 32 GB RAM (31 GiB usable), CPU-only (`--cpu-only`, 60 × 1M-row segments)  
 **Engines:** `ImmutableDB` (`immutabledb-sql`, `--iters 20`) vs `DuckDB 2.0.1` (`scripts/bench_tpch.py --sf 10 --iters 20`)  
 **Verification:** Bit-exact identical results on Q6 (`1230113636.0101` / `12301136360101`) and all 4 Q1 groups (`59,142,609` matching rows).
 
@@ -297,7 +297,7 @@ Measures single-user interactive / BI dashboard wake-up latency with a 500 ms id
 
 ## Official GPU-Mode TPC-H Benchmarks (Linux x86_64 + CUDA, SF=10, 59,986,052 `lineitem` Rows)
 
-**Hardware:** Linux x86_64 + NVIDIA GPU (60 × 1M-row segments in VRAM)  
+**Hardware:** Linux x86_64 — Intel Core i5-12600K (10C/16T), 32 GB RAM, NVIDIA GeForce RTX 4060 (8 GB VRAM, 272 GB/s peak bandwidth, Driver 620.73.04), CUDA 13.5 (60 × 1M-row segments in VRAM)  
 **Engines:** `ImmutableDB CUDA` (`immutabledb-sql --iters 20`) vs `DuckDB 2.0.1 Sirius` (`scripts/bench_tpch.py --sf 10 --iters 20 --sirius`) and `DuckDB 2.0.1 CPU`
 
 | Query | DuckDB CPU p50 (ms) | DuckDB Sirius Cold / p50 / p99 (ms) | ImmutableDB CUDA Cold / p50 / p99 (ms) | CUDA vs DuckDB CPU (p50) | CUDA vs Sirius (p50) |
