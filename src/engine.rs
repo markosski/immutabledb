@@ -19,11 +19,144 @@ use crate::storage::{
 use crate::zonemap::{ColumnZoneMap, SegmentZoneMap};
 use arc_swap::ArcSwap;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// Table-level VRAM residency priority managed by the Catalog VRAM manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VramPriority {
+    /// Never upload to VRAM; always stays in Host RAM (CPU execution).
+    Cold = 0,
+    /// Default priority: claims VRAM after `Hot` tables and is evicted first under pressure.
+    #[default]
+    Normal = 1,
+    /// High-priority ("hot") table: loaded into VRAM first and can evict `Normal` tables.
+    Hot = 2,
+}
+
+impl VramPriority {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => VramPriority::Cold,
+            2 => VramPriority::Hot,
+            _ => VramPriority::Normal,
+        }
+    }
+}
+
+impl fmt::Display for VramPriority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            VramPriority::Cold => "cold",
+            VramPriority::Normal => "normal",
+            VramPriority::Hot => "hot",
+        };
+        f.pad(s)
+    }
+}
+
+impl FromStr for VramPriority {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cold" => Ok(VramPriority::Cold),
+            "normal" | "default" | "warm" => Ok(VramPriority::Normal),
+            "hot" => Ok(VramPriority::Hot),
+            other => Err(format!(
+                "invalid VRAM priority '{other}' (expected HOT, NORMAL, or COLD)"
+            )),
+        }
+    }
+}
+
+/// Shared VRAM budget pool tracked across all tables in a `Catalog` (or standalone `ImmutableDb`).
+#[derive(Debug)]
+pub struct VramBudget {
+    limit_bytes: AtomicUsize,
+    used_bytes: AtomicUsize,
+}
+
+impl VramBudget {
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit_bytes: AtomicUsize::new(limit_bytes),
+            used_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn used(&self) -> usize {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn available(&self) -> usize {
+        self.limit().saturating_sub(self.used())
+    }
+
+    pub fn try_reserve(&self, bytes: usize) -> bool {
+        self.try_reserve_with_credit(bytes, 0)
+    }
+
+    /// Reserve `bytes` allowing up to `pending_release_bytes` of planned evictions
+    /// that will be released immediately after a manifest swap.
+    pub fn try_reserve_with_credit(&self, bytes: usize, pending_release_bytes: usize) -> bool {
+        let effective_limit = self.limit().saturating_add(pending_release_bytes);
+        let mut cur = self.used_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return false;
+            };
+            if next > effective_limit {
+                return false;
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn release(&self, bytes: usize) {
+        let mut cur = self.used_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn adjust_reservation(&self, reserved: usize, actual: usize) {
+        if actual > reserved {
+            self.used_bytes
+                .fetch_add(actual - reserved, Ordering::AcqRel);
+        } else if reserved > actual {
+            self.release(reserved - actual);
+        }
+    }
+}
 
 /// Storage residency tier for an immutable segment (ADR-0008).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +241,10 @@ pub struct EngineConfig {
     pub cuda_device: usize,
     /// Optional directory for spilling cold segments to disk.
     pub cold_dir: Option<PathBuf>,
+    /// Table VRAM residency priority (`Hot`, `Normal`, or `Cold`).
+    pub vram_priority: VramPriority,
+    #[cfg(test)]
+    pub simulate_vram_in_tests: bool,
 }
 
 impl Default for EngineConfig {
@@ -121,6 +258,9 @@ impl Default for EngineConfig {
             enable_cuda: true,
             cuda_device: 0,
             cold_dir: None,
+            vram_priority: VramPriority::Normal,
+            #[cfg(test)]
+            simulate_vram_in_tests: false,
         }
     }
 }
@@ -194,6 +334,9 @@ pub struct ImmutableDb {
     persistence: Option<TablePersistence>,
     staged_max_lsn: Mutex<Option<u64>>,
     checkpoint_lsn: Mutex<Option<u64>>,
+    vram_priority: AtomicU8,
+    vram_budget: Arc<VramBudget>,
+    vram_allocations: Mutex<HashMap<u64, usize>>,
     cpu: Mutex<CpuBackend>,
     #[cfg(feature = "cuda")]
     cuda: Option<Mutex<CudaBackend>>,
@@ -201,8 +344,28 @@ pub struct ImmutableDb {
     cuda_residents: Mutex<HashMap<u64, Arc<CudaResidentSegment>>>,
 }
 
+impl Drop for ImmutableDb {
+    fn drop(&mut self) {
+        if let Ok(mut allocs) = self.vram_allocations.lock() {
+            let total: usize = allocs.drain().map(|(_, b)| b).sum();
+            if total > 0 {
+                self.vram_budget.release(total);
+            }
+        }
+    }
+}
+
 impl ImmutableDb {
     pub fn new(schema: TableSchema, config: EngineConfig) -> Result<Self, String> {
+        let budget = Arc::new(VramBudget::new(config.vram_budget_bytes));
+        Self::new_with_budget(schema, config, budget)
+    }
+
+    pub fn new_with_budget(
+        schema: TableSchema,
+        config: EngineConfig,
+        vram_budget: Arc<VramBudget>,
+    ) -> Result<Self, String> {
         let cpu = CpuBackend::new(config.cache_policy);
         #[cfg(feature = "cuda")]
         let cuda = if config.enable_cuda {
@@ -214,6 +377,7 @@ impl ImmutableDb {
             None
         };
 
+        let priority = config.vram_priority as u8;
         Ok(Self {
             schema,
             config,
@@ -225,6 +389,9 @@ impl ImmutableDb {
             persistence: None,
             staged_max_lsn: Mutex::new(None),
             checkpoint_lsn: Mutex::new(None),
+            vram_priority: AtomicU8::new(priority),
+            vram_budget,
+            vram_allocations: Mutex::new(HashMap::new()),
             cpu: Mutex::new(cpu),
             #[cfg(feature = "cuda")]
             cuda,
@@ -244,14 +411,13 @@ impl ImmutableDb {
         let db = Self::new(schema, config)?;
         let mut max_id = 0u64;
         let mut entries = Vec::with_capacity(segments.len());
-        let mut vram_used = 0usize;
 
         for seg in segments {
             max_id = max_id.max(seg.id);
             let zm = SegmentZoneMap::from_segment(&seg);
             let seg_bytes = seg.memory_breakdown().total_bytes;
 
-            let (tier, vram_bytes) = db.try_place_in_vram(&seg, seg_bytes, &mut vram_used)?;
+            let (tier, vram_bytes) = db.try_place_in_vram(&seg, seg_bytes, 0)?;
             entries.push(Arc::new(SegmentEntry {
                 id: seg.id,
                 num_rows: seg.num_rows,
@@ -281,17 +447,26 @@ impl ImmutableDb {
         config: EngineConfig,
         persist: TablePersistence,
     ) -> Result<Self, String> {
-        let mut db = Self::new(schema, config)?;
+        let budget = Arc::new(VramBudget::new(config.vram_budget_bytes));
+        Self::open_persistent_with_budget(schema, config, persist, budget)
+    }
+
+    pub fn open_persistent_with_budget(
+        schema: TableSchema,
+        config: EngineConfig,
+        persist: TablePersistence,
+        vram_budget: Arc<VramBudget>,
+    ) -> Result<Self, String> {
+        let mut db = Self::new_with_budget(schema, config, vram_budget)?;
         let mut checkpoint_lsn = None;
 
         if let Some(pm) = persist.read_manifest()? {
             let mut entries = Vec::with_capacity(pm.segment_ids.len());
-            let mut vram_used = 0usize;
             for seg_id in &pm.segment_ids {
                 let seg = Arc::new(persist.load_segment(*seg_id)?);
                 let zm = SegmentZoneMap::from_segment(&seg);
                 let seg_bytes = seg.memory_breakdown().total_bytes;
-                let (tier, vram_bytes) = db.try_place_in_vram(&seg, seg_bytes, &mut vram_used)?;
+                let (tier, vram_bytes) = db.try_place_in_vram(&seg, seg_bytes, 0)?;
                 entries.push(Arc::new(SegmentEntry {
                     id: seg.id,
                     num_rows: seg.num_rows,
@@ -349,6 +524,73 @@ impl ImmutableDb {
         {
             false
         }
+    }
+
+    fn vram_upload_enabled(&self) -> bool {
+        if self.cuda_active() {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            if self.config.simulate_vram_in_tests {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn vram_priority(&self) -> VramPriority {
+        VramPriority::from_u8(self.vram_priority.load(Ordering::Acquire))
+    }
+
+    pub fn set_vram_priority(&self, priority: VramPriority) {
+        self.vram_priority.store(priority as u8, Ordering::Release);
+    }
+
+    pub fn vram_budget(&self) -> &Arc<VramBudget> {
+        &self.vram_budget
+    }
+
+    pub fn vram_used_bytes(&self) -> usize {
+        self.manifest
+            .load()
+            .segments
+            .iter()
+            .filter(|e| e.tier == ResidencyTier::Vram)
+            .map(|e| e.vram_bytes)
+            .sum()
+    }
+
+    pub fn vram_segment_count(&self) -> usize {
+        self.manifest
+            .load()
+            .segments
+            .iter()
+            .filter(|e| e.tier == ResidencyTier::Vram)
+            .count()
+    }
+
+    pub fn host_ram_segment_count(&self) -> usize {
+        self.manifest
+            .load()
+            .segments
+            .iter()
+            .filter(|e| e.tier == ResidencyTier::HostRam)
+            .count()
+    }
+
+    pub fn host_ram_bytes_eligible_for_vram(&self) -> usize {
+        self.manifest
+            .load()
+            .segments
+            .iter()
+            .filter(|e| e.tier == ResidencyTier::HostRam)
+            .filter_map(|e| e.segment.as_ref().map(|s| s.memory_breakdown().total_bytes))
+            .sum()
+    }
+
+    pub fn total_heat(&self) -> u64 {
+        self.manifest.load().segments.iter().map(|e| e.heat()).sum()
     }
 
     /// Lock-free snapshot of the current published `Manifest`.
@@ -684,23 +926,15 @@ impl ImmutableDb {
         };
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
 
-        // Upload new segments to VRAM (within budget) and pre-warm hot predicates BEFORE swap.
+        // Upload new segments to VRAM (within shared budget) and pre-warm hot predicates BEFORE swap.
         let t_up = Instant::now();
-        // Affected segments still occupy VRAM until the manifest is published.
-        let mut vram_used: usize = current
-            .segments
-            .iter()
-            .filter(|e| e.tier == ResidencyTier::Vram)
-            .map(|e| e.vram_bytes)
-            .sum();
-
         let mut new_entries = Vec::with_capacity(new_segments.len());
         let mut prewarmed_predicates = 0usize;
 
         for seg in new_segments {
             let zm = SegmentZoneMap::from_segment(&seg);
             let seg_bytes = seg.memory_breakdown().total_bytes;
-            let (tier, vram_bytes) = self.try_place_in_vram(&seg, seg_bytes, &mut vram_used)?;
+            let (tier, vram_bytes) = self.try_place_in_vram(&seg, seg_bytes, 0)?;
 
             // Pre-warm top-K predicates on the replacement segment before publishing!
             if !hot_predicates.is_empty() {
@@ -829,14 +1063,152 @@ impl ImmutableDb {
         Ok(path)
     }
 
+    /// Evict this table's coldest `Vram` segments back to `HostRam` until at least
+    /// `target_bytes` have been freed (pass `usize::MAX` to evict all VRAM segments).
+    /// Returns `(evicted_segments, freed_bytes)`.
+    pub fn evict_vram_bytes(&self, target_bytes: usize) -> (usize, usize) {
+        if target_bytes == 0 {
+            return (0, 0);
+        }
+        let _opt_guard = self.optimize_lock.lock().unwrap();
+        let current = self.manifest.load_full();
+
+        let mut vram_segs: Vec<&Arc<SegmentEntry>> = current
+            .segments
+            .iter()
+            .filter(|e| e.tier == ResidencyTier::Vram)
+            .collect();
+        if vram_segs.is_empty() {
+            return (0, 0);
+        }
+
+        // Evict coldest segments first (tie-break by segment ID descending).
+        vram_segs.sort_by_key(|e| (e.heat(), std::cmp::Reverse(e.id)));
+
+        let mut to_evict: HashSet<u64> = HashSet::new();
+        let mut freed_bytes = 0usize;
+        for entry in vram_segs {
+            to_evict.insert(entry.id);
+            freed_bytes = freed_bytes.saturating_add(entry.vram_bytes);
+            if freed_bytes >= target_bytes {
+                break;
+            }
+        }
+
+        if to_evict.is_empty() {
+            return (0, 0);
+        }
+
+        let next_segments: Vec<Arc<SegmentEntry>> = current
+            .segments
+            .iter()
+            .map(|e| {
+                if to_evict.contains(&e.id) {
+                    Arc::new(SegmentEntry {
+                        id: e.id,
+                        num_rows: e.num_rows,
+                        zone_map: e.zone_map.clone(),
+                        tier: ResidencyTier::HostRam,
+                        segment: e.segment.clone(),
+                        disk_path: e.disk_path.clone(),
+                        vram_bytes: 0,
+                        heat: Arc::clone(&e.heat),
+                    })
+                } else {
+                    Arc::clone(e)
+                }
+            })
+            .collect();
+
+        let next_version = current.version + 1;
+        self.manifest.store(Arc::new(Manifest {
+            version: next_version,
+            segments: next_segments,
+        }));
+
+        for seg_id in &to_evict {
+            self.reclaim_vram_only(*seg_id);
+        }
+
+        (to_evict.len(), freed_bytes)
+    }
+
+    /// Attempt to upload any `HostRam` segments of this table into `Vram` within
+    /// the shared `VramBudget` (hottest segments first). No-op for `Cold` tables.
+    /// Returns `(promoted_segments, uploaded_bytes)`.
+    pub fn promote_to_vram(&self) -> Result<(usize, usize), String> {
+        let _opt_guard = self.optimize_lock.lock().unwrap();
+        if self.vram_priority() == VramPriority::Cold || !self.vram_upload_enabled() {
+            return Ok((0, 0));
+        }
+
+        let current = self.manifest.load_full();
+        let mut candidates: Vec<Arc<SegmentEntry>> = current
+            .segments
+            .iter()
+            .filter(|e| e.tier == ResidencyTier::HostRam)
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Ok((0, 0));
+        }
+        candidates.sort_by_key(|e| (std::cmp::Reverse(e.heat()), e.id));
+
+        let mut promoted_map: HashMap<u64, usize> = HashMap::new();
+        let mut uploaded_bytes = 0usize;
+
+        for cand in candidates {
+            let seg = cand.load_host_segment()?;
+            let est_bytes = seg.memory_breakdown().total_bytes;
+            let (tier, vbytes) = self.try_place_in_vram(&seg, est_bytes, 0)?;
+            if tier == ResidencyTier::Vram {
+                promoted_map.insert(cand.id, vbytes);
+                uploaded_bytes = uploaded_bytes.saturating_add(vbytes);
+            }
+        }
+
+        if promoted_map.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let next_segments: Vec<Arc<SegmentEntry>> = current
+            .segments
+            .iter()
+            .map(|e| {
+                if let Some(&vbytes) = promoted_map.get(&e.id) {
+                    Arc::new(SegmentEntry {
+                        id: e.id,
+                        num_rows: e.num_rows,
+                        zone_map: e.zone_map.clone(),
+                        tier: ResidencyTier::Vram,
+                        segment: e.segment.clone(),
+                        disk_path: e.disk_path.clone(),
+                        vram_bytes: vbytes,
+                        heat: Arc::clone(&e.heat),
+                    })
+                } else {
+                    Arc::clone(e)
+                }
+            })
+            .collect();
+
+        let next_version = current.version + 1;
+        self.manifest.store(Arc::new(Manifest {
+            version: next_version,
+            segments: next_segments,
+        }));
+
+        Ok((promoted_map.len(), uploaded_bytes))
+    }
+
     /// Heat-based promotion pass (ADR-0008):
     /// Promotes `HostRam` segments whose `heat >= promotion_heat_threshold` into `Vram`,
     /// evicting the coldest `Vram` segments back to `HostRam` if needed to stay within
-    /// `vram_budget_bytes`.
+    /// the shared `VramBudget`.
     pub fn promote_hot_segments(&self) -> Result<PromotionReport, String> {
         let _opt_guard = self.optimize_lock.lock().unwrap();
         let current = self.manifest.load_full();
-        if !self.cuda_active() {
+        if self.vram_priority() == VramPriority::Cold || !self.vram_upload_enabled() {
             return Ok(PromotionReport {
                 manifest_version: current.version,
                 ..Default::default()
@@ -864,26 +1236,22 @@ impl ImmutableDb {
             .iter()
             .map(|e| (e.id, (e.tier, e.vram_bytes)))
             .collect();
-        let mut vram_used: usize = current
-            .segments
-            .iter()
-            .filter(|e| e.tier == ResidencyTier::Vram)
-            .map(|e| e.vram_bytes)
-            .sum();
 
         let mut promoted = 0usize;
-        let mut evicted = Vec::new();
+        let mut evicted: Vec<(u64, usize)> = Vec::new();
+        let mut planned_release = 0usize;
+        let budget_limit = self.vram_budget.limit();
 
         for cand in candidates {
             let seg = cand.load_host_segment()?;
             let needed = seg.memory_breakdown().total_bytes;
-            if needed > self.config.vram_budget_bytes {
+            if needed > budget_limit {
                 continue;
             }
 
             // Plan evictions of colder segments for this candidate.
             let first_eviction = evicted.len();
-            while vram_used + needed > self.config.vram_budget_bytes {
+            while self.vram_budget.used() + needed > budget_limit.saturating_add(planned_release) {
                 let victim = current
                     .segments
                     .iter()
@@ -901,13 +1269,13 @@ impl ImmutableDb {
                 };
                 let vid = v.id;
                 let vbytes = tier_map.get(&vid).map(|(_, b)| *b).unwrap_or(0);
-                vram_used = vram_used.saturating_sub(vbytes);
+                planned_release = planned_release.saturating_add(vbytes);
                 tier_map.insert(vid, (ResidencyTier::HostRam, 0));
                 evicted.push((vid, vbytes));
             }
 
-            if vram_used + needed <= self.config.vram_budget_bytes {
-                let (tier, vbytes) = self.try_place_in_vram(&seg, needed, &mut vram_used)?;
+            if self.vram_budget.used() + needed <= budget_limit.saturating_add(planned_release) {
+                let (tier, vbytes) = self.try_place_in_vram(&seg, needed, planned_release)?;
                 if tier == ResidencyTier::Vram {
                     tier_map.insert(cand.id, (ResidencyTier::Vram, vbytes));
                     promoted += 1;
@@ -918,7 +1286,7 @@ impl ImmutableDb {
             // Preserve current residents when this candidate could not be uploaded.
             for (id, bytes) in evicted.drain(first_eviction..) {
                 tier_map.insert(id, (ResidencyTier::Vram, bytes));
-                vram_used += bytes;
+                planned_release = planned_release.saturating_sub(bytes);
             }
         }
 
@@ -1042,27 +1410,63 @@ impl ImmutableDb {
         &self,
         seg: &Arc<Segment>,
         est_bytes: usize,
-        vram_used: &mut usize,
+        pending_release_bytes: usize,
     ) -> Result<(ResidencyTier, usize), String> {
+        if self.vram_priority() == VramPriority::Cold {
+            return Ok((ResidencyTier::HostRam, 0));
+        }
+
         #[cfg(feature = "cuda")]
         {
             if let Some(cuda_lock) = &self.cuda {
-                if est_bytes <= self.config.vram_budget_bytes.saturating_sub(*vram_used) {
+                if self
+                    .vram_budget
+                    .try_reserve_with_credit(est_bytes, pending_release_bytes)
+                {
                     let cuda = cuda_lock.lock().unwrap();
-                    let resident = cuda.load_segment_if_fits(seg, est_bytes)?;
-                    if let Some(resident) = resident {
-                        let actual_vram = resident.vram_bytes;
-                        self.cuda_residents
-                            .lock()
-                            .unwrap()
-                            .insert(seg.id, Arc::new(resident));
-                        *vram_used += actual_vram;
-                        return Ok((ResidencyTier::Vram, actual_vram));
+                    match cuda.load_segment_if_fits(seg, est_bytes) {
+                        Ok(Some(resident)) => {
+                            let actual_vram = resident.vram_bytes;
+                            self.vram_budget
+                                .adjust_reservation(est_bytes, actual_vram);
+                            self.cuda_residents
+                                .lock()
+                                .unwrap()
+                                .insert(seg.id, Arc::new(resident));
+                            self.vram_allocations
+                                .lock()
+                                .unwrap()
+                                .insert(seg.id, actual_vram);
+                            return Ok((ResidencyTier::Vram, actual_vram));
+                        }
+                        Ok(None) => {
+                            self.vram_budget.release(est_bytes);
+                        }
+                        Err(e) => {
+                            self.vram_budget.release(est_bytes);
+                            return Err(e);
+                        }
                     }
                 }
             }
         }
-        let _ = (seg, est_bytes, vram_used);
+
+        #[cfg(all(test, not(feature = "cuda")))]
+        {
+            if self.config.simulate_vram_in_tests
+                && self
+                    .vram_budget
+                    .try_reserve_with_credit(est_bytes, pending_release_bytes)
+            {
+                self.vram_allocations
+                    .lock()
+                    .unwrap()
+                    .insert(seg.id, est_bytes);
+                return Ok((ResidencyTier::Vram, est_bytes));
+            }
+        }
+
+        let _ = (seg, est_bytes, pending_release_bytes);
         Ok((ResidencyTier::HostRam, 0))
     }
 
@@ -1131,6 +1535,9 @@ impl ImmutableDb {
     }
 
     fn reclaim_vram_only(&self, segment_id: u64) {
+        if let Some(bytes) = self.vram_allocations.lock().unwrap().remove(&segment_id) {
+            self.vram_budget.release(bytes);
+        }
         #[cfg(feature = "cuda")]
         {
             self.cuda_residents.lock().unwrap().remove(&segment_id);
@@ -1138,7 +1545,6 @@ impl ImmutableDb {
                 cuda_lock.lock().unwrap().evict_segment_cache(segment_id);
             }
         }
-        let _ = segment_id;
     }
 
     // ========================================================================

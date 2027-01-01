@@ -1,4 +1,5 @@
 use crate::backend::AggPlanItem;
+use crate::engine::VramPriority;
 use crate::expr::{AggKind, AggValue, ArithOp, Expr, ExprShape};
 use crate::query::{CompareOp, Filter, Predicate};
 use crate::storage::{ColumnSpec, ColumnType, Row, ScalarValue, TableSchema};
@@ -905,6 +906,12 @@ pub enum CatalogStatement {
         if_exists: bool,
     },
     ShowTables,
+    ShowVram,
+    RebalanceVram,
+    SetTableVramPriority {
+        table: String,
+        priority: VramPriority,
+    },
     DescribeTable {
         name: String,
     },
@@ -948,9 +955,20 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
         });
     }
 
-    // SHOW TABLES
+    // SHOW TABLES / SHOW VRAM
     if upper == "SHOW TABLES" {
         return Ok(CatalogStatement::ShowTables);
+    }
+    if upper == "SHOW VRAM" {
+        return Ok(CatalogStatement::ShowVram);
+    }
+    if upper == "REBALANCE VRAM" {
+        return Ok(CatalogStatement::RebalanceVram);
+    }
+
+    // ALTER TABLE <table> SET VRAM PRIORITY [=] <HOT|NORMAL|COLD>
+    if upper.starts_with("ALTER TABLE ") {
+        return parse_alter_table_vram(trimmed);
     }
 
     // DESCRIBE <table> / DESC <table>
@@ -1195,6 +1213,55 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
         }
         other => Err(format!("unsupported SQL statement: {other}")),
     }
+}
+
+/// Parse `ALTER TABLE <table> SET VRAM PRIORITY [=] HOT | NORMAL | COLD`.
+fn parse_alter_table_vram(trimmed: &str) -> Result<CatalogStatement, String> {
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 6
+        || !tokens[0].eq_ignore_ascii_case("ALTER")
+        || !tokens[1].eq_ignore_ascii_case("TABLE")
+    {
+        return Err(
+            "expected: ALTER TABLE <table> SET VRAM PRIORITY HOT | NORMAL | COLD".into(),
+        );
+    }
+    let table = tokens[2].trim_matches('"').trim_matches('`').to_string();
+    if table.is_empty() {
+        return Err("expected table name after ALTER TABLE".into());
+    }
+    if !tokens[3].eq_ignore_ascii_case("SET") || !tokens[4].eq_ignore_ascii_case("VRAM") {
+        return Err(
+            "unsupported ALTER TABLE clause (expected: SET VRAM PRIORITY HOT | NORMAL | COLD)"
+                .into(),
+        );
+    }
+
+    // Accept either `SET VRAM PRIORITY HOT`, `SET VRAM PRIORITY = HOT`, or `SET VRAM PRIORITY=HOT`
+    let priority_token = if tokens[5].eq_ignore_ascii_case("PRIORITY") {
+        match tokens.get(6).copied() {
+            Some("=") => tokens.get(7).copied(),
+            Some(v) => Some(v.trim_start_matches('=')),
+            None => None,
+        }
+    } else if let Some(rest) = tokens[5]
+        .to_ascii_uppercase()
+        .strip_prefix("PRIORITY=")
+        .map(|s| s.to_string())
+    {
+        let priority: VramPriority = rest.parse()?;
+        return Ok(CatalogStatement::SetTableVramPriority { table, priority });
+    } else {
+        return Err(
+            "expected: ALTER TABLE <table> SET VRAM PRIORITY HOT | NORMAL | COLD".into(),
+        );
+    };
+
+    let raw_priority = priority_token.ok_or_else(|| {
+        "expected VRAM priority (HOT, NORMAL, or COLD) after PRIORITY".to_string()
+    })?;
+    let priority: VramPriority = raw_priority.parse()?;
+    Ok(CatalogStatement::SetTableVramPriority { table, priority })
 }
 
 fn map_sql_data_type(dt: &DataType) -> Result<ColumnType, String> {

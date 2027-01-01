@@ -2,7 +2,7 @@
 
 Experimental GPU-native analytical query engine built around **immutable data segments**, Bit-Sliced Indexes (BSIs), and predicate bitmap caching.
 
-See [DESIGN.md](DESIGN.md) for the architecture overview and Architecture Decision Records ([docs/adr/](docs/adr/)).
+See [DESIGN.md](DESIGN.md) for the architecture overview, [SQL.md](SQL.md) for the full SQL reference, and Architecture Decision Records ([docs/adr/](docs/adr/)).
 
 ## Prerequisites
 
@@ -175,13 +175,17 @@ EXECUTE weighted(100, 30);
 
 #### Generating TPC-H CSVs for SQL Benchmarking
 
-Use [scripts/gen_tpch_csv.py](scripts/gen_tpch_csv.py) to generate official TPC-H CSVs (`lineitem.csv`, plus optional `--all-tables` for `orders.csv` & `customer.csv`) and an auto-generated `tpch_load_and_bench.sql` script:
+Use [scripts/gen_tpch_csv.py](scripts/gen_tpch_csv.py) to generate official TPC-H CSVs (`lineitem.csv`, plus optional `--all-tables` for `orders.csv` & `customer.csv`) and auto-generated `tpch_load.sql` & `tpch_query.sql` scripts:
 
 ```bash
-# Generate TPC-H SF=1 (~6M rows) or SF=10 (~60M rows) CSVs + SQL script:
+# Generate TPC-H SF=1 (~6M rows) or SF=10 (~60M rows) CSVs + SQL scripts:
 uv run --with duckdb python3 scripts/gen_tpch_csv.py --sf 1 --out-dir ./tpch_sf1
 
-# Load via CREATE TABLE + COPY + OPTIMIZE and run TPC-H Q6 & Q1 SQL:
+# 1. Load via CREATE TABLE + COPY + OPTIMIZE:
 cargo run --release --features cuda --bin immutabledb-sql -- \
-  --data-dir ./tpch_db -f ./tpch_sf1/tpch_load_and_bench.sql
+  --data-dir ./tpch_db -f ./tpch_sf1/tpch_load.sql
+
+# 2. Run TPC-H Q6 & Q1 SQL benchmarks:
+cargo run --release --features cuda --bin immutabledb-sql -- \
+  --data-dir ./tpch_db --iters 20 -f ./tpch_sf1/tpch_query.sql
 ```

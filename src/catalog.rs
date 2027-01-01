@@ -1,5 +1,5 @@
 use crate::backend::Strategy;
-use crate::engine::{EngineConfig, ImmutableDb, OptimizeReport, SqlResponse};
+use crate::engine::{EngineConfig, ImmutableDb, OptimizeReport, SqlResponse, VramBudget, VramPriority};
 use crate::persist::{
     read_json_optional, write_json_atomic, PersistedCatalog, PersistedTableMeta, StagingWal,
     TablePersistence, DEFAULT_WAL_SEGMENT_BYTES,
@@ -56,6 +56,29 @@ pub enum CatalogResponse {
         kernels_compiled: usize,
         compile_ms: f64,
     },
+    SetVramPriority {
+        table: String,
+        priority: VramPriority,
+        rebalance: VramRebalanceReport,
+    },
+    VramStatus(VramStatus),
+    RebalancedVram(VramRebalanceReport),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VramRebalanceReport {
+    pub demoted_segments: usize,
+    pub demoted_bytes: usize,
+    pub promoted_segments: usize,
+    pub promoted_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct VramStatus {
+    pub budget_bytes: usize,
+    pub used_bytes: usize,
+    pub available_bytes: usize,
+    pub tables: Vec<TableSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,15 +86,20 @@ pub struct TableSummary {
     pub name: String,
     pub rows: usize,
     pub segments: usize,
+    pub vram_segments: usize,
+    pub vram_bytes: usize,
+    pub vram_priority: VramPriority,
     pub pending_mutations: usize,
     pub manifest_version: u64,
 }
 
 /// Multi-table SQL catalog owning named `ImmutableDb` instances with zero
 /// hardcoded schemas or datasets. Supports both pure in-memory mode (`Catalog::new`)
-/// and durable `--data-dir` mode (`Catalog::open`, ADR-0011).
+/// and durable `--data-dir` mode (`Catalog::open`, ADR-0011), with a shared
+/// catalog-wide VRAM budget and table priority manager.
 pub struct Catalog {
     default_config: EngineConfig,
+    vram_budget: Arc<VramBudget>,
     data_dir: Option<PathBuf>,
     wal: Option<Arc<StagingWal>>,
     next_partition_id: u16,
@@ -82,8 +110,10 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(default_config: EngineConfig) -> Self {
+        let vram_budget = Arc::new(VramBudget::new(default_config.vram_budget_bytes));
         Self {
             default_config,
+            vram_budget,
             data_dir: None,
             wal: None,
             next_partition_id: 1,
@@ -94,7 +124,8 @@ impl Catalog {
     }
 
     /// Open (or initialize) a durable `Catalog` in `data_dir` (ADR-0011):
-    /// reloads `catalog.json`, compiled `.seg` files, and replays un-optimized `pwal` records.
+    /// reloads `catalog.json`, compiled `.seg` files (ordered `Hot` -> `Normal` -> `Cold`),
+    /// and replays un-optimized `pwal` records.
     pub fn open(data_dir: PathBuf, default_config: EngineConfig) -> Result<Self, String> {
         fs::create_dir_all(&data_dir)
             .map_err(|e| format!("failed to create data_dir {:?}: {e}", data_dir))?;
@@ -103,9 +134,11 @@ impl Catalog {
             DEFAULT_WAL_SEGMENT_BYTES,
         )?);
         let catalog_path = data_dir.join("catalog.json");
+        let vram_budget = Arc::new(VramBudget::new(default_config.vram_budget_bytes));
 
         let mut cat = Self {
             default_config: default_config.clone(),
+            vram_budget: Arc::clone(&vram_budget),
             data_dir: Some(data_dir.clone()),
             wal: Some(Arc::clone(&wal)),
             next_partition_id: 1,
@@ -114,8 +147,15 @@ impl Catalog {
             prepared: Mutex::new(BTreeMap::new()),
         };
 
-        if let Some(pc) = read_json_optional::<PersistedCatalog>(&catalog_path)? {
+        if let Some(mut pc) = read_json_optional::<PersistedCatalog>(&catalog_path)? {
             cat.next_partition_id = pc.next_partition_id.max(1);
+            // Load Hot tables first so they claim shared VRAM ahead of Normal tables;
+            // Cold tables skip VRAM entirely.
+            pc.tables.sort_by(|a, b| {
+                b.vram_priority
+                    .cmp(&a.vram_priority)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
             for meta in pc.tables {
                 let key = meta.name.to_ascii_lowercase();
                 let persist = TablePersistence::new(
@@ -124,10 +164,13 @@ impl Catalog {
                     WalPartitionId(meta.partition_id),
                     Arc::clone(&wal),
                 )?;
-                let db = ImmutableDb::open_persistent(
+                let mut table_cfg = default_config.clone();
+                table_cfg.vram_priority = meta.vram_priority;
+                let db = ImmutableDb::open_persistent_with_budget(
                     meta.schema,
-                    default_config.clone(),
+                    table_cfg,
                     persist,
+                    Arc::clone(&vram_budget),
                 )?;
                 cat.partition_ids.insert(key.clone(), meta.partition_id);
                 cat.tables.insert(key, db);
@@ -141,6 +184,19 @@ impl Catalog {
         self.data_dir.as_deref()
     }
 
+    pub fn vram_budget(&self) -> &Arc<VramBudget> {
+        &self.vram_budget
+    }
+
+    pub fn vram_status(&self) -> VramStatus {
+        VramStatus {
+            budget_bytes: self.vram_budget.limit(),
+            used_bytes: self.vram_budget.used(),
+            available_bytes: self.vram_budget.available(),
+            tables: self.table_summaries(),
+        }
+    }
+
     pub fn table_summaries(&self) -> Vec<TableSummary> {
         self.tables
             .iter()
@@ -150,6 +206,9 @@ impl Catalog {
                     name: name.clone(),
                     rows: m.total_rows(),
                     segments: m.segments.len(),
+                    vram_segments: db.vram_segment_count(),
+                    vram_bytes: db.vram_used_bytes(),
+                    vram_priority: db.vram_priority(),
                     pending_mutations: db.pending_mutations(),
                     manifest_version: m.version,
                 }
@@ -180,16 +239,149 @@ impl Catalog {
             self.next_partition_id = self.next_partition_id.saturating_add(1);
             let persist =
                 TablePersistence::new(dir, &key, WalPartitionId(pid), Arc::clone(wal))?;
-            let db = ImmutableDb::open_persistent(schema, self.default_config.clone(), persist)?;
+            let db = ImmutableDb::open_persistent_with_budget(
+                schema,
+                self.default_config.clone(),
+                persist,
+                Arc::clone(&self.vram_budget),
+            )?;
             self.partition_ids.insert(key.clone(), pid);
             db
         } else {
-            ImmutableDb::new(schema, self.default_config.clone())?
+            ImmutableDb::new_with_budget(
+                schema,
+                self.default_config.clone(),
+                Arc::clone(&self.vram_budget),
+            )?
         };
 
         self.tables.insert(key, db);
         self.persist_catalog_json()?;
         Ok(())
+    }
+
+    /// Update a table's VRAM priority, persist `catalog.json`, and rebalance VRAM
+    /// across tables immediately.
+    pub fn set_table_vram_priority(
+        &mut self,
+        name: &str,
+        priority: VramPriority,
+    ) -> Result<VramRebalanceReport, String> {
+        {
+            let db = self.get_table(name)?;
+            db.set_vram_priority(priority);
+        }
+        self.persist_catalog_json()?;
+        self.rebalance_vram()
+    }
+
+    /// Rebalance VRAM residency across all tables according to `VramPriority`:
+    /// 1. Demote all `Cold` tables out of VRAM.
+    /// 2. Promote `Hot` tables into VRAM, evicting `Normal` tables (coldest first) if needed.
+    /// 3. Promote `Normal` tables into any remaining spare VRAM budget.
+    pub fn rebalance_vram(&self) -> Result<VramRebalanceReport, String> {
+        let mut report = VramRebalanceReport::default();
+
+        // 1. Demote all Cold tables immediately.
+        for db in self.tables.values() {
+            if db.vram_priority() == VramPriority::Cold && db.vram_used_bytes() > 0 {
+                let (segs, bytes) = db.evict_vram_bytes(usize::MAX);
+                report.demoted_segments += segs;
+                report.demoted_bytes += bytes;
+            }
+        }
+
+        // 2. Promote Hot tables, evicting Normal tables if VRAM is tight.
+        let hot_tables: Vec<&String> = self
+            .tables
+            .iter()
+            .filter(|(_, db)| db.vram_priority() == VramPriority::Hot)
+            .map(|(name, _)| name)
+            .collect();
+
+        for hot_name in hot_tables {
+            let hot_db = &self.tables[hot_name];
+            let (p_segs, p_bytes) = hot_db.promote_to_vram()?;
+            report.promoted_segments += p_segs;
+            report.promoted_bytes += p_bytes;
+
+            while hot_db.host_ram_bytes_eligible_for_vram() > 0 {
+                let eligible = hot_db.host_ram_bytes_eligible_for_vram();
+                let needed = eligible.saturating_sub(self.vram_budget.available());
+                if needed == 0 {
+                    let (p2, b2) = hot_db.promote_to_vram()?;
+                    report.promoted_segments += p2;
+                    report.promoted_bytes += b2;
+                    if p2 == 0 {
+                        break;
+                    }
+                    continue;
+                }
+
+                // Collect Normal tables holding VRAM, ordered coldest first.
+                let mut normal_victims: Vec<(&String, u64)> = self
+                    .tables
+                    .iter()
+                    .filter(|(_, db)| {
+                        db.vram_priority() == VramPriority::Normal && db.vram_used_bytes() > 0
+                    })
+                    .map(|(name, db)| (name, db.total_heat()))
+                    .collect();
+                normal_victims.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+
+                if normal_victims.is_empty() {
+                    break;
+                }
+
+                let mut freed_this_round = 0usize;
+                for (victim_name, _) in normal_victims {
+                    let remaining = needed.saturating_sub(freed_this_round);
+                    if remaining == 0 {
+                        break;
+                    }
+                    let (ev_segs, ev_bytes) = self.tables[victim_name].evict_vram_bytes(remaining);
+                    report.demoted_segments += ev_segs;
+                    report.demoted_bytes += ev_bytes;
+                    freed_this_round += ev_bytes;
+                }
+
+                if freed_this_round == 0 {
+                    break;
+                }
+
+                let (p2, b2) = hot_db.promote_to_vram()?;
+                report.promoted_segments += p2;
+                report.promoted_bytes += b2;
+                if p2 == 0 {
+                    break;
+                }
+            }
+        }
+
+        // 3. Fill any remaining spare VRAM budget with Normal tables (hottest first).
+        if self.vram_budget.available() > 0 {
+            let mut normal_tables: Vec<(&String, u64)> = self
+                .tables
+                .iter()
+                .filter(|(_, db)| {
+                    db.vram_priority() == VramPriority::Normal
+                        && db.host_ram_segment_count() > 0
+                })
+                .map(|(name, db)| (name, db.total_heat()))
+                .collect();
+            normal_tables.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+            for (name, _) in normal_tables {
+                if self.vram_budget.available() == 0 {
+                    break;
+                }
+                let (p_segs, p_bytes) = self.tables[name].promote_to_vram()?;
+                report.promoted_segments += p_segs;
+                report.promoted_bytes += p_bytes;
+            }
+        }
+
+        Ok(report)
     }
 
     fn persist_catalog_json(&self) -> Result<(), String> {
@@ -202,6 +394,7 @@ impl Catalog {
             .map(|(name, db)| PersistedTableMeta {
                 name: name.clone(),
                 partition_id: *self.partition_ids.get(name).unwrap_or(&0),
+                vram_priority: db.vram_priority(),
                 schema: db.schema().clone(),
             })
             .collect();
@@ -245,9 +438,23 @@ impl Catalog {
                     let _ = fs::remove_dir_all(dir.join("tables").join(&key));
                     self.persist_catalog_json()?;
                 }
+                let _ = self.rebalance_vram();
                 Ok(CatalogResponse::DroppedTable { name })
             }
             CatalogStatement::ShowTables => Ok(CatalogResponse::Tables(self.table_summaries())),
+            CatalogStatement::ShowVram => Ok(CatalogResponse::VramStatus(self.vram_status())),
+            CatalogStatement::RebalanceVram => {
+                let report = self.rebalance_vram()?;
+                Ok(CatalogResponse::RebalancedVram(report))
+            }
+            CatalogStatement::SetTableVramPriority { table, priority } => {
+                let rebalance = self.set_table_vram_priority(&table, priority)?;
+                Ok(CatalogResponse::SetVramPriority {
+                    table,
+                    priority,
+                    rebalance,
+                })
+            }
             CatalogStatement::DescribeTable { name } => {
                 let db = self.get_table(&name)?;
                 Ok(CatalogResponse::Schema {
@@ -272,8 +479,13 @@ impl Catalog {
             }
             CatalogStatement::Optimize { table } => {
                 let table_name = self.resolve_table_name(table.as_deref())?;
-                let db = self.get_table(&table_name)?;
-                let report = db.optimize()?;
+                let report = {
+                    let db = self.get_table(&table_name)?;
+                    db.optimize()?
+                };
+                // Rebalance so Hot tables can evict Normal tables if newly compiled segments
+                // couldn't fit during optimize, and Normal tables can claim freed budget.
+                let _ = self.rebalance_vram();
                 Ok(CatalogResponse::Optimized {
                     table: table_name,
                     report,
@@ -782,6 +994,232 @@ mod tests {
                 panic!("expected query");
             };
             assert_eq!(final_q.rows[0], vec![AggValue::Int(3), AggValue::Int(1200)]);
+        }
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn vram_priority_manager_enforces_shared_budget_eviction_cold_and_drop() {
+        // First measure the exact size of a single 10-row segment so we can set a tight budget
+        // that fits 1 table's segment but not 2.
+        let probe_cfg = EngineConfig {
+            target_segment_rows: 100,
+            vram_budget_bytes: 10 * 1024 * 1024,
+            enable_cuda: false,
+            simulate_vram_in_tests: true,
+            ..Default::default()
+        };
+        let mut probe = Catalog::new(probe_cfg);
+        probe
+            .execute_sql(
+                "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+                Strategy::BsiWithCache,
+            )
+            .unwrap();
+        for i in 1..=10 {
+            probe
+                .execute_sql(
+                    &format!("INSERT INTO t VALUES ({i}, {})", i * 10),
+                    Strategy::BsiWithCache,
+                )
+                .unwrap();
+        }
+        probe
+            .execute_sql("OPTIMIZE t", Strategy::BsiWithCache)
+            .unwrap();
+        let one_seg_bytes = probe.table("t").unwrap().vram_used_bytes();
+        assert!(one_seg_bytes > 0);
+
+        // Budget fits 1 segment + small slack, but strictly less than 2 segments.
+        let budget = one_seg_bytes + (one_seg_bytes / 2);
+        let cfg = EngineConfig {
+            target_segment_rows: 100,
+            vram_budget_bytes: budget,
+            enable_cuda: false,
+            simulate_vram_in_tests: true,
+            ..Default::default()
+        };
+        let mut cat = Catalog::new(cfg);
+        for tbl in ["alpha", "beta"] {
+            cat.execute_sql(
+                &format!("CREATE TABLE {tbl} (id INT PRIMARY KEY, v INT)"),
+                Strategy::BsiWithCache,
+            )
+            .unwrap();
+            for i in 1..=10 {
+                cat.execute_sql(
+                    &format!("INSERT INTO {tbl} VALUES ({i}, {})", i * 10),
+                    Strategy::BsiWithCache,
+                )
+                .unwrap();
+            }
+            cat.execute_sql(&format!("OPTIMIZE {tbl}"), Strategy::BsiWithCache)
+                .unwrap();
+        }
+
+        // alpha claimed the shared budget; beta stayed in HostRam.
+        assert_eq!(cat.table("alpha").unwrap().vram_segment_count(), 1);
+        assert_eq!(cat.table("beta").unwrap().vram_segment_count(), 0);
+        assert_eq!(cat.vram_budget().used(), one_seg_bytes);
+
+        // Promoting beta to HOT evicts Normal table alpha and moves beta into VRAM.
+        let CatalogResponse::SetVramPriority {
+            table,
+            priority,
+            rebalance,
+        } = cat
+            .execute_sql(
+                "ALTER TABLE beta SET VRAM PRIORITY HOT",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected SetVramPriority");
+        };
+        assert_eq!(table, "beta");
+        assert_eq!(priority, VramPriority::Hot);
+        assert_eq!(rebalance.demoted_segments, 1);
+        assert_eq!(rebalance.promoted_segments, 1);
+        assert_eq!(cat.table("alpha").unwrap().vram_segment_count(), 0);
+        assert_eq!(cat.table("beta").unwrap().vram_segment_count(), 1);
+        assert_eq!(cat.vram_budget().used(), one_seg_bytes);
+
+        // SHOW VRAM reflects the shared budget and table priorities.
+        let CatalogResponse::VramStatus(status) = cat
+            .execute_sql("SHOW VRAM", Strategy::BsiWithCache)
+            .unwrap()
+        else {
+            panic!("expected VramStatus");
+        };
+        assert_eq!(status.budget_bytes, budget);
+        assert_eq!(status.used_bytes, one_seg_bytes);
+        assert_eq!(status.available_bytes, budget - one_seg_bytes);
+
+        // Demoting beta to COLD immediately evicts beta and lets Normal table alpha reclaim VRAM.
+        cat.execute_sql(
+            "ALTER TABLE beta SET VRAM PRIORITY = COLD",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        assert_eq!(cat.table("beta").unwrap().vram_segment_count(), 0);
+        assert_eq!(cat.table("alpha").unwrap().vram_segment_count(), 1);
+
+        // COLD table stays out of VRAM even after new writes + OPTIMIZE + REBALANCE VRAM.
+        cat.execute_sql("INSERT INTO beta VALUES (11, 110)", Strategy::BsiWithCache)
+            .unwrap();
+        cat.execute_sql("OPTIMIZE beta", Strategy::BsiWithCache)
+            .unwrap();
+        cat.execute_sql("REBALANCE VRAM", Strategy::BsiWithCache)
+            .unwrap();
+        assert_eq!(cat.table("beta").unwrap().vram_segment_count(), 0);
+
+        // DROP TABLE releases alpha's VRAM back to the shared budget.
+        cat.execute_sql("DROP TABLE alpha", Strategy::BsiWithCache)
+            .unwrap();
+        assert_eq!(cat.vram_budget().used(), 0);
+    }
+
+    #[test]
+    fn durable_catalog_open_loads_hot_tables_into_vram_before_normal_tables() {
+        let data_dir =
+            std::env::temp_dir().join(format!("immutabledb_vram_prio_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data_dir);
+
+        // Measure 1-segment size first.
+        let one_seg_bytes = {
+            let mut probe = Catalog::new(EngineConfig {
+                target_segment_rows: 100,
+                vram_budget_bytes: 10 * 1024 * 1024,
+                enable_cuda: false,
+                simulate_vram_in_tests: true,
+                ..Default::default()
+            });
+            probe
+                .execute_sql(
+                    "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+                    Strategy::BsiWithCache,
+                )
+                .unwrap();
+            for i in 1..=10 {
+                probe
+                    .execute_sql(
+                        &format!("INSERT INTO t VALUES ({i}, {i})"),
+                        Strategy::BsiWithCache,
+                    )
+                    .unwrap();
+            }
+            probe
+                .execute_sql("OPTIMIZE t", Strategy::BsiWithCache)
+                .unwrap();
+            probe.table("t").unwrap().vram_used_bytes()
+        };
+
+        let budget = one_seg_bytes + (one_seg_bytes / 2);
+        let cfg = EngineConfig {
+            target_segment_rows: 100,
+            vram_budget_bytes: budget,
+            enable_cuda: false,
+            simulate_vram_in_tests: true,
+            ..Default::default()
+        };
+
+        // Session 1: Create alpha (Normal, alphabetically first) and zeta (Hot, alphabetically last).
+        {
+            let mut cat = Catalog::open(data_dir.clone(), cfg.clone()).unwrap();
+            for tbl in ["alpha", "zeta"] {
+                cat.execute_sql(
+                    &format!("CREATE TABLE {tbl} (id INT PRIMARY KEY, v INT)"),
+                    Strategy::BsiWithCache,
+                )
+                .unwrap();
+                for i in 1..=10 {
+                    cat.execute_sql(
+                        &format!("INSERT INTO {tbl} VALUES ({i}, {i})"),
+                        Strategy::BsiWithCache,
+                    )
+                    .unwrap();
+                }
+                cat.execute_sql(&format!("OPTIMIZE {tbl}"), Strategy::BsiWithCache)
+                    .unwrap();
+            }
+            cat.execute_sql(
+                "ALTER TABLE zeta SET VRAM PRIORITY HOT",
+                Strategy::BsiWithCache,
+            )
+            .unwrap();
+        }
+
+        // Session 2: Restart — zeta (Hot) must claim VRAM ahead of alpha (Normal).
+        {
+            let mut cat = Catalog::open(data_dir.clone(), cfg).unwrap();
+            assert_eq!(
+                cat.table("zeta").unwrap().vram_priority(),
+                VramPriority::Hot
+            );
+            assert_eq!(
+                cat.table("alpha").unwrap().vram_priority(),
+                VramPriority::Normal
+            );
+            assert_eq!(cat.table("zeta").unwrap().vram_segment_count(), 1);
+            assert_eq!(cat.table("alpha").unwrap().vram_segment_count(), 0);
+            assert_eq!(cat.vram_budget().used(), one_seg_bytes);
+
+            // Queries on both tables still return exact results.
+            let CatalogResponse::Query(q1) = cat
+                .execute_sql("SELECT SUM(v) FROM zeta", Strategy::BsiWithCache)
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            let CatalogResponse::Query(q2) = cat
+                .execute_sql("SELECT SUM(v) FROM alpha", Strategy::BsiWithCache)
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(q1.rows[0][0], AggValue::Int(55));
+            assert_eq!(q2.rows[0][0], AggValue::Int(55));
         }
 
         let _ = fs::remove_dir_all(&data_dir);

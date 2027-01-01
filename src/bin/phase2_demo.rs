@@ -65,6 +65,7 @@ fn main() -> Result<(), String> {
         enable_cuda: !args.cpu_only,
         cuda_device: 0,
         cold_dir: None,
+        ..EngineConfig::default()
     };
 
     let db = ImmutableDb::new(customers_schema(), config)?;

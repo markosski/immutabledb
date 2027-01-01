@@ -51,6 +51,18 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+fn format_bytes(bytes: usize) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.2} MiB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize) {
     let t_cold = std::time::Instant::now();
     match catalog.execute_sql(sql, Strategy::BsiWithCache) {
@@ -69,16 +81,18 @@ fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize) {
                 println!("(no tables — use CREATE TABLE ...)\n");
             } else {
                 println!(
-                    " {:<20} | {:>12} | {:>8} | {:>10} | {:>8}",
-                    "table", "rows", "segments", "pending", "manifest"
+                    " {:<20} | {:>12} | {:>10} | {:<8} | {:>11} | {:>10} | {:>8}",
+                    "table", "rows", "vram/segs", "priority", "vram", "pending", "manifest"
                 );
-                println!("----------------------+--------------+----------+------------+----------");
+                println!("----------------------+--------------+------------+----------+-------------+------------+----------");
                 for t in list {
                     println!(
-                        " {:<20} | {:>12} | {:>8} | {:>10} | {:>8}",
+                        " {:<20} | {:>12} | {:>10} | {:<8} | {:>11} | {:>10} | {:>8}",
                         t.name,
                         t.rows,
-                        t.segments,
+                        format!("{}/{}", t.vram_segments, t.segments),
+                        t.vram_priority,
+                        format_bytes(t.vram_bytes),
                         t.pending_mutations,
                         format!("v{}", t.manifest_version)
                     );
@@ -195,6 +209,55 @@ fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize) {
                 "Prepared '{name}' on '{table}' | {tier} | kernels_compiled={kernels_compiled} | prepare={compile_ms:.3} ms\n"
             );
         }
+        Ok(CatalogResponse::SetVramPriority {
+            table,
+            priority,
+            rebalance,
+        }) => {
+            println!(
+                "Set VRAM priority of '{table}' -> {priority} (promoted={} segs / {}, demoted={} segs / {})\n",
+                rebalance.promoted_segments,
+                format_bytes(rebalance.promoted_bytes),
+                rebalance.demoted_segments,
+                format_bytes(rebalance.demoted_bytes)
+            );
+        }
+        Ok(CatalogResponse::VramStatus(status)) => {
+            println!(
+                "Catalog VRAM: used={} / budget={} (available={})",
+                format_bytes(status.used_bytes),
+                format_bytes(status.budget_bytes),
+                format_bytes(status.available_bytes)
+            );
+            if status.tables.is_empty() {
+                println!("(no tables)\n");
+            } else {
+                println!(
+                    " {:<20} | {:<8} | {:>10} | {:>11}",
+                    "table", "priority", "vram/segs", "vram"
+                );
+                println!("----------------------+----------+------------+-------------");
+                for t in status.tables {
+                    println!(
+                        " {:<20} | {:<8} | {:>10} | {:>11}",
+                        t.name,
+                        t.vram_priority,
+                        format!("{}/{}", t.vram_segments, t.segments),
+                        format_bytes(t.vram_bytes)
+                    );
+                }
+                println!();
+            }
+        }
+        Ok(CatalogResponse::RebalancedVram(rebalance)) => {
+            println!(
+                "VRAM rebalance complete (promoted={} segs / {}, demoted={} segs / {})\n",
+                rebalance.promoted_segments,
+                format_bytes(rebalance.promoted_bytes),
+                rebalance.demoted_segments,
+                format_bytes(rebalance.demoted_bytes)
+            );
+        }
         Err(e) => {
             eprintln!("Error: {e}\n");
         }
@@ -234,6 +297,7 @@ fn main() -> Result<(), String> {
         enable_cuda: !args.cpu_only,
         cuda_device: 0,
         cold_dir: None,
+        ..EngineConfig::default()
     };
 
     let mut catalog = match &args.data_dir {
@@ -247,8 +311,15 @@ fn main() -> Result<(), String> {
             );
             for t in &tables {
                 println!(
-                    "  - {}: {} rows, {} segments, manifest v{}, {} pending WAL mutation(s)",
-                    t.name, t.rows, t.segments, t.manifest_version, t.pending_mutations
+                    "  - {}: {} rows, {}/{} vram segs ({}, priority={}), manifest v{}, {} pending WAL mutation(s)",
+                    t.name,
+                    t.rows,
+                    t.vram_segments,
+                    t.segments,
+                    format_bytes(t.vram_bytes),
+                    t.vram_priority,
+                    t.manifest_version,
+                    t.pending_mutations
                 );
             }
             cat

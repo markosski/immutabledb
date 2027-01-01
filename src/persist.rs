@@ -1,3 +1,4 @@
+use crate::engine::VramPriority;
 use crate::segment::Segment;
 use crate::storage::{ColumnarBatch, StagedMutation, TableSchema};
 use pwal::wal::WalLocalFile;
@@ -157,6 +158,8 @@ impl StagingWal {
 pub struct PersistedTableMeta {
     pub name: String,
     pub partition_id: u16,
+    #[serde(default)]
+    pub vram_priority: VramPriority,
     pub schema: TableSchema,
 }
 
