@@ -223,24 +223,6 @@ cargo run --release --features cuda --bin immutabledb-sql -- \
 
 ---
 
-## Official TPC-H Benchmarks (SF=10, 59,986,052 `lineitem` Rows)
-
-**Hardware:** Linux x86_64 — Intel Core i5-12600K (10C/16T: 6 P-cores + 4 E-cores), 32 GB RAM, NVIDIA GeForce RTX 4060 (8 GB VRAM), CUDA 13.5  
-**Segment memory:** `raw=629.3 MB`, `bsi=357.5 MB`, `total=986.8 MB` (`load_segment=248.14 ms`)  
-**Verification:** Exact match to the last decimal place across DuckDB 2.0.1, CPU, and CUDA on Q6 (`1230113636.0101`) and all 4 groups of Q1 (`59,142,609` rows).
-
-| Query | DuckDB 2.0.1 (CPU) | CPU Best | CUDA `raw-fused` | CUDA `bsi` (cold) | CUDA `bsi+cache` (warm) | Best CUDA vs DuckDB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **TPC-H Q6** (~1.9% sel, `SUM(p * d)`) | 34.725 ms | 10.383 ms | 1.266 ms | 2.278 ms | **1.006 ms** | **34.5×** |
-| **TPC-H Q1** (~98.6% sel, 4-group `GROUP BY`) | 144.181 ms | 15.509 ms | 5.568 ms | 4.708 ms | **4.244 ms** | **34.0×** |
-
-### Key Takeaways from TPC-H
-- **Hybrid `BSI + Predicate Cache + Masked Raw Expression` won BOTH Q6 and Q1 on GPU:**
-  - On **Q6** (cross-column `SUM(price * discount)`), `CUDA bsi+cache` hit **~1.0 ms** (**34.5×** faster than DuckDB), proving that caching BSI predicate bitmaps accelerates even multi-column arithmetic queries.
-  - On **Q1** (98.6% selectivity, 4-group `GROUP BY` with 8 simultaneous aggregates), eliminating shared-memory atomic contention via per-thread register accumulators dropped CUDA latency from `23.4 ms` → **`4.244 ms`** (**34.0×** faster than DuckDB), and reading the `7.5 MB` cached `l_shipdate` bitmap beat rescanning the `120 MB` raw `u16` `l_shipdate` column (`4.24 ms` vs `5.57 ms`).
-
----
-
 ## Official CPU-Mode TPC-H Benchmarks (Apple M4, SF=10, 59,986,052 `lineitem` Rows)
 
 **Hardware:** Apple M4 (10 cores: 4 P-cores + 6 E-cores), CPU-only (`--cpu-only`, 60 × 1M-row segments in `./tpch_db_cpu`)  
