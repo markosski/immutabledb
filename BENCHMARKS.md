@@ -265,6 +265,8 @@ Measures single-user interactive / BI dashboard wake-up latency with a 500 ms id
 | **TPC-H Q6** (~1.9% sel) | 576.766 | 40.427 | 144.742 | **15.069** | **14.397** | **18.289** | **2.81× / 7.91×** |
 | **TPC-H Q1** (~98.6% sel) | 783.856 | 379.495 | 521.150 | **38.468** | **40.229** | **43.067** | **9.43× / 12.10×** |
 
+> **Note on `pause=0` vs `pause=500ms` discrepancy on macOS (Apple Silicon):** The jump from `2.9 → 14.4 ms` (Q6) and `19.9 → 40.2 ms` (Q1) on Apple M4 is driven by macOS power management rather than engine overhead. During a 500 ms idle window, macOS aggressively drops CPU cluster frequencies (DVFS), parks P-cores, and sleeps Rayon/DuckDB worker threads; when a sub-20 ms query wakes from idle, waking threads initially land on E-cores before migrating to ramping P-cores, and L2/SLC caches cool. By contrast, on Linux x86_64 (symmetric cores + fast hardware P-state scaling), the exact same 500 ms pause adds only ~0.4 ms.
+>
 > **Note on Q1 schemas:** In the interactive run above, `scripts/bench_tpch.py` executes official DuckDB `dbgen` `DECIMAL` Q1 (including `sum_disc_price` and `sum_charge`), while `immutabledb-sql` runs the fixed-point integer Q1 in `tpch_sf10/tpch_query.sql` (`COUNT/SUM/AVG`). Full incremental optimization history is recorded in [docs/cpu_optimization_log.md](docs/cpu_optimization_log.md).
 
 ---
