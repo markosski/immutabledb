@@ -3,10 +3,16 @@ pub mod jit;
 use crate::backend::{AggPlanItem, ExecutionBackend, ExecutionResult, SegmentAggOutput, Strategy};
 use crate::bitmap::Bitmap;
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
-use crate::expr::{AggKind, BoundExpr, ExprShape, PartialAggState};
+use crate::expr::{AggKind, BoundExpr, ExprShape, NormalizedExpr, PartialAggState};
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
+use crate::storage::ColumnType;
 use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
+use crate::zonemap::{ColumnZoneMap, SegmentZoneMap};
+use jit::{
+    GroupedAggExprShape, GroupedAggOpKind, GroupedJitShape, MAX_FUSED_MASKS,
+    SHARED_GROUP_MAX_WORDS,
+};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtrMut, DriverError,
     LaunchConfig, PushKernelArg,
@@ -125,8 +131,14 @@ impl CudaBackend {
 
     /// Eagerly compile and cache a Tier 2 NVRTC kernel for `shape` during `PREPARE`
     /// so live execution incurs 0 ms compile overhead (ADR-0010).
-    pub fn prepare_tier2_shape(&mut self, shape: &ExprShape) -> Result<bool, String> {
-        let (_, compiled) = self.jit_cache.get_or_compile(&self.ctx, shape)?;
+    pub fn prepare_tier2_shape(
+        &mut self,
+        shape: &ExprShape,
+        num_masks: usize,
+    ) -> Result<bool, String> {
+        let (_, compiled) = self
+            .jit_cache
+            .get_or_compile(&self.ctx, shape, num_masks.min(MAX_FUSED_MASKS))?;
         Ok(compiled)
     }
 
@@ -1562,13 +1574,245 @@ impl ExecutionBackend for CudaBackend {
     }
 }
 
+/// General N-column perfect-hash domain derived from segment zone maps for GPU `GROUP BY`.
+#[derive(Debug, Clone)]
+pub(crate) struct GpuGroupDomain {
+    pub mins: Vec<u64>,
+    pub strides: Vec<u64>,
+    pub total_slots: usize,
+}
+
+impl GpuGroupDomain {
+    pub(crate) fn from_zone_maps(
+        group_by: &[String],
+        zone_maps: &[&SegmentZoneMap],
+        max_slots: usize,
+    ) -> Option<Self> {
+        if group_by.is_empty() || zone_maps.is_empty() || max_slots == 0 {
+            return None;
+        }
+        let mut mins = Vec::with_capacity(group_by.len());
+        let mut ranges = Vec::with_capacity(group_by.len());
+        let mut total_slots = 1usize;
+
+        for col in group_by {
+            let mut min_v = u64::MAX;
+            let mut max_v = 0u64;
+            let mut saw_any = false;
+            for zm in zone_maps {
+                if zm.num_rows == 0 {
+                    continue;
+                }
+                match zm.columns.get(col)? {
+                    ColumnZoneMap::Int { min, max } => {
+                        min_v = min_v.min(*min);
+                        max_v = max_v.max(*max);
+                        saw_any = true;
+                    }
+                    ColumnZoneMap::Bool { .. } => {
+                        min_v = 0;
+                        max_v = max_v.max(1);
+                        saw_any = true;
+                    }
+                }
+            }
+            if !saw_any || max_v < min_v {
+                return None;
+            }
+            let range = max_v.checked_sub(min_v)?.checked_add(1)?;
+            let range_usize = usize::try_from(range).ok()?;
+            total_slots = total_slots.checked_mul(range_usize)?;
+            if total_slots == 0 || total_slots > max_slots {
+                return None;
+            }
+            mins.push(min_v);
+            ranges.push(range);
+        }
+
+        let mut strides = vec![1u64; ranges.len()];
+        for i in (0..ranges.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1].checked_mul(ranges[i + 1])?;
+        }
+
+        Some(Self {
+            mins,
+            strides,
+            total_slots,
+        })
+    }
+
+    fn decode_key(&self, slot: usize) -> Vec<i64> {
+        let mut rem = slot as u64;
+        let mut key = Vec::with_capacity(self.mins.len());
+        for i in 0..self.mins.len() {
+            let offset = rem / self.strides[i];
+            rem %= self.strides[i];
+            key.push((self.mins[i] + offset) as i64);
+        }
+        key
+    }
+}
+
+enum GpuResolvedMask {
+    All,
+    Single(Arc<CudaSlice<u64>>),
+    AndAll(Vec<Arc<CudaSlice<u64>>>),
+}
+
+impl GpuResolvedMask {
+    fn num_masks(&self) -> usize {
+        match self {
+            GpuResolvedMask::All => 0,
+            GpuResolvedMask::Single(_) => 1,
+            GpuResolvedMask::AndAll(v) => v.len(),
+        }
+    }
+}
+
+fn collect_pruned_and_children<'a>(
+    filter: &'a Filter,
+    zone_map: Option<&SegmentZoneMap>,
+    out: &mut Vec<&'a Filter>,
+) {
+    match filter {
+        Filter::And(children) => {
+            for c in children {
+                collect_pruned_and_children(c, zone_map, out);
+            }
+        }
+        Filter::Pred(p) => {
+            if zone_map.is_some_and(|zm| zm.must_match_predicate(p)) {
+                return;
+            }
+            out.push(filter);
+        }
+        other => {
+            if zone_map.is_some_and(|zm| zm.must_match_filter(other)) {
+                return;
+            }
+            out.push(other);
+        }
+    }
+}
+
+fn cuda_col_type(col: &CudaColumn) -> ColumnType {
+    match col {
+        CudaColumn::Bool { .. } => ColumnType::Bool,
+        CudaColumn::U8 { .. } => ColumnType::U8,
+        CudaColumn::U16 { .. } => ColumnType::U16,
+        CudaColumn::U32 { .. } => ColumnType::U32,
+    }
+}
+
+fn remap_normalized_expr(
+    expr: &NormalizedExpr,
+    col_map: &[usize],
+    const_offset: usize,
+) -> NormalizedExpr {
+    match expr {
+        NormalizedExpr::Col(idx) => NormalizedExpr::Col(col_map[*idx]),
+        NormalizedExpr::Const(idx) => NormalizedExpr::Const(const_offset + *idx),
+        NormalizedExpr::Binary { left, op, right } => NormalizedExpr::Binary {
+            left: Box::new(remap_normalized_expr(left, col_map, const_offset)),
+            op: *op,
+            right: Box::new(remap_normalized_expr(right, col_map, const_offset)),
+        },
+    }
+}
+
 impl CudaBackend {
-    /// Phase 3 unified Tier 1 + Tier 2 aggregate executor on CUDA (ADR-0010).
-    /// Returns `Ok(Some(out))` if executed on GPU, or `Ok(None)` if the `GROUP BY`
-    /// shape requires CPU fallback (e.g. multi-column or high-cardinality keys).
-    pub fn execute_aggs(
+    fn resolve_filter_gpu(
         &mut self,
         res: &CudaResidentSegment,
+        zone_map: Option<&SegmentZoneMap>,
+        filter: Option<&Filter>,
+        use_bsi: bool,
+        use_cache: bool,
+        bytes_accessed: &mut usize,
+        hits: &mut u64,
+        misses: &mut u64,
+    ) -> Result<GpuResolvedMask, String> {
+        let Some(f) = filter else {
+            return Ok(GpuResolvedMask::All);
+        };
+        if zone_map.is_some_and(|zm| zm.must_match_filter(f)) {
+            return Ok(GpuResolvedMask::All);
+        }
+        if matches!(f, Filter::And(_)) {
+            let mut leaves = Vec::new();
+            collect_pruned_and_children(f, zone_map, &mut leaves);
+            if leaves.is_empty() {
+                return Ok(GpuResolvedMask::All);
+            }
+            if leaves.len() == 1 {
+                let bm = self.eval_filter_gpu(
+                    res,
+                    leaves[0],
+                    use_bsi,
+                    use_cache,
+                    bytes_accessed,
+                    hits,
+                    misses,
+                )?;
+                return Ok(GpuResolvedMask::Single(bm));
+            }
+            let mut masks = Vec::with_capacity(leaves.len().min(MAX_FUSED_MASKS));
+            for leaf in leaves {
+                let bm = self.eval_filter_gpu(
+                    res,
+                    leaf,
+                    use_bsi,
+                    use_cache,
+                    bytes_accessed,
+                    hits,
+                    misses,
+                )?;
+                if masks.len() < MAX_FUSED_MASKS {
+                    masks.push(bm);
+                } else {
+                    let last = masks.pop().expect("non-empty masks");
+                    let combined =
+                        Arc::new(self.gpu_and(last.as_ref(), bm.as_ref(), res.num_words)?);
+                    masks.push(combined);
+                }
+            }
+            return Ok(GpuResolvedMask::AndAll(masks));
+        }
+        let bm = self.eval_filter_gpu(res, f, use_bsi, use_cache, bytes_accessed, hits, misses)?;
+        Ok(GpuResolvedMask::Single(bm))
+    }
+
+    fn materialize_gpu_mask(
+        &self,
+        res: &CudaResidentSegment,
+        resolved: &GpuResolvedMask,
+    ) -> Result<Arc<CudaSlice<u64>>, String> {
+        match resolved {
+            GpuResolvedMask::All => {
+                let zero = self.alloc_zero_bitmap(res.num_words)?;
+                Ok(Arc::new(self.gpu_not(&zero, res.num_rows, res.num_words)?))
+            }
+            GpuResolvedMask::Single(bm) => Ok(Arc::clone(bm)),
+            GpuResolvedMask::AndAll(masks) => {
+                let mut iter = masks.iter();
+                let first = iter.next().ok_or_else(|| "empty AndAll mask".to_string())?;
+                let mut acc = Arc::clone(first);
+                for m in iter {
+                    acc = Arc::new(self.gpu_and(acc.as_ref(), m.as_ref(), res.num_words)?);
+                }
+                Ok(acc)
+            }
+        }
+    }
+
+    /// Phase 3 unified Tier 1 + Tier 2 aggregate executor on CUDA (ADR-0010).
+    /// Returns `Ok(Some(out))` if executed on GPU, or `Ok(None)` if the `GROUP BY`
+    /// shape requires CPU fallback (e.g. high-cardinality keys exceeding shared memory).
+    pub(crate) fn execute_aggs(
+        &mut self,
+        res: &CudaResidentSegment,
+        zone_map: Option<&SegmentZoneMap>,
+        group_domain: Option<&GpuGroupDomain>,
         filter: Option<&Filter>,
         group_by: &[String],
         aggs: &[AggPlanItem],
@@ -1579,28 +1823,46 @@ impl CudaBackend {
         let mut misses = 0u64;
         let mut jit_compiled = 0usize;
 
-        let mask: Arc<CudaSlice<u64>> = match filter {
-            Some(f) => {
-                let use_bsi = matches!(strategy, Strategy::Bsi | Strategy::BsiWithCache);
-                let use_cache = !matches!(strategy, Strategy::RawFusedScan | Strategy::Bsi);
-                self.eval_filter_gpu(
-                    res,
-                    f,
-                    use_bsi,
-                    use_cache,
-                    &mut bytes_accessed,
-                    &mut hits,
-                    &mut misses,
-                )?
-            }
-            None => {
-                let zero = self.alloc_zero_bitmap(res.num_words)?;
-                Arc::new(self.gpu_not(&zero, res.num_rows, res.num_words)?)
-            }
-        };
+        let use_bsi = matches!(strategy, Strategy::Bsi | Strategy::BsiWithCache);
+        let use_cache = !matches!(strategy, Strategy::RawFusedScan | Strategy::Bsi);
+        let resolved_mask = self.resolve_filter_gpu(
+            res,
+            zone_map,
+            filter,
+            use_bsi,
+            use_cache,
+            &mut bytes_accessed,
+            &mut hits,
+            &mut misses,
+        )?;
 
         if group_by.is_empty() {
-            let row_count = self.gpu_popcount(mask.as_ref(), res.num_words)?;
+            let needs_row_count = aggs.iter().any(|agg| {
+                agg.kind == AggKind::Count
+                    || (matches!(agg.kind, AggKind::Sum | AggKind::Avg)
+                        && agg
+                            .expr
+                            .as_ref()
+                            .and_then(|e| e.as_simple_column())
+                            .is_some())
+            });
+
+            let mut materialized_mask: Option<Arc<CudaSlice<u64>>> = None;
+            let row_count = if needs_row_count {
+                match &resolved_mask {
+                    GpuResolvedMask::All => res.num_rows as u64,
+                    _ => {
+                        let m = self.materialize_gpu_mask(res, &resolved_mask)?;
+                        let c = self.gpu_popcount(m.as_ref(), res.num_words)?;
+                        materialized_mask = Some(m);
+                        c
+                    }
+                }
+            } else {
+                0
+            };
+
+            let mut simple_sums: HashMap<&str, u64> = HashMap::new();
             let mut states = Vec::with_capacity(aggs.len());
             for agg in aggs {
                 let st = match agg.kind {
@@ -1608,32 +1870,62 @@ impl CudaBackend {
                     _ => {
                         if let Some(col_name) = agg.expr.as_ref().and_then(|e| e.as_simple_column())
                         {
+                            let mask_arc = match &materialized_mask {
+                                Some(m) => Arc::clone(m),
+                                None => {
+                                    let m = self.materialize_gpu_mask(res, &resolved_mask)?;
+                                    materialized_mask = Some(Arc::clone(&m));
+                                    m
+                                }
+                            };
                             match agg.kind {
                                 AggKind::Sum => {
-                                    let (s, sb) = self.gpu_masked_sum_bsi(res, col_name, mask.as_ref())?;
-                                    bytes_accessed += sb;
+                                    let s = if let Some(&cached) = simple_sums.get(col_name) {
+                                        cached
+                                    } else {
+                                        let (s, sb) =
+                                            self.gpu_masked_sum_bsi(res, col_name, mask_arc.as_ref())?;
+                                        bytes_accessed += sb;
+                                        simple_sums.insert(col_name, s);
+                                        s
+                                    };
                                     PartialAggState::Sum {
                                         sum: s as i64,
                                         count: row_count,
                                     }
                                 }
                                 AggKind::Avg => {
-                                    let (s, sb) = self.gpu_masked_sum_bsi(res, col_name, mask.as_ref())?;
-                                    bytes_accessed += sb;
+                                    let s = if let Some(&cached) = simple_sums.get(col_name) {
+                                        cached
+                                    } else {
+                                        let (s, sb) =
+                                            self.gpu_masked_sum_bsi(res, col_name, mask_arc.as_ref())?;
+                                        bytes_accessed += sb;
+                                        simple_sums.insert(col_name, s);
+                                        s
+                                    };
                                     PartialAggState::Avg {
                                         sum: s as i64,
                                         count: row_count,
                                     }
                                 }
                                 AggKind::Min => {
-                                    let (v, mb) =
-                                        self.gpu_bsi_min_max(res, col_name, mask.as_ref(), false)?;
+                                    let (v, mb) = self.gpu_bsi_min_max(
+                                        res,
+                                        col_name,
+                                        mask_arc.as_ref(),
+                                        false,
+                                    )?;
                                     bytes_accessed += mb;
                                     PartialAggState::Min(v.map(|x| x as i64))
                                 }
                                 AggKind::Max => {
-                                    let (v, mb) =
-                                        self.gpu_bsi_min_max(res, col_name, mask.as_ref(), true)?;
+                                    let (v, mb) = self.gpu_bsi_min_max(
+                                        res,
+                                        col_name,
+                                        mask_arc.as_ref(),
+                                        true,
+                                    )?;
                                     bytes_accessed += mb;
                                     PartialAggState::Max(v.map(|x| x as i64))
                                 }
@@ -1641,7 +1933,7 @@ impl CudaBackend {
                             }
                         } else if let Some(bound) = &agg.bound {
                             let (st, eb, compiled) =
-                                self.gpu_jit_masked_agg(res, bound, mask.as_ref())?;
+                                self.gpu_jit_masked_agg(res, bound, &resolved_mask)?;
                             bytes_accessed += eb;
                             if compiled {
                                 jit_compiled += 1;
@@ -1665,10 +1957,43 @@ impl CudaBackend {
             }));
         }
 
-        // Tier 1 Generic low-cardinality u8 GROUP BY on GPU.
+        // General zone-map perfect-hash multi-column GROUP BY via NVRTC JIT:
+        // handles any 1..=N integer/bool key columns, arbitrary expressions, and
+        // fused multi-bitmap AND in a single GPU pass whenever slots * (1 + U) <= 4096.
+        let local_domain;
+        let active_domain = if let Some(d) = group_domain {
+            Some(d)
+        } else if let Some(zm) = zone_map {
+            local_domain =
+                GpuGroupDomain::from_zone_maps(group_by, &[zm], SHARED_GROUP_MAX_WORDS);
+            local_domain.as_ref()
+        } else {
+            None
+        };
+
+        if let Some(domain) = active_domain {
+            if let Some((groups, gb, compiled)) =
+                self.gpu_jit_grouped_agg(res, &resolved_mask, group_by, domain, aggs)?
+            {
+                bytes_accessed += gb;
+                if compiled {
+                    jit_compiled += 1;
+                }
+                return Ok(Some(SegmentAggOutput {
+                    groups,
+                    bytes_accessed,
+                    cache_hits: hits,
+                    cache_misses: misses,
+                    jit_compiled,
+                }));
+            }
+        }
+
+        // Fallback Tier 1 single-column u8 GROUP BY when no zone map was supplied.
         if group_by.len() == 1 {
+            let mask_arc = self.materialize_gpu_mask(res, &resolved_mask)?;
             if let Some((groups, gb)) =
-                self.gpu_grouped_agg_u8(res, mask.as_ref(), &group_by[0], aggs)?
+                self.gpu_grouped_agg_u8(res, mask_arc.as_ref(), &group_by[0], aggs)?
             {
                 bytes_accessed += gb;
                 return Ok(Some(SegmentAggOutput {
@@ -1681,7 +2006,7 @@ impl CudaBackend {
             }
         }
 
-        // Unsupported GROUP BY shape on GPU -> signal caller to run CPU fallback seamlessly.
+        // High-cardinality GROUP BY shape on GPU -> signal caller to run CPU fallback seamlessly.
         Ok(None)
     }
 
@@ -1756,9 +2081,12 @@ impl CudaBackend {
         &mut self,
         res: &CudaResidentSegment,
         bound: &BoundExpr,
-        mask: &CudaSlice<u64>,
+        resolved_mask: &GpuResolvedMask,
     ) -> Result<(PartialAggState, usize, bool), String> {
-        let (func, compiled) = self.jit_cache.get_or_compile(&self.ctx, &bound.shape)?;
+        let num_masks = resolved_mask.num_masks();
+        let (func, compiled) =
+            self.jit_cache
+                .get_or_compile(&self.ctx, &bound.shape, num_masks)?;
         let func = func.clone();
 
         let init_acc: i64 = match bound.shape.agg_kind {
@@ -1766,20 +2094,30 @@ impl CudaBackend {
             AggKind::Max => i64::MIN,
             _ => 0,
         };
-        let mut out_acc = self
+        let mut out_buf = self
             .stream
-            .clone_htod(&[init_acc])
-            .map_err(|e| format!("htod out_acc failed: {e}"))?;
-        let mut out_cnt = self
-            .stream
-            .alloc_zeros::<u64>(1)
-            .map_err(|e| format!("alloc out_cnt failed: {e}"))?;
+            .clone_htod(&[init_acc, 0i64])
+            .map_err(|e| format!("htod out_buf failed: {e}"))?;
 
         let num_words = res.num_words;
-        let mut bytes_accessed = num_words * 8;
+        let num_rows = res.num_rows;
+        let mut bytes_accessed = num_masks * num_words * 8;
 
         let mut bld = self.stream.launch_builder(&func);
-        bld.arg(mask).arg(&num_words);
+        match resolved_mask {
+            GpuResolvedMask::All => {
+                bld.arg(&num_rows);
+            }
+            GpuResolvedMask::Single(m) => {
+                bld.arg(m.as_ref()).arg(&num_words);
+            }
+            GpuResolvedMask::AndAll(ms) => {
+                for m in ms {
+                    bld.arg(m.as_ref());
+                }
+                bld.arg(&num_words);
+            }
+        }
         for name in &bound.col_names {
             match res.columns.get(name) {
                 Some(CudaColumn::Bool { bitmap, byte_len }) => {
@@ -1804,25 +2142,26 @@ impl CudaBackend {
         for k in &bound.consts {
             bld.arg(k);
         }
-        bld.arg(&mut out_acc).arg(&mut out_cnt);
+        bld.arg(&mut out_buf);
 
+        let work_items = if num_masks == 0 { num_rows } else { num_words };
         let cfg = LaunchConfig {
-            grid_dim: (num_words.div_ceil(BLOCK_SIZE as usize).min(1024).max(1) as u32, 1, 1),
+            grid_dim: (
+                work_items.div_ceil(BLOCK_SIZE as usize).min(1024).max(1) as u32,
+                1,
+                1,
+            ),
             block_dim: (BLOCK_SIZE, 1, 1),
             shared_mem_bytes: 0,
         };
         unsafe { bld.launch(cfg) }.map_err(|e| format!("Tier 2 jit_masked_agg launch failed: {e}"))?;
 
-        let acc_host = self
+        let host = self
             .stream
-            .clone_dtoh(&out_acc)
-            .map_err(|e| format!("dtoh out_acc failed: {e}"))?;
-        let cnt_host = self
-            .stream
-            .clone_dtoh(&out_cnt)
-            .map_err(|e| format!("dtoh out_cnt failed: {e}"))?;
-        let cnt = cnt_host[0];
-        let acc = acc_host[0];
+            .clone_dtoh(&out_buf)
+            .map_err(|e| format!("dtoh out_buf failed: {e}"))?;
+        let acc = host[0];
+        let cnt = host[1] as u64;
 
         let state = match bound.shape.agg_kind {
             AggKind::Count => PartialAggState::Count(cnt),
@@ -1838,6 +2177,258 @@ impl CudaBackend {
             AggKind::Max => PartialAggState::Max(if cnt > 0 { Some(acc) } else { None }),
         };
         Ok((state, bytes_accessed, compiled))
+    }
+
+    fn gpu_jit_grouped_agg(
+        &mut self,
+        res: &CudaResidentSegment,
+        resolved_mask: &GpuResolvedMask,
+        group_by: &[String],
+        domain: &GpuGroupDomain,
+        aggs: &[AggPlanItem],
+    ) -> Result<Option<(HashMap<Vec<i64>, Vec<PartialAggState>>, usize, bool)>, String> {
+        let mut key_col_types = Vec::with_capacity(group_by.len());
+        for col in group_by {
+            let Some(c) = res.columns.get(col) else {
+                return Ok(None);
+            };
+            key_col_types.push(cuda_col_type(c));
+        }
+
+        // Build unified, deduplicated aggregate plan (SUM & AVG on the same column/expr
+        // share a single accumulator; COUNT(*) shares the group's count slot).
+        #[derive(Clone, Copy)]
+        enum OutMap {
+            Count,
+            Sum(usize),
+            Avg(usize),
+            Min(usize),
+            Max(usize),
+        }
+
+        let mut val_col_names: Vec<String> = Vec::new();
+        let mut val_col_types: Vec<ColumnType> = Vec::new();
+        let mut val_col_idx: HashMap<String, usize> = HashMap::new();
+        let mut consts: Vec<i64> = Vec::new();
+        let mut unique_aggs: Vec<GroupedAggExprShape> = Vec::new();
+        let mut out_map: Vec<OutMap> = Vec::with_capacity(aggs.len());
+
+        let mut intern_col = |name: &str| -> Result<usize, String> {
+            if let Some(&idx) = val_col_idx.get(name) {
+                return Ok(idx);
+            }
+            let c = res
+                .columns
+                .get(name)
+                .ok_or_else(|| format!("missing column '{name}' on GPU for grouped JIT"))?;
+            let idx = val_col_names.len();
+            val_col_names.push(name.to_string());
+            val_col_types.push(cuda_col_type(c));
+            val_col_idx.insert(name.to_string(), idx);
+            Ok(idx)
+        };
+
+        for agg in aggs {
+            if agg.kind == AggKind::Count {
+                out_map.push(OutMap::Count);
+                continue;
+            }
+            let op_kind = match agg.kind {
+                AggKind::Sum | AggKind::Avg => GroupedAggOpKind::Sum,
+                AggKind::Min => GroupedAggOpKind::Min,
+                AggKind::Max => GroupedAggOpKind::Max,
+                AggKind::Count => unreachable!(),
+            };
+            let body = if let Some(cn) = agg.expr.as_ref().and_then(|e| e.as_simple_column()) {
+                let idx = intern_col(cn)?;
+                NormalizedExpr::Col(idx)
+            } else if let Some(bound) = &agg.bound {
+                let mut col_map = Vec::with_capacity(bound.col_names.len());
+                for cn in &bound.col_names {
+                    col_map.push(intern_col(cn)?);
+                }
+                let const_offset = consts.len();
+                consts.extend_from_slice(&bound.consts);
+                remap_normalized_expr(&bound.shape.body, &col_map, const_offset)
+            } else {
+                return Ok(None);
+            };
+
+            let candidate = GroupedAggExprShape {
+                kind: op_kind,
+                body,
+            };
+            let u_idx = if let Some(pos) = unique_aggs.iter().position(|u| u == &candidate) {
+                pos
+            } else {
+                let pos = unique_aggs.len();
+                unique_aggs.push(candidate);
+                pos
+            };
+            out_map.push(match agg.kind {
+                AggKind::Sum => OutMap::Sum(u_idx),
+                AggKind::Avg => OutMap::Avg(u_idx),
+                AggKind::Min => OutMap::Min(u_idx),
+                AggKind::Max => OutMap::Max(u_idx),
+                AggKind::Count => unreachable!(),
+            });
+        }
+
+        let num_slots = domain.total_slots;
+        let shape = GroupedJitShape {
+            key_col_types,
+            val_col_types,
+            num_consts: consts.len(),
+            aggs: unique_aggs.clone(),
+            num_masks: resolved_mask.num_masks(),
+            num_slots,
+        };
+        if shape.total_acc_words() > SHARED_GROUP_MAX_WORDS {
+            return Ok(None);
+        }
+
+        let (func, compiled) = self.jit_cache.get_or_compile_grouped(&self.ctx, &shape)?;
+        let func = func.clone();
+
+        // Single SoA output buffer: [cnt[0..G], agg0[0..G], agg1[0..G], ...]
+        let total_words = shape.total_acc_words();
+        let mut init_host = vec![0i64; total_words];
+        for (a, u) in unique_aggs.iter().enumerate() {
+            let init_val = match u.kind {
+                GroupedAggOpKind::Sum => 0i64,
+                GroupedAggOpKind::Min => i64::MAX,
+                GroupedAggOpKind::Max => i64::MIN,
+            };
+            if init_val != 0 {
+                let base = (1 + a) * num_slots;
+                init_host[base..base + num_slots].fill(init_val);
+            }
+        }
+        let mut out_buf = self
+            .stream
+            .clone_htod(&init_host)
+            .map_err(|e| format!("htod grouped out_buf failed: {e}"))?;
+
+        let num_rows = res.num_rows;
+        let mut bytes_accessed = resolved_mask.num_masks() * res.num_words * 8;
+
+        let mut bld = self.stream.launch_builder(&func);
+        match resolved_mask {
+            GpuResolvedMask::All => {}
+            GpuResolvedMask::Single(m) => {
+                bld.arg(m.as_ref());
+            }
+            GpuResolvedMask::AndAll(ms) => {
+                for m in ms {
+                    bld.arg(m.as_ref());
+                }
+            }
+        }
+        bld.arg(&num_rows);
+
+        for col in group_by {
+            match res.columns.get(col) {
+                Some(CudaColumn::Bool { bitmap, byte_len }) => {
+                    bytes_accessed += *byte_len;
+                    bld.arg(bitmap.as_ref());
+                }
+                Some(CudaColumn::U8 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::U16 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                None => return Ok(None),
+            }
+        }
+        for i in 0..domain.mins.len() {
+            bld.arg(&domain.mins[i]);
+            bld.arg(&domain.strides[i]);
+        }
+        for name in &val_col_names {
+            match res.columns.get(name) {
+                Some(CudaColumn::Bool { bitmap, byte_len }) => {
+                    bytes_accessed += *byte_len;
+                    bld.arg(bitmap.as_ref());
+                }
+                Some(CudaColumn::U8 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::U16 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                None => return Ok(None),
+            }
+        }
+        for k in &consts {
+            bld.arg(k);
+        }
+        bld.arg(&mut out_buf);
+
+        let cfg = if shape.uses_register_mode() {
+            LaunchConfig {
+                grid_dim: (num_rows.div_ceil(128).min(512).max(1) as u32, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            }
+        } else {
+            LaunchConfig {
+                grid_dim: (
+                    num_rows.div_ceil(BLOCK_SIZE as usize).min(512).max(1) as u32,
+                    1,
+                    1,
+                ),
+                block_dim: (BLOCK_SIZE, 1, 1),
+                shared_mem_bytes: 0,
+            }
+        };
+        unsafe { bld.launch(cfg) }
+            .map_err(|e| format!("Tier 2 jit_grouped_agg launch failed: {e}"))?;
+
+        let host = self
+            .stream
+            .clone_dtoh(&out_buf)
+            .map_err(|e| format!("dtoh grouped out_buf failed: {e}"))?;
+
+        let mut groups: HashMap<Vec<i64>, Vec<PartialAggState>> = HashMap::new();
+        for g in 0..num_slots {
+            let cnt = host[g] as u64;
+            if cnt == 0 {
+                continue;
+            }
+            let mut states = Vec::with_capacity(aggs.len());
+            for &m in &out_map {
+                let st = match m {
+                    OutMap::Count => PartialAggState::Count(cnt),
+                    OutMap::Sum(u) => PartialAggState::Sum {
+                        sum: host[(1 + u) * num_slots + g],
+                        count: cnt,
+                    },
+                    OutMap::Avg(u) => PartialAggState::Avg {
+                        sum: host[(1 + u) * num_slots + g],
+                        count: cnt,
+                    },
+                    OutMap::Min(u) => PartialAggState::Min(Some(host[(1 + u) * num_slots + g])),
+                    OutMap::Max(u) => PartialAggState::Max(Some(host[(1 + u) * num_slots + g])),
+                };
+                states.push(st);
+            }
+            groups.insert(domain.decode_key(g), states);
+        }
+
+        Ok(Some((groups, bytes_accessed, compiled)))
     }
 
     fn gpu_grouped_agg_u8(

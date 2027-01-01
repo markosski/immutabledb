@@ -1564,9 +1564,10 @@ impl ImmutableDb {
         #[cfg(feature = "cuda")]
         if let Some(cuda_lock) = &self.cuda {
             if !plan.tier2_shapes.is_empty() {
+                let num_masks = expected_gpu_mask_count(plan.filter.as_ref());
                 let mut cuda = cuda_lock.lock().unwrap();
                 for shape in &plan.tier2_shapes {
-                    if cuda.prepare_tier2_shape(shape)? {
+                    if cuda.prepare_tier2_shape(shape, num_masks)? {
                         kernels_compiled += 1;
                     }
                 }
@@ -2198,6 +2199,12 @@ impl ImmutableDb {
             let Some(cuda_lock) = &self.cuda else {
                 return self.execute_cpu_aggs_batch(entries, filter, group_by, aggs, strategy);
             };
+            let zms: Vec<&SegmentZoneMap> = entries.iter().map(|e| &e.zone_map).collect();
+            let group_domain = crate::backend::cuda::GpuGroupDomain::from_zone_maps(
+                group_by,
+                &zms,
+                crate::backend::cuda::jit::SHARED_GROUP_MAX_WORDS,
+            );
             let mut acc = empty_agg_output();
             let mut fallback_entries = Vec::new();
             {
@@ -2205,7 +2212,15 @@ impl ImmutableDb {
                 let residents = self.cuda_residents.lock().unwrap();
                 for entry in entries {
                     if let Some(res) = residents.get(&entry.id) {
-                        match cuda.execute_aggs(res, filter, group_by, aggs, strategy)? {
+                        match cuda.execute_aggs(
+                            res,
+                            Some(&entry.zone_map),
+                            group_domain.as_ref(),
+                            filter,
+                            group_by,
+                            aggs,
+                            strategy,
+                        )? {
                             Some(out) => merge_agg_outputs(&mut acc, out),
                             None => fallback_entries.push(Arc::clone(entry)),
                         }
@@ -2230,6 +2245,27 @@ impl ImmutableDb {
         {
             self.execute_cpu_aggs_batch(entries, filter, group_by, aggs, strategy)
         }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn count_param_and_leaves(filter: &crate::sql::ParamFilter) -> usize {
+    match filter {
+        crate::sql::ParamFilter::And(children) => {
+            children.iter().map(count_param_and_leaves).sum()
+        }
+        _ => 1,
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn expected_gpu_mask_count(filter: Option<&crate::sql::ParamFilter>) -> usize {
+    match filter {
+        None => 0,
+        Some(f @ crate::sql::ParamFilter::And(_)) => {
+            count_param_and_leaves(f).min(crate::backend::cuda::jit::MAX_FUSED_MASKS)
+        }
+        Some(_) => 1,
     }
 }
 

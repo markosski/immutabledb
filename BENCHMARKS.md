@@ -266,3 +266,41 @@ Measures single-user interactive / BI dashboard wake-up latency with a 500 ms id
 | **TPC-H Q1** (~98.6% sel) | 783.856 | 379.495 | 521.150 | **38.468** | **40.229** | **43.067** | **9.43× / 12.10×** |
 
 > **Note on Q1 schemas:** In the interactive run above, `scripts/bench_tpch.py` executes official DuckDB `dbgen` `DECIMAL` Q1 (including `sum_disc_price` and `sum_charge`), while `immutabledb-sql` runs the fixed-point integer Q1 in `tpch_sf10/tpch_query.sql` (`COUNT/SUM/AVG`). Full incremental optimization history is recorded in [docs/cpu_optimization_log.md](docs/cpu_optimization_log.md).
+
+---
+
+## Official CPU-Mode TPC-H Benchmarks (Linux x86_64, SF=10, 59,986,052 `lineitem` Rows)
+
+**Hardware:** Linux x86_64, CPU-only (`--cpu-only`, 60 × 1M-row segments)  
+**Engines:** `ImmutableDB` (`immutabledb-sql`, `--iters 20`) vs `DuckDB 2.0.1` (`scripts/bench_tpch.py --sf 10 --iters 20`)  
+**Verification:** Bit-exact identical results on Q6 (`1230113636.0101` / `12301136360101`) and all 4 Q1 groups (`59,142,609` matching rows).
+
+### 1. Steady-State Tight Loop (`--iters 20 --pause-ms 0`)
+
+| Query | DuckDB Cold (ms) | DuckDB Warm p50 (ms) | DuckDB Warm p99 (ms) | ImmutableDB Cold (ms) | ImmutableDB Warm p50 (ms) | ImmutableDB Warm p99 (ms) | Speedup vs DuckDB (p50 / p99) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **TPC-H Q6** (~1.9% sel) | 40.525 | 34.652 | 35.401 | **15.569** | **6.445** | **6.953** | **5.38× / 5.09×** |
+| **TPC-H Q1** (~98.6% sel) | 144.596 | 141.791 | 150.975 | **19.106** | **15.643** | **16.212** | **9.06× / 9.31×** |
+
+### 2. Interactive Paced Mode (`--iters 20 --pause-ms 500`)
+
+| Query | DuckDB Cold (ms) | DuckDB Warm p50 (ms) | DuckDB Warm p99 (ms) | ImmutableDB Cold (ms) | ImmutableDB Warm p50 (ms) | ImmutableDB Warm p99 (ms) | Speedup vs DuckDB (p50 / p99) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **TPC-H Q6** (~1.9% sel) | 35.139 | 34.629 | 36.337 | **15.357** | **6.869** | **7.199** | **5.04× / 5.05×** |
+| **TPC-H Q1** (~98.6% sel) | 152.751 | 141.694 | 155.934 | **21.166** | **15.994** | **16.848** | **8.86× / 9.26×** |
+
+*Unlike macOS on Apple Silicon (where aggressive DVFS/P-core parking adds ~11–20 ms after a 500 ms idle pause), Linux adds only ~0.4 ms of wake-up overhead (`6.45 → 6.87 ms` on Q6, `15.64 → 15.99 ms` on Q1).*
+
+---
+
+## Official GPU-Mode TPC-H Benchmarks (Linux x86_64 + CUDA, SF=10, 59,986,052 `lineitem` Rows)
+
+**Hardware:** Linux x86_64 + NVIDIA GPU (60 × 1M-row segments in VRAM)  
+**Engines:** `ImmutableDB CUDA` (`immutabledb-sql --iters 20`) vs `DuckDB 2.0.1 Sirius` (`scripts/bench_tpch.py --sf 10 --iters 20 --sirius`) and `DuckDB 2.0.1 CPU`
+
+| Query | DuckDB CPU p50 (ms) | DuckDB Sirius Cold / p50 / p99 (ms) | ImmutableDB CUDA Cold / p50 / p99 (ms) | CUDA vs DuckDB CPU (p50) | CUDA vs Sirius (p50) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **TPC-H Q6** (~1.9% sel) | 34.652 | 36.054 / 35.027 / 36.248 | **7.311** / **3.971** / **4.457** | **8.73×** | **8.82×** |
+| **TPC-H Q1** (~98.6% sel) | 141.791 | 213.883 / 215.243 / 236.510 | **20.264** / **16.824** / **18.704** | **8.43×** | **12.79×** |
+
+*Note: In `immutabledb-sql`, Q6 executes fully on GPU via Tier 2 NVRTC JIT (`3.971 ms` p50), while 2-column `GROUP BY` (Q1) currently falls back from `CudaBackend::execute_aggs` to the optimized CPU morsel engine (`16.824 ms` p50). Adding 2-column direct-indexed `GROUP BY` to CUDA (and skipping redundant `gpu_popcount` on Q6) is the next major GPU optimization.*
