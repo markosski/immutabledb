@@ -3,7 +3,7 @@ use crate::backend::cpu::{CpuBackend, CpuResidentSegment};
 use crate::backend::cuda::{CudaBackend, CudaResidentSegment};
 use crate::backend::{AggPlanItem, ExecutionBackend, SegmentAggOutput, Strategy};
 use crate::cache::CachePolicy;
-use crate::expr::{AggValue, PartialAggState};
+use crate::expr::{eval_norm_row, AggKind, AggValue, BoundExpr, PartialAggState};
 use crate::persist::{
     PersistedManifest, TablePersistence, WalEntry, DEFAULT_WAL_BULK_CHUNK_ROWS,
 };
@@ -1667,6 +1667,9 @@ impl ImmutableDb {
         params: &[i64],
         strategy: Strategy,
     ) -> Result<SqlQueryResult, String> {
+        if plan.is_row_scan() {
+            return self.execute_row_scan_plan(plan, params, strategy);
+        }
         let t0 = Instant::now();
         let bound_filter: Option<Filter> = match &plan.filter {
             Some(pf) => Some(pf.bind(params)?),
@@ -1753,9 +1756,10 @@ impl ImmutableDb {
             .projections
             .iter()
             .map(|p| match p {
-                ProjectionItem::GroupCol { alias, .. } | ProjectionItem::Agg { alias, .. } => {
-                    alias.clone()
-                }
+                ProjectionItem::GroupCol { alias, .. }
+                | ProjectionItem::Agg { alias, .. }
+                | ProjectionItem::Column { alias, .. }
+                | ProjectionItem::Expr { alias, .. } => alias.clone(),
             })
             .collect();
 
@@ -1770,6 +1774,9 @@ impl ImmutableDb {
                             AggValue::Int(gkey[*group_idx])
                         }
                         ProjectionItem::Agg { agg_idx, .. } => states[*agg_idx].finalize(),
+                        ProjectionItem::Column { .. } | ProjectionItem::Expr { .. } => {
+                            unreachable!("row projections are handled by execute_row_scan_plan")
+                        }
                     })
                     .collect()
             })
@@ -1815,6 +1822,241 @@ impl ImmutableDb {
             cache_hits: merged.cache_hits,
             cache_misses: merged.cache_misses,
             jit_compiled: merged.jit_compiled,
+            exec_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    fn execute_row_scan_plan(
+        &self,
+        plan: &SelectPlan,
+        params: &[i64],
+        strategy: Strategy,
+    ) -> Result<SqlQueryResult, String> {
+        const DEFAULT_ROW_SCAN_LIMIT: usize = 1_000;
+
+        let t0 = Instant::now();
+        let bound_filter: Option<Filter> = match &plan.filter {
+            Some(pf) => Some(pf.bind(params)?),
+            None => None,
+        };
+
+        let columns: Vec<String> = plan
+            .projections
+            .iter()
+            .map(|p| match p {
+                ProjectionItem::Column { alias, .. }
+                | ProjectionItem::Expr { alias, .. }
+                | ProjectionItem::GroupCol { alias, .. }
+                | ProjectionItem::Agg { alias, .. } => alias.clone(),
+            })
+            .collect();
+
+        // Pre-bind any arithmetic projection expressions once.
+        enum PreparedProj {
+            Col(String),
+            Expr(BoundExpr),
+        }
+        let prepared_projs: Vec<PreparedProj> = plan
+            .projections
+            .iter()
+            .map(|p| match p {
+                ProjectionItem::Column { column, .. } => Ok(PreparedProj::Col(column.clone())),
+                ProjectionItem::Expr { expr, .. } => {
+                    Ok(PreparedProj::Expr(expr.bind(AggKind::Sum, &self.schema, params)?))
+                }
+                _ => Err("internal error: unexpected aggregate projection in row scan".into()),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let manifest = self.manifest.load();
+        let total_segments = manifest.segments.len();
+
+        let effective_limit = plan.limit.unwrap_or(DEFAULT_ROW_SCAN_LIMIT);
+
+        if effective_limit == 0 {
+            return Ok(SqlQueryResult {
+                columns,
+                rows: Vec::new(),
+                tier: plan.tier,
+                manifest_version: manifest.version,
+                total_segments,
+                pruned_segments: 0,
+                gpu_segments: 0,
+                cpu_segments: 0,
+                disk_segments: 0,
+                cache_hits: 0,
+                cache_misses: 0,
+                jit_compiled: 0,
+                exec_ms: t0.elapsed().as_secs_f64() * 1e3,
+            });
+        }
+
+        let has_order = !plan.order_by.is_empty();
+        let can_early_stop = !has_order;
+        let top_k_compact_threshold = effective_limit.saturating_mul(4).max(4096);
+
+        let mut pruned_segments = 0usize;
+        let mut cpu_segments = 0usize;
+        let mut disk_segments = 0usize;
+        let mut cache_hits = 0u64;
+        let mut cache_misses = 0u64;
+        let mut rows: Vec<Vec<AggValue>> = Vec::with_capacity(effective_limit.min(16_384));
+
+        let sort_rows = |rows: &mut Vec<Vec<AggValue>>| {
+            rows.sort_by(|a, b| {
+                for ob in &plan.order_by {
+                    let ord = cmp_agg_value(&a[ob.col_idx], &b[ob.col_idx]);
+                    if ord != std::cmp::Ordering::Equal {
+                        return if ob.asc { ord } else { ord.reverse() };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        };
+
+        for entry in &manifest.segments {
+            if can_early_stop && rows.len() >= effective_limit {
+                break;
+            }
+            if let Some(f) = &bound_filter {
+                if !entry.zone_map.may_match_filter(f) {
+                    pruned_segments += 1;
+                    continue;
+                }
+            }
+
+            entry.heat.fetch_add(1, Ordering::Relaxed);
+            if entry.tier == ResidencyTier::Disk {
+                disk_segments += 1;
+            }
+            cpu_segments += 1;
+
+            let seg = entry.load_host_segment()?;
+            let mask = match &bound_filter {
+                Some(f) => {
+                    let mut cpu = self.cpu.lock().unwrap();
+                    let (m, h, mi) = cpu.eval_filter(&seg, f, strategy)?;
+                    cache_hits += h;
+                    cache_misses += mi;
+                    Some(m)
+                }
+                None => None,
+            };
+
+            enum BoundSegProj<'a> {
+                Col(&'a crate::segment::ColumnData),
+                Expr {
+                    bound: &'a BoundExpr,
+                    cols: Vec<&'a crate::segment::ColumnData>,
+                },
+            }
+
+            let seg_projs: Vec<BoundSegProj<'_>> = prepared_projs
+                .iter()
+                .map(|p| match p {
+                    PreparedProj::Col(name) => {
+                        let col = seg
+                            .column(name)
+                            .ok_or_else(|| format!("column '{name}' not found in segment"))?;
+                        Ok(BoundSegProj::Col(col))
+                    }
+                    PreparedProj::Expr(bound) => {
+                        let cols = bound
+                            .col_names
+                            .iter()
+                            .map(|name| {
+                                seg.column(name)
+                                    .ok_or_else(|| format!("column '{name}' not found in segment"))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        Ok(BoundSegProj::Expr { bound, cols })
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+
+            let materialize_row = |row_idx: usize| -> Vec<AggValue> {
+                seg_projs
+                    .iter()
+                    .map(|p| match p {
+                        BoundSegProj::Col(col) => match col {
+                            crate::segment::ColumnData::Bool { bitmap } => {
+                                AggValue::Bool(bitmap.get(row_idx))
+                            }
+                            crate::segment::ColumnData::U8 { raw, .. } => {
+                                AggValue::Int(raw.as_slice()[row_idx] as i64)
+                            }
+                            crate::segment::ColumnData::U16 { raw, .. } => {
+                                AggValue::Int(raw.as_slice()[row_idx] as i64)
+                            }
+                            crate::segment::ColumnData::U32 { raw, .. } => {
+                                AggValue::Int(raw.as_slice()[row_idx] as i64)
+                            }
+                        },
+                        BoundSegProj::Expr { bound, cols } => AggValue::Int(eval_norm_row(
+                            &bound.shape.body,
+                            cols,
+                            &bound.consts,
+                            row_idx,
+                        )),
+                    })
+                    .collect()
+            };
+
+            let mut push_row = |row_idx: usize| -> bool {
+                rows.push(materialize_row(row_idx));
+                if can_early_stop && rows.len() >= effective_limit {
+                    return true;
+                }
+                if has_order && rows.len() >= top_k_compact_threshold {
+                    sort_rows(&mut rows);
+                    rows.truncate(effective_limit);
+                }
+                false
+            };
+
+            match mask {
+                Some(bm) => {
+                    'words: for (w_idx, &word) in bm.words().iter().enumerate() {
+                        let mut w = word;
+                        let base = w_idx << 6;
+                        while w != 0 {
+                            let tz = w.trailing_zeros() as usize;
+                            let row_idx = base + tz;
+                            if push_row(row_idx) {
+                                break 'words;
+                            }
+                            w &= w - 1;
+                        }
+                    }
+                }
+                None => {
+                    for row_idx in 0..seg.num_rows {
+                        if push_row(row_idx) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_order {
+            sort_rows(&mut rows);
+        }
+        rows.truncate(effective_limit);
+
+        Ok(SqlQueryResult {
+            columns,
+            rows,
+            tier: plan.tier,
+            manifest_version: manifest.version,
+            total_segments,
+            pruned_segments,
+            gpu_segments: 0,
+            cpu_segments,
+            disk_segments,
+            cache_hits,
+            cache_misses,
+            jit_compiled: 0,
             exec_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
     }
@@ -1919,6 +2161,7 @@ fn cmp_agg_value(a: &AggValue, b: &AggValue) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
         (AggValue::Int(x), AggValue::Int(y)) => x.cmp(y),
+        (AggValue::Bool(x), AggValue::Bool(y)) => x.cmp(y),
         (AggValue::Float(x), AggValue::Float(y)) => {
             x.partial_cmp(y).unwrap_or(Ordering::Equal)
         }
@@ -1927,6 +2170,14 @@ fn cmp_agg_value(a: &AggValue, b: &AggValue) -> std::cmp::Ordering {
         }
         (AggValue::Float(x), AggValue::Int(y)) => {
             x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Equal)
+        }
+        (AggValue::Bool(x), AggValue::Int(y)) => (*x as i64).cmp(y),
+        (AggValue::Int(x), AggValue::Bool(y)) => x.cmp(&(*y as i64)),
+        (AggValue::Bool(x), AggValue::Float(y)) => {
+            (*x as i64 as f64).partial_cmp(y).unwrap_or(Ordering::Equal)
+        }
+        (AggValue::Float(x), AggValue::Bool(y)) => {
+            x.partial_cmp(&(*y as i64 as f64)).unwrap_or(Ordering::Equal)
         }
         (AggValue::Null, AggValue::Null) => Ordering::Equal,
         (AggValue::Null, _) => Ordering::Greater,
@@ -2178,5 +2429,144 @@ mod tests {
         };
         // Surviving: id=2 (200), id=3 (400), id=4 (1000) -> 1600
         assert_eq!(r_post.rows[0][0], AggValue::Int(1600));
+    }
+
+    #[test]
+    fn test_sql_row_projections() {
+        let mut cfg = EngineConfig::default();
+        cfg.target_segment_rows = 2; // multiple segments to test early-stop & cross-segment ORDER BY
+        let db = ImmutableDb::new(customers_schema(), cfg).unwrap();
+
+        db.execute_sql(
+            "INSERT INTO customers VALUES \
+             (1, 20, 100, true), \
+             (2, 30, 200, false), \
+             (3, 40, 400, true), \
+             (4, 50, 500, true)",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        db.execute_sql("OPTIMIZE customers", Strategy::BsiWithCache)
+            .unwrap();
+
+        // Basic column projection + LIMIT (early stops before scanning all segments)
+        let SqlResponse::Query(r1) = db
+            .execute_sql("SELECT id FROM customers LIMIT 2", Strategy::BsiWithCache)
+            .unwrap()
+        else {
+            panic!("expected query response");
+        };
+        assert_eq!(r1.columns, vec!["id"]);
+        assert_eq!(r1.rows.len(), 2);
+        assert_eq!(r1.cpu_segments, 1);
+
+        // SELECT * with WHERE (no LIMIT required for selective/small queries) + Bool display
+        let SqlResponse::Query(r2) = db
+            .execute_sql(
+                "SELECT * FROM customers WHERE id = 2",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query response");
+        };
+        assert_eq!(r2.columns, vec!["id", "age", "income", "married"]);
+        assert_eq!(r2.rows.len(), 1);
+        assert_eq!(
+            r2.rows[0],
+            vec![
+                AggValue::Int(2),
+                AggValue::Int(30),
+                AggValue::Int(200),
+                AggValue::Bool(false),
+            ]
+        );
+
+        // Expressions + alias + WHERE + ORDER BY DESC + LIMIT across segments
+        let SqlResponse::Query(r3) = db
+            .execute_sql(
+                "SELECT id, income * 2 AS doubled, married \
+                 FROM customers \
+                 WHERE married = true \
+                 ORDER BY doubled DESC \
+                 LIMIT 2",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query response");
+        };
+        assert_eq!(r3.columns, vec!["id", "doubled", "married"]);
+        assert_eq!(r3.rows.len(), 2);
+        assert_eq!(
+            r3.rows[0],
+            vec![AggValue::Int(4), AggValue::Int(1000), AggValue::Bool(true)]
+        );
+        assert_eq!(
+            r3.rows[1],
+            vec![AggValue::Int(3), AggValue::Int(800), AggValue::Bool(true)]
+        );
+
+        // PREPARE / EXECUTE with row projection and $1
+        db.execute_sql(
+            "PREPARE lookup AS SELECT id, income FROM customers WHERE id = $1",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        let SqlResponse::Query(r4) = db
+            .execute_sql("EXECUTE lookup(3)", Strategy::BsiWithCache)
+            .unwrap()
+        else {
+            panic!("expected query response");
+        };
+        assert_eq!(r4.rows, vec![vec![AggValue::Int(3), AggValue::Int(400)]]);
+
+        // Mixing bare column with aggregate without GROUP BY still errors
+        let err = db
+            .execute_sql(
+                "SELECT id, COUNT(*) FROM customers",
+                Strategy::BsiWithCache,
+            )
+            .unwrap_err();
+        assert!(err.contains("must appear in GROUP BY or an aggregate function"));
+    }
+
+    #[test]
+    fn test_sql_row_projection_default_limit_1000() {
+        let mut cfg = EngineConfig::default();
+        cfg.target_segment_rows = 600;
+        let db = ImmutableDb::new(customers_schema(), cfg).unwrap();
+
+        for i in 1..=1_500u32 {
+            db.insert(Row::new(vec![
+                ScalarValue::U32(i),
+                ScalarValue::U8((i % 80) as u8),
+                ScalarValue::U32(i * 10),
+                ScalarValue::Bool(i % 2 == 0),
+            ]))
+            .unwrap();
+        }
+        db.optimize().unwrap();
+
+        // Omitting LIMIT defaults to 1,000 rows
+        let SqlResponse::Query(r_default) = db
+            .execute_sql("SELECT id FROM customers", Strategy::BsiWithCache)
+            .unwrap()
+        else {
+            panic!("expected query response");
+        };
+        assert_eq!(r_default.rows.len(), 1_000);
+
+        // Explicit LIMIT overrides the default 1,000
+        let SqlResponse::Query(r_explicit) = db
+            .execute_sql(
+                "SELECT id FROM customers LIMIT 1200",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query response");
+        };
+        assert_eq!(r_explicit.rows.len(), 1_200);
     }
 }

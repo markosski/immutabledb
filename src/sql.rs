@@ -123,6 +123,8 @@ impl ParamFilter {
 pub enum ProjectionItem {
     GroupCol { alias: String, group_idx: usize },
     Agg { alias: String, agg_idx: usize },
+    Column { alias: String, column: String },
+    Expr { alias: String, expr: Expr },
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +153,11 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// Returns `true` when this query is a row-level projection (no `GROUP BY` and no aggregates).
+    pub fn is_row_scan(&self) -> bool {
+        self.group_by.is_empty() && self.aggs.is_empty()
+    }
+
     pub fn bind_aggs(&self, schema: &TableSchema, params: &[i64]) -> Result<Vec<AggPlanItem>, String> {
         self.aggs
             .iter()
@@ -377,76 +384,138 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
     let mut tier = ExecutionTier::Tier1PreCompiled;
     let mut tier2_shapes = Vec::new();
 
-    for item in &sel.projection {
-        let (expr, explicit_alias) = match item {
-            SelectItem::UnnamedExpr(e) => (e, None),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
-            _ => return Err(format!("unsupported SELECT item: {item}")),
-        };
+    let has_agg = sel.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(SqlExpr::Function(_))
+        | SelectItem::ExprWithAlias {
+            expr: SqlExpr::Function(_),
+            ..
+        } => true,
+        _ => false,
+    });
+    let is_aggregate_query = !group_by.is_empty() || has_agg;
 
-        match expr {
-            SqlExpr::Identifier(id) => {
-                let gidx = group_by
-                    .iter()
-                    .position(|g| g == &id.value)
-                    .ok_or_else(|| {
-                        format!(
-                            "column '{}' in SELECT must appear in GROUP BY or an aggregate function",
-                            id.value
-                        )
-                    })?;
-                projections.push(ProjectionItem::GroupCol {
-                    alias: explicit_alias.unwrap_or_else(|| id.value.clone()),
-                    group_idx: gidx,
-                });
-            }
-            SqlExpr::Function(func) => {
-                let fname = func.name.to_string().to_ascii_uppercase();
-                let kind = match fname.as_str() {
-                    "COUNT" => AggKind::Count,
-                    "SUM" => AggKind::Sum,
-                    "MIN" => AggKind::Min,
-                    "MAX" => AggKind::Max,
-                    "AVG" => AggKind::Avg,
-                    _ => return Err(format!("unsupported aggregate function: {fname}")),
-                };
-
-                let agg_expr = match kind {
-                    AggKind::Count => None,
-                    _ => {
-                        let args = match &func.args {
-                            FunctionArguments::List(list) => &list.args,
-                            _ => return Err(format!("{fname}() requires 1 argument")),
-                        };
-                        if args.len() != 1 {
-                            return Err(format!("{fname}() requires exactly 1 argument"));
+    if !is_aggregate_query {
+        // Row-level projection (e.g. `SELECT *`, `SELECT col1, col2`, `SELECT a * b AS c`).
+        for item in &sel.projection {
+            match item {
+                SelectItem::Wildcard(_) => {
+                    for col in &schema.columns {
+                        projections.push(ProjectionItem::Column {
+                            alias: col.name.clone(),
+                            column: col.name.clone(),
+                        });
+                    }
+                }
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                    let explicit_alias = match item {
+                        SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+                        _ => None,
+                    };
+                    match e {
+                        SqlExpr::Identifier(id) => {
+                            ensure_col_exists(schema, &id.value)?;
+                            projections.push(ProjectionItem::Column {
+                                alias: explicit_alias.unwrap_or_else(|| id.value.clone()),
+                                column: id.value.clone(),
+                            });
                         }
-                        let inner_sql = match &args[0] {
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e,
-                            _ => return Err(format!("unsupported argument in {fname}()")),
-                        };
-                        let parsed_expr = convert_arith_expr(inner_sql, schema)?;
-                        if parsed_expr.as_simple_column().is_none() {
-                            tier = ExecutionTier::Tier2Jit;
-                            let shape = parsed_expr.shape_for_prepare(kind, schema)?;
-                            if !tier2_shapes.contains(&shape) {
-                                tier2_shapes.push(shape);
+                        _ => {
+                            let parsed_expr = convert_arith_expr(e, schema)?;
+                            let alias = explicit_alias.unwrap_or_else(|| e.to_string());
+                            if let Some(col_name) = parsed_expr.as_simple_column() {
+                                projections.push(ProjectionItem::Column {
+                                    alias,
+                                    column: col_name.to_string(),
+                                });
+                            } else {
+                                projections.push(ProjectionItem::Expr {
+                                    alias,
+                                    expr: parsed_expr,
+                                });
                             }
                         }
-                        Some(parsed_expr)
                     }
-                };
-
-                let alias = explicit_alias.unwrap_or_else(|| expr.to_string());
-                let agg_idx = aggs.len();
-                aggs.push(AggDef {
-                    alias: alias.clone(),
-                    kind,
-                    expr: agg_expr,
-                });
-                projections.push(ProjectionItem::Agg { alias, agg_idx });
+                }
+                _ => return Err(format!("unsupported SELECT item: {item}")),
             }
-            _ => return Err(format!("unsupported SELECT expression: {expr}")),
+        }
+    } else {
+        for item in &sel.projection {
+            let (expr, explicit_alias) = match item {
+                SelectItem::UnnamedExpr(e) => (e, None),
+                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+                SelectItem::Wildcard(_) => {
+                    return Err(
+                        "SELECT * is not supported with GROUP BY or aggregate functions".into(),
+                    )
+                }
+                _ => return Err(format!("unsupported SELECT item: {item}")),
+            };
+
+            match expr {
+                SqlExpr::Identifier(id) => {
+                    let gidx = group_by
+                        .iter()
+                        .position(|g| g == &id.value)
+                        .ok_or_else(|| {
+                            format!(
+                                "column '{}' in SELECT must appear in GROUP BY or an aggregate function",
+                                id.value
+                            )
+                        })?;
+                    projections.push(ProjectionItem::GroupCol {
+                        alias: explicit_alias.unwrap_or_else(|| id.value.clone()),
+                        group_idx: gidx,
+                    });
+                }
+                SqlExpr::Function(func) => {
+                    let fname = func.name.to_string().to_ascii_uppercase();
+                    let kind = match fname.as_str() {
+                        "COUNT" => AggKind::Count,
+                        "SUM" => AggKind::Sum,
+                        "MIN" => AggKind::Min,
+                        "MAX" => AggKind::Max,
+                        "AVG" => AggKind::Avg,
+                        _ => return Err(format!("unsupported aggregate function: {fname}")),
+                    };
+
+                    let agg_expr = match kind {
+                        AggKind::Count => None,
+                        _ => {
+                            let args = match &func.args {
+                                FunctionArguments::List(list) => &list.args,
+                                _ => return Err(format!("{fname}() requires 1 argument")),
+                            };
+                            if args.len() != 1 {
+                                return Err(format!("{fname}() requires exactly 1 argument"));
+                            }
+                            let inner_sql = match &args[0] {
+                                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e,
+                                _ => return Err(format!("unsupported argument in {fname}()")),
+                            };
+                            let parsed_expr = convert_arith_expr(inner_sql, schema)?;
+                            if parsed_expr.as_simple_column().is_none() {
+                                tier = ExecutionTier::Tier2Jit;
+                                let shape = parsed_expr.shape_for_prepare(kind, schema)?;
+                                if !tier2_shapes.contains(&shape) {
+                                    tier2_shapes.push(shape);
+                                }
+                            }
+                            Some(parsed_expr)
+                        }
+                    };
+
+                    let alias = explicit_alias.unwrap_or_else(|| expr.to_string());
+                    let agg_idx = aggs.len();
+                    aggs.push(AggDef {
+                        alias: alias.clone(),
+                        kind,
+                        expr: agg_expr,
+                    });
+                    projections.push(ProjectionItem::Agg { alias, agg_idx });
+                }
+                _ => return Err(format!("unsupported SELECT expression: {expr}")),
+            }
         }
     }
 
@@ -468,6 +537,10 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
                             alias == &id.value || group_by[*group_idx] == id.value
                         }
                         ProjectionItem::Agg { alias, .. } => alias == &id.value,
+                        ProjectionItem::Column { alias, column } => {
+                            alias == &id.value || column == &id.value
+                        }
+                        ProjectionItem::Expr { alias, .. } => alias == &id.value,
                     })
                     .ok_or_else(|| format!("ORDER BY column '{}' not in SELECT list", id.value))?,
                 SqlExpr::Value(Value::Number(n, _)) => {

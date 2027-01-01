@@ -268,6 +268,7 @@ pub struct BoundExpr {
 pub enum AggValue {
     Int(i64),
     Float(f64),
+    Bool(bool),
     Null,
 }
 
@@ -276,6 +277,7 @@ impl fmt::Display for AggValue {
         match self {
             AggValue::Int(v) => write!(f, "{v}"),
             AggValue::Float(v) => write!(f, "{v:.4}"),
+            AggValue::Bool(b) => write!(f, "{b}"),
             AggValue::Null => write!(f, "NULL"),
         }
     }
@@ -359,6 +361,41 @@ impl PartialAggState {
                     AggValue::Null
                 } else {
                     AggValue::Float(sum as f64 / count as f64)
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate a `NormalizedExpr` at a single row index.
+#[inline]
+pub(crate) fn eval_norm_row(
+    expr: &NormalizedExpr,
+    cols: &[&ColumnData],
+    consts: &[i64],
+    row: usize,
+) -> i64 {
+    match expr {
+        NormalizedExpr::Col(idx) => match cols[*idx] {
+            ColumnData::Bool { bitmap } => bitmap.get(row) as i64,
+            ColumnData::U8 { raw, .. } => raw.as_slice()[row] as i64,
+            ColumnData::U16 { raw, .. } => raw.as_slice()[row] as i64,
+            ColumnData::U32 { raw, .. } => raw.as_slice()[row] as i64,
+        },
+        NormalizedExpr::Const(idx) => consts[*idx],
+        NormalizedExpr::Binary { left, op, right } => {
+            let l = eval_norm_row(left, cols, consts, row);
+            let r = eval_norm_row(right, cols, consts, row);
+            match op {
+                ArithOp::Add => l.wrapping_add(r),
+                ArithOp::Sub => l.wrapping_sub(r),
+                ArithOp::Mul => l.wrapping_mul(r),
+                ArithOp::Div => {
+                    if r == 0 {
+                        0
+                    } else {
+                        l / r
+                    }
                 }
             }
         }

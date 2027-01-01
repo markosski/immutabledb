@@ -138,11 +138,18 @@ REBALANCE VRAM;
 
 ---
 
-## Analytical Queries (`SELECT`)
+## Queries (`SELECT`)
 
-Queries in `immutabledb` are **analytical aggregate queries** over a single table. Every projected column must be either a `GROUP BY` column or an aggregate function.
+`immutabledb` supports both **row-level projections** (`SELECT *`, `SELECT col1, col2`, arithmetic expressions) and **analytical aggregate queries** (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `GROUP BY`) over a single table.
 
-### Aggregate Functions
+### Row-Level Projections
+- `SELECT * FROM <table> [WHERE ...] [ORDER BY ...] [LIMIT n]`
+- `SELECT col1, col2 AS alias, col3 * 2 AS expr FROM <table> [WHERE ...] [ORDER BY ...] [LIMIT n]`
+- `LIMIT` is optional; when omitted on a row-level projection, a default `LIMIT 1000` is applied automatically. Specify an explicit `LIMIT N` to request fewer or more rows.
+- When `LIMIT N` is used without `ORDER BY`, execution stops early as soon as `N` matching rows are collected.
+
+### Analytical Aggregate Queries
+When a query uses `GROUP BY` or any aggregate function, every projected column must be either a `GROUP BY` column or an aggregate function:
 - `COUNT(*)`
 - `SUM(<expr>)`
 - `MIN(<expr>)`

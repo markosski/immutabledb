@@ -29,6 +29,38 @@ impl CpuBackend {
         }
     }
 
+    /// Evaluate a `Filter` against a segment, returning `(matching_bitmap, cache_hits, cache_misses)`.
+    pub fn eval_filter(
+        &mut self,
+        seg: &Segment,
+        filter: &Filter,
+        strategy: Strategy,
+    ) -> Result<(Arc<Bitmap>, u64, u64), String> {
+        let mut bytes_accessed = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mask = match strategy {
+            Strategy::Bsi => Arc::new(eval_filter_bsi(seg, filter, &mut bytes_accessed)?),
+            Strategy::BsiWithCache => self.eval_filter_bitmap(
+                seg,
+                filter,
+                true,
+                &mut bytes_accessed,
+                &mut hits,
+                &mut misses,
+            )?,
+            _ => self.eval_filter_bitmap(
+                seg,
+                filter,
+                false,
+                &mut bytes_accessed,
+                &mut hits,
+                &mut misses,
+            )?,
+        };
+        Ok((mask, hits, misses))
+    }
+
     /// Phase 3 unified Tier 1 + Tier 2 aggregate executor on CPU (supports
     /// `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, arbitrary expressions, and `GROUP BY`).
     pub fn execute_aggs(
