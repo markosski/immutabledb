@@ -1720,6 +1720,189 @@ fn remap_normalized_expr(
     }
 }
 
+#[derive(Clone, Copy)]
+enum GroupedOutMap {
+    Count,
+    Sum(usize),
+    Avg(usize),
+    Min(usize),
+    Max(usize),
+}
+
+struct PreparedGroupedJitPlan {
+    key_col_types: Vec<ColumnType>,
+    val_col_names: Vec<String>,
+    val_col_types: Vec<ColumnType>,
+    consts: Vec<i64>,
+    unique_aggs: Vec<GroupedAggExprShape>,
+    out_map: Vec<GroupedOutMap>,
+}
+
+impl PreparedGroupedJitPlan {
+    fn build(
+        res: &CudaResidentSegment,
+        group_by: &[String],
+        aggs: &[AggPlanItem],
+    ) -> Result<Option<Self>, String> {
+        let mut key_col_types = Vec::with_capacity(group_by.len());
+        for col in group_by {
+            let Some(c) = res.columns.get(col) else {
+                return Ok(None);
+            };
+            key_col_types.push(cuda_col_type(c));
+        }
+
+        let mut val_col_names: Vec<String> = Vec::new();
+        let mut val_col_types: Vec<ColumnType> = Vec::new();
+        let mut val_col_idx: HashMap<String, usize> = HashMap::new();
+        let mut consts: Vec<i64> = Vec::new();
+        let mut unique_aggs: Vec<GroupedAggExprShape> = Vec::new();
+        let mut out_map: Vec<GroupedOutMap> = Vec::with_capacity(aggs.len());
+
+        let mut intern_col = |name: &str| -> Result<usize, String> {
+            if let Some(&idx) = val_col_idx.get(name) {
+                return Ok(idx);
+            }
+            let c = res
+                .columns
+                .get(name)
+                .ok_or_else(|| format!("missing column '{name}' on GPU for grouped JIT"))?;
+            let idx = val_col_names.len();
+            val_col_names.push(name.to_string());
+            val_col_types.push(cuda_col_type(c));
+            val_col_idx.insert(name.to_string(), idx);
+            Ok(idx)
+        };
+
+        for agg in aggs {
+            if agg.kind == AggKind::Count {
+                out_map.push(GroupedOutMap::Count);
+                continue;
+            }
+            let op_kind = match agg.kind {
+                AggKind::Sum | AggKind::Avg => GroupedAggOpKind::Sum,
+                AggKind::Min => GroupedAggOpKind::Min,
+                AggKind::Max => GroupedAggOpKind::Max,
+                AggKind::Count => unreachable!(),
+            };
+            let body = if let Some(cn) = agg.expr.as_ref().and_then(|e| e.as_simple_column()) {
+                let idx = intern_col(cn)?;
+                NormalizedExpr::Col(idx)
+            } else if let Some(bound) = &agg.bound {
+                let mut col_map = Vec::with_capacity(bound.col_names.len());
+                for cn in &bound.col_names {
+                    col_map.push(intern_col(cn)?);
+                }
+                let const_offset = consts.len();
+                consts.extend_from_slice(&bound.consts);
+                remap_normalized_expr(&bound.shape.body, &col_map, const_offset)
+            } else {
+                return Ok(None);
+            };
+
+            let candidate = GroupedAggExprShape {
+                kind: op_kind,
+                body,
+            };
+            let u_idx = if let Some(pos) = unique_aggs.iter().position(|u| u == &candidate) {
+                pos
+            } else {
+                let pos = unique_aggs.len();
+                unique_aggs.push(candidate);
+                pos
+            };
+            out_map.push(match agg.kind {
+                AggKind::Sum => GroupedOutMap::Sum(u_idx),
+                AggKind::Avg => GroupedOutMap::Avg(u_idx),
+                AggKind::Min => GroupedOutMap::Min(u_idx),
+                AggKind::Max => GroupedOutMap::Max(u_idx),
+                AggKind::Count => unreachable!(),
+            });
+        }
+
+        Ok(Some(Self {
+            key_col_types,
+            val_col_names,
+            val_col_types,
+            consts,
+            unique_aggs,
+            out_map,
+        }))
+    }
+
+    fn total_acc_words(&self, num_slots: usize) -> usize {
+        num_slots.saturating_mul(1 + self.unique_aggs.len())
+    }
+
+    fn shape_for(&self, num_masks: usize, num_slots: usize) -> GroupedJitShape {
+        GroupedJitShape {
+            key_col_types: self.key_col_types.clone(),
+            val_col_types: self.val_col_types.clone(),
+            num_consts: self.consts.len(),
+            aggs: self.unique_aggs.clone(),
+            num_masks,
+            num_slots,
+        }
+    }
+
+    fn alloc_out_buf(
+        &self,
+        stream: &Arc<CudaStream>,
+        num_slots: usize,
+    ) -> Result<CudaSlice<i64>, String> {
+        let total_words = self.total_acc_words(num_slots);
+        let mut init_host = vec![0i64; total_words];
+        for (a, u) in self.unique_aggs.iter().enumerate() {
+            let init_val = match u.kind {
+                GroupedAggOpKind::Sum => 0i64,
+                GroupedAggOpKind::Min => i64::MAX,
+                GroupedAggOpKind::Max => i64::MIN,
+            };
+            if init_val != 0 {
+                let base = (1 + a) * num_slots;
+                init_host[base..base + num_slots].fill(init_val);
+            }
+        }
+        stream
+            .clone_htod(&init_host)
+            .map_err(|e| format!("htod grouped out_buf failed: {e}"))
+    }
+
+    fn decode_out_buf(
+        &self,
+        host: &[i64],
+        domain: &GpuGroupDomain,
+    ) -> HashMap<Vec<i64>, Vec<PartialAggState>> {
+        let num_slots = domain.total_slots;
+        let mut groups: HashMap<Vec<i64>, Vec<PartialAggState>> = HashMap::new();
+        for g in 0..num_slots {
+            let cnt = host[g] as u64;
+            if cnt == 0 {
+                continue;
+            }
+            let mut states = Vec::with_capacity(self.out_map.len());
+            for &m in &self.out_map {
+                let st = match m {
+                    GroupedOutMap::Count => PartialAggState::Count(cnt),
+                    GroupedOutMap::Sum(u) => PartialAggState::Sum {
+                        sum: host[(1 + u) * num_slots + g],
+                        count: cnt,
+                    },
+                    GroupedOutMap::Avg(u) => PartialAggState::Avg {
+                        sum: host[(1 + u) * num_slots + g],
+                        count: cnt,
+                    },
+                    GroupedOutMap::Min(u) => PartialAggState::Min(Some(host[(1 + u) * num_slots + g])),
+                    GroupedOutMap::Max(u) => PartialAggState::Max(Some(host[(1 + u) * num_slots + g])),
+                };
+                states.push(st);
+            }
+            groups.insert(domain.decode_key(g), states);
+        }
+        groups
+    }
+}
+
 impl CudaBackend {
     fn resolve_filter_gpu(
         &mut self,
@@ -1803,6 +1986,234 @@ impl CudaBackend {
                 Ok(acc)
             }
         }
+    }
+
+    /// Execute an aggregate query across a batch of GPU-resident segments using a single
+    /// shared `out_buf` and asynchronous stream pipelining (1 HtoD + 1 DtoH for the entire
+    /// batch instead of per-segment synchronous round-trips).
+    ///
+    /// Returns `Ok(Some(out))` if executed on GPU, or `Ok(None)` if the `GROUP BY` shape
+    /// exceeds GPU shared memory and should fall back to the CPU morsel engine.
+    pub(crate) fn execute_aggs_batch(
+        &mut self,
+        segments: &[(&CudaResidentSegment, &SegmentZoneMap)],
+        filter: Option<&Filter>,
+        group_by: &[String],
+        aggs: &[AggPlanItem],
+        strategy: Strategy,
+    ) -> Result<Option<SegmentAggOutput>, String> {
+        if segments.is_empty() {
+            return Ok(Some(SegmentAggOutput {
+                groups: HashMap::new(),
+                bytes_accessed: 0,
+                cache_hits: 0,
+                cache_misses: 0,
+                jit_compiled: 0,
+            }));
+        }
+
+        let use_bsi = matches!(strategy, Strategy::Bsi | Strategy::BsiWithCache);
+        let use_cache = !matches!(strategy, Strategy::RawFusedScan | Strategy::Bsi);
+
+        // Fast Path A: Ungrouped batch where every aggregate is a Tier 2 expression.
+        // All segments accumulate asynchronously into one shared [acc, cnt] buffer per agg.
+        if group_by.is_empty()
+            && !aggs.is_empty()
+            && aggs.iter().all(|a| {
+                a.kind != AggKind::Count
+                    && a.expr.as_ref().and_then(|e| e.as_simple_column()).is_none()
+                    && a.bound.is_some()
+            })
+        {
+            let mut out_bufs = Vec::with_capacity(aggs.len());
+            for agg in aggs {
+                let bound = agg.bound.as_ref().expect("checked is_some");
+                let init_acc: i64 = match bound.shape.agg_kind {
+                    AggKind::Min => i64::MAX,
+                    AggKind::Max => i64::MIN,
+                    _ => 0,
+                };
+                let buf = self
+                    .stream
+                    .clone_htod(&[init_acc, 0i64])
+                    .map_err(|e| format!("htod batch out_buf failed: {e}"))?;
+                out_bufs.push(buf);
+            }
+
+            let mut bytes_accessed = 0usize;
+            let mut hits = 0u64;
+            let mut misses = 0u64;
+            let mut jit_compiled = 0usize;
+            // Keep any temporary/uncached mask buffers alive until final DtoH synchronizes.
+            let mut keep_alive_masks = Vec::with_capacity(segments.len());
+
+            for &(res, zm) in segments {
+                let resolved_mask = self.resolve_filter_gpu(
+                    res,
+                    Some(zm),
+                    filter,
+                    use_bsi,
+                    use_cache,
+                    &mut bytes_accessed,
+                    &mut hits,
+                    &mut misses,
+                )?;
+                for (agg_idx, agg) in aggs.iter().enumerate() {
+                    let bound = agg.bound.as_ref().expect("checked is_some");
+                    let (eb, compiled) = self.launch_jit_masked_agg_into(
+                        res,
+                        bound,
+                        &resolved_mask,
+                        &mut out_bufs[agg_idx],
+                    )?;
+                    bytes_accessed += eb;
+                    if compiled {
+                        jit_compiled += 1;
+                    }
+                }
+                keep_alive_masks.push(resolved_mask);
+            }
+
+            let mut states = Vec::with_capacity(aggs.len());
+            for (agg_idx, agg) in aggs.iter().enumerate() {
+                let bound = agg.bound.as_ref().expect("checked is_some");
+                let host = self
+                    .stream
+                    .clone_dtoh(&out_bufs[agg_idx])
+                    .map_err(|e| format!("dtoh batch out_buf failed: {e}"))?;
+                let acc = host[0];
+                let cnt = host[1] as u64;
+                let st = match bound.shape.agg_kind {
+                    AggKind::Count => PartialAggState::Count(cnt),
+                    AggKind::Sum => PartialAggState::Sum {
+                        sum: acc,
+                        count: cnt,
+                    },
+                    AggKind::Avg => PartialAggState::Avg {
+                        sum: acc,
+                        count: cnt,
+                    },
+                    AggKind::Min => PartialAggState::Min(if cnt > 0 { Some(acc) } else { None }),
+                    AggKind::Max => PartialAggState::Max(if cnt > 0 { Some(acc) } else { None }),
+                };
+                states.push(st);
+            }
+            drop(keep_alive_masks);
+
+            let mut groups = HashMap::with_capacity(1);
+            groups.insert(Vec::new(), states);
+            return Ok(Some(SegmentAggOutput {
+                groups,
+                bytes_accessed,
+                cache_hits: hits,
+                cache_misses: misses,
+                jit_compiled,
+            }));
+        }
+
+        // Fast Path B: General perfect-hash grouped batch.
+        // All segments accumulate asynchronously into ONE shared SoA out_buf (1 HtoD + 1 DtoH).
+        if !group_by.is_empty() {
+            let zms: Vec<&SegmentZoneMap> = segments.iter().map(|&(_, zm)| zm).collect();
+            if let Some(domain) =
+                GpuGroupDomain::from_zone_maps(group_by, &zms, SHARED_GROUP_MAX_WORDS)
+            {
+                if let Some(plan) = PreparedGroupedJitPlan::build(segments[0].0, group_by, aggs)? {
+                    if plan.total_acc_words(domain.total_slots) <= SHARED_GROUP_MAX_WORDS {
+                        let mut out_buf = plan.alloc_out_buf(&self.stream, domain.total_slots)?;
+                        let mut bytes_accessed = 0usize;
+                        let mut hits = 0u64;
+                        let mut misses = 0u64;
+                        let mut jit_compiled = 0usize;
+                        let mut keep_alive_masks = Vec::with_capacity(segments.len());
+
+                        for &(res, zm) in segments {
+                            let resolved_mask = self.resolve_filter_gpu(
+                                res,
+                                Some(zm),
+                                filter,
+                                use_bsi,
+                                use_cache,
+                                &mut bytes_accessed,
+                                &mut hits,
+                                &mut misses,
+                            )?;
+                            let (gb, compiled) = self.launch_jit_grouped_agg_into(
+                                res,
+                                &resolved_mask,
+                                group_by,
+                                &domain,
+                                &plan,
+                                &mut out_buf,
+                            )?;
+                            bytes_accessed += gb;
+                            if compiled {
+                                jit_compiled += 1;
+                            }
+                            keep_alive_masks.push(resolved_mask);
+                        }
+
+                        let host = self
+                            .stream
+                            .clone_dtoh(&out_buf)
+                            .map_err(|e| format!("dtoh batch grouped out_buf failed: {e}"))?;
+                        drop(keep_alive_masks);
+
+                        let groups = plan.decode_out_buf(&host, &domain);
+                        return Ok(Some(SegmentAggOutput {
+                            groups,
+                            bytes_accessed,
+                            cache_hits: hits,
+                            cache_misses: misses,
+                            jit_compiled,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // Fallback: per-segment execution (e.g. ungrouped simple BSI column aggs or
+        // single-column u8 GROUP BY without a zone-map domain).
+        let zms: Vec<&SegmentZoneMap> = segments.iter().map(|&(_, zm)| zm).collect();
+        let group_domain = GpuGroupDomain::from_zone_maps(group_by, &zms, SHARED_GROUP_MAX_WORDS);
+        let mut merged = SegmentAggOutput {
+            groups: HashMap::new(),
+            bytes_accessed: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            jit_compiled: 0,
+        };
+        for &(res, zm) in segments {
+            let Some(out) = self.execute_aggs(
+                res,
+                Some(zm),
+                group_domain.as_ref(),
+                filter,
+                group_by,
+                aggs,
+                strategy,
+            )?
+            else {
+                return Ok(None);
+            };
+            merged.bytes_accessed += out.bytes_accessed;
+            merged.cache_hits += out.cache_hits;
+            merged.cache_misses += out.cache_misses;
+            merged.jit_compiled += out.jit_compiled;
+            for (k, states) in out.groups {
+                match merged.groups.get_mut(&k) {
+                    Some(existing) => {
+                        for (a, b) in existing.iter_mut().zip(states) {
+                            a.merge(b);
+                        }
+                    }
+                    None => {
+                        merged.groups.insert(k, states);
+                    }
+                }
+            }
+        }
+        Ok(Some(merged))
     }
 
     /// Phase 3 unified Tier 1 + Tier 2 aggregate executor on CUDA (ADR-0010).
@@ -2077,27 +2488,18 @@ impl CudaBackend {
         Ok((Some(result), res.num_words * 8 + bsi.byte_len))
     }
 
-    fn gpu_jit_masked_agg(
+    fn launch_jit_masked_agg_into(
         &mut self,
         res: &CudaResidentSegment,
         bound: &BoundExpr,
         resolved_mask: &GpuResolvedMask,
-    ) -> Result<(PartialAggState, usize, bool), String> {
+        out_buf: &mut CudaSlice<i64>,
+    ) -> Result<(usize, bool), String> {
         let num_masks = resolved_mask.num_masks();
         let (func, compiled) =
             self.jit_cache
                 .get_or_compile(&self.ctx, &bound.shape, num_masks)?;
         let func = func.clone();
-
-        let init_acc: i64 = match bound.shape.agg_kind {
-            AggKind::Min => i64::MAX,
-            AggKind::Max => i64::MIN,
-            _ => 0,
-        };
-        let mut out_buf = self
-            .stream
-            .clone_htod(&[init_acc, 0i64])
-            .map_err(|e| format!("htod out_buf failed: {e}"))?;
 
         let num_words = res.num_words;
         let num_rows = res.num_rows;
@@ -2142,7 +2544,7 @@ impl CudaBackend {
         for k in &bound.consts {
             bld.arg(k);
         }
-        bld.arg(&mut out_buf);
+        bld.arg(out_buf);
 
         let work_items = if num_masks == 0 { num_rows } else { num_words };
         let cfg = LaunchConfig {
@@ -2154,7 +2556,29 @@ impl CudaBackend {
             block_dim: (BLOCK_SIZE, 1, 1),
             shared_mem_bytes: 0,
         };
-        unsafe { bld.launch(cfg) }.map_err(|e| format!("Tier 2 jit_masked_agg launch failed: {e}"))?;
+        unsafe { bld.launch(cfg) }
+            .map_err(|e| format!("Tier 2 jit_masked_agg launch failed: {e}"))?;
+        Ok((bytes_accessed, compiled))
+    }
+
+    fn gpu_jit_masked_agg(
+        &mut self,
+        res: &CudaResidentSegment,
+        bound: &BoundExpr,
+        resolved_mask: &GpuResolvedMask,
+    ) -> Result<(PartialAggState, usize, bool), String> {
+        let init_acc: i64 = match bound.shape.agg_kind {
+            AggKind::Min => i64::MAX,
+            AggKind::Max => i64::MIN,
+            _ => 0,
+        };
+        let mut out_buf = self
+            .stream
+            .clone_htod(&[init_acc, 0i64])
+            .map_err(|e| format!("htod out_buf failed: {e}"))?;
+
+        let (bytes_accessed, compiled) =
+            self.launch_jit_masked_agg_into(res, bound, resolved_mask, &mut out_buf)?;
 
         let host = self
             .stream
@@ -2179,135 +2603,18 @@ impl CudaBackend {
         Ok((state, bytes_accessed, compiled))
     }
 
-    fn gpu_jit_grouped_agg(
+    fn launch_jit_grouped_agg_into(
         &mut self,
         res: &CudaResidentSegment,
         resolved_mask: &GpuResolvedMask,
         group_by: &[String],
         domain: &GpuGroupDomain,
-        aggs: &[AggPlanItem],
-    ) -> Result<Option<(HashMap<Vec<i64>, Vec<PartialAggState>>, usize, bool)>, String> {
-        let mut key_col_types = Vec::with_capacity(group_by.len());
-        for col in group_by {
-            let Some(c) = res.columns.get(col) else {
-                return Ok(None);
-            };
-            key_col_types.push(cuda_col_type(c));
-        }
-
-        // Build unified, deduplicated aggregate plan (SUM & AVG on the same column/expr
-        // share a single accumulator; COUNT(*) shares the group's count slot).
-        #[derive(Clone, Copy)]
-        enum OutMap {
-            Count,
-            Sum(usize),
-            Avg(usize),
-            Min(usize),
-            Max(usize),
-        }
-
-        let mut val_col_names: Vec<String> = Vec::new();
-        let mut val_col_types: Vec<ColumnType> = Vec::new();
-        let mut val_col_idx: HashMap<String, usize> = HashMap::new();
-        let mut consts: Vec<i64> = Vec::new();
-        let mut unique_aggs: Vec<GroupedAggExprShape> = Vec::new();
-        let mut out_map: Vec<OutMap> = Vec::with_capacity(aggs.len());
-
-        let mut intern_col = |name: &str| -> Result<usize, String> {
-            if let Some(&idx) = val_col_idx.get(name) {
-                return Ok(idx);
-            }
-            let c = res
-                .columns
-                .get(name)
-                .ok_or_else(|| format!("missing column '{name}' on GPU for grouped JIT"))?;
-            let idx = val_col_names.len();
-            val_col_names.push(name.to_string());
-            val_col_types.push(cuda_col_type(c));
-            val_col_idx.insert(name.to_string(), idx);
-            Ok(idx)
-        };
-
-        for agg in aggs {
-            if agg.kind == AggKind::Count {
-                out_map.push(OutMap::Count);
-                continue;
-            }
-            let op_kind = match agg.kind {
-                AggKind::Sum | AggKind::Avg => GroupedAggOpKind::Sum,
-                AggKind::Min => GroupedAggOpKind::Min,
-                AggKind::Max => GroupedAggOpKind::Max,
-                AggKind::Count => unreachable!(),
-            };
-            let body = if let Some(cn) = agg.expr.as_ref().and_then(|e| e.as_simple_column()) {
-                let idx = intern_col(cn)?;
-                NormalizedExpr::Col(idx)
-            } else if let Some(bound) = &agg.bound {
-                let mut col_map = Vec::with_capacity(bound.col_names.len());
-                for cn in &bound.col_names {
-                    col_map.push(intern_col(cn)?);
-                }
-                let const_offset = consts.len();
-                consts.extend_from_slice(&bound.consts);
-                remap_normalized_expr(&bound.shape.body, &col_map, const_offset)
-            } else {
-                return Ok(None);
-            };
-
-            let candidate = GroupedAggExprShape {
-                kind: op_kind,
-                body,
-            };
-            let u_idx = if let Some(pos) = unique_aggs.iter().position(|u| u == &candidate) {
-                pos
-            } else {
-                let pos = unique_aggs.len();
-                unique_aggs.push(candidate);
-                pos
-            };
-            out_map.push(match agg.kind {
-                AggKind::Sum => OutMap::Sum(u_idx),
-                AggKind::Avg => OutMap::Avg(u_idx),
-                AggKind::Min => OutMap::Min(u_idx),
-                AggKind::Max => OutMap::Max(u_idx),
-                AggKind::Count => unreachable!(),
-            });
-        }
-
-        let num_slots = domain.total_slots;
-        let shape = GroupedJitShape {
-            key_col_types,
-            val_col_types,
-            num_consts: consts.len(),
-            aggs: unique_aggs.clone(),
-            num_masks: resolved_mask.num_masks(),
-            num_slots,
-        };
-        if shape.total_acc_words() > SHARED_GROUP_MAX_WORDS {
-            return Ok(None);
-        }
-
+        plan: &PreparedGroupedJitPlan,
+        out_buf: &mut CudaSlice<i64>,
+    ) -> Result<(usize, bool), String> {
+        let shape = plan.shape_for(resolved_mask.num_masks(), domain.total_slots);
         let (func, compiled) = self.jit_cache.get_or_compile_grouped(&self.ctx, &shape)?;
         let func = func.clone();
-
-        // Single SoA output buffer: [cnt[0..G], agg0[0..G], agg1[0..G], ...]
-        let total_words = shape.total_acc_words();
-        let mut init_host = vec![0i64; total_words];
-        for (a, u) in unique_aggs.iter().enumerate() {
-            let init_val = match u.kind {
-                GroupedAggOpKind::Sum => 0i64,
-                GroupedAggOpKind::Min => i64::MAX,
-                GroupedAggOpKind::Max => i64::MIN,
-            };
-            if init_val != 0 {
-                let base = (1 + a) * num_slots;
-                init_host[base..base + num_slots].fill(init_val);
-            }
-        }
-        let mut out_buf = self
-            .stream
-            .clone_htod(&init_host)
-            .map_err(|e| format!("htod grouped out_buf failed: {e}"))?;
 
         let num_rows = res.num_rows;
         let mut bytes_accessed = resolved_mask.num_masks() * res.num_words * 8;
@@ -2344,14 +2651,14 @@ impl CudaBackend {
                     bytes_accessed += *raw_bytes;
                     bld.arg(raw);
                 }
-                None => return Ok(None),
+                None => return Err(format!("missing group key column '{col}' on GPU")),
             }
         }
         for i in 0..domain.mins.len() {
             bld.arg(&domain.mins[i]);
             bld.arg(&domain.strides[i]);
         }
-        for name in &val_col_names {
+        for name in &plan.val_col_names {
             match res.columns.get(name) {
                 Some(CudaColumn::Bool { bitmap, byte_len }) => {
                     bytes_accessed += *byte_len;
@@ -2369,13 +2676,13 @@ impl CudaBackend {
                     bytes_accessed += *raw_bytes;
                     bld.arg(raw);
                 }
-                None => return Ok(None),
+                None => return Err(format!("missing value column '{name}' on GPU")),
             }
         }
-        for k in &consts {
+        for k in &plan.consts {
             bld.arg(k);
         }
-        bld.arg(&mut out_buf);
+        bld.arg(out_buf);
 
         let cfg = if shape.uses_register_mode() {
             LaunchConfig {
@@ -2396,38 +2703,37 @@ impl CudaBackend {
         };
         unsafe { bld.launch(cfg) }
             .map_err(|e| format!("Tier 2 jit_grouped_agg launch failed: {e}"))?;
+        Ok((bytes_accessed, compiled))
+    }
 
+    fn gpu_jit_grouped_agg(
+        &mut self,
+        res: &CudaResidentSegment,
+        resolved_mask: &GpuResolvedMask,
+        group_by: &[String],
+        domain: &GpuGroupDomain,
+        aggs: &[AggPlanItem],
+    ) -> Result<Option<(HashMap<Vec<i64>, Vec<PartialAggState>>, usize, bool)>, String> {
+        let Some(plan) = PreparedGroupedJitPlan::build(res, group_by, aggs)? else {
+            return Ok(None);
+        };
+        if plan.total_acc_words(domain.total_slots) > SHARED_GROUP_MAX_WORDS {
+            return Ok(None);
+        }
+        let mut out_buf = plan.alloc_out_buf(&self.stream, domain.total_slots)?;
+        let (bytes_accessed, compiled) = self.launch_jit_grouped_agg_into(
+            res,
+            resolved_mask,
+            group_by,
+            domain,
+            &plan,
+            &mut out_buf,
+        )?;
         let host = self
             .stream
             .clone_dtoh(&out_buf)
             .map_err(|e| format!("dtoh grouped out_buf failed: {e}"))?;
-
-        let mut groups: HashMap<Vec<i64>, Vec<PartialAggState>> = HashMap::new();
-        for g in 0..num_slots {
-            let cnt = host[g] as u64;
-            if cnt == 0 {
-                continue;
-            }
-            let mut states = Vec::with_capacity(aggs.len());
-            for &m in &out_map {
-                let st = match m {
-                    OutMap::Count => PartialAggState::Count(cnt),
-                    OutMap::Sum(u) => PartialAggState::Sum {
-                        sum: host[(1 + u) * num_slots + g],
-                        count: cnt,
-                    },
-                    OutMap::Avg(u) => PartialAggState::Avg {
-                        sum: host[(1 + u) * num_slots + g],
-                        count: cnt,
-                    },
-                    OutMap::Min(u) => PartialAggState::Min(Some(host[(1 + u) * num_slots + g])),
-                    OutMap::Max(u) => PartialAggState::Max(Some(host[(1 + u) * num_slots + g])),
-                };
-                states.push(st);
-            }
-            groups.insert(domain.decode_key(g), states);
-        }
-
+        let groups = plan.decode_out_buf(&host, domain);
         Ok(Some((groups, bytes_accessed, compiled)))
     }
 

@@ -227,6 +227,44 @@ __device__ __forceinline__ void atomic_max_i64(int64_t* addr, int64_t val) {
         old = atomicCAS(uaddr, assumed, (unsigned long long)val);
     } while (assumed != old);
 }
+
+__device__ __forceinline__ uint64_t warp_reduce_sum_u64(uint64_t v) {
+    v += __shfl_down_sync(0xffffffffU, v, 16);
+    v += __shfl_down_sync(0xffffffffU, v, 8);
+    v += __shfl_down_sync(0xffffffffU, v, 4);
+    v += __shfl_down_sync(0xffffffffU, v, 2);
+    v += __shfl_down_sync(0xffffffffU, v, 1);
+    return v;
+}
+
+__device__ __forceinline__ int64_t warp_reduce_sum_i64(int64_t v) {
+    v += __shfl_down_sync(0xffffffffU, v, 16);
+    v += __shfl_down_sync(0xffffffffU, v, 8);
+    v += __shfl_down_sync(0xffffffffU, v, 4);
+    v += __shfl_down_sync(0xffffffffU, v, 2);
+    v += __shfl_down_sync(0xffffffffU, v, 1);
+    return v;
+}
+
+__device__ __forceinline__ int64_t warp_reduce_min_i64(int64_t v) {
+    int64_t o;
+    o = __shfl_down_sync(0xffffffffU, v, 16); if (o < v) v = o;
+    o = __shfl_down_sync(0xffffffffU, v, 8);  if (o < v) v = o;
+    o = __shfl_down_sync(0xffffffffU, v, 4);  if (o < v) v = o;
+    o = __shfl_down_sync(0xffffffffU, v, 2);  if (o < v) v = o;
+    o = __shfl_down_sync(0xffffffffU, v, 1);  if (o < v) v = o;
+    return v;
+}
+
+__device__ __forceinline__ int64_t warp_reduce_max_i64(int64_t v) {
+    int64_t o;
+    o = __shfl_down_sync(0xffffffffU, v, 16); if (o > v) v = o;
+    o = __shfl_down_sync(0xffffffffU, v, 8);  if (o > v) v = o;
+    o = __shfl_down_sync(0xffffffffU, v, 4);  if (o > v) v = o;
+    o = __shfl_down_sync(0xffffffffU, v, 2);  if (o > v) v = o;
+    o = __shfl_down_sync(0xffffffffU, v, 1);  if (o > v) v = o;
+    return v;
+}
 "#;
 
 /// Generate a standalone NVRTC-compatible masked CUDA aggregation kernel
@@ -480,28 +518,41 @@ pub fn generate_grouped_agg_kernel(shape: &GroupedJitShape) -> String {
         }
         for g in 0..g_count {
             smem_merge.push_str(&format!(
-                "    if (c_{g} > 0ULL) {{\n        atomicAdd((unsigned long long*)&s_cnt[{g}], (unsigned long long)c_{g});\n"
+                "    {{\n        uint64_t _wc = warp_reduce_sum_u64(c_{g});\n"
+            ));
+            for (a, agg) in shape.aggs.iter().enumerate() {
+                let reduce_fn = match agg.kind {
+                    GroupedAggOpKind::Sum => "warp_reduce_sum_i64",
+                    GroupedAggOpKind::Min => "warp_reduce_min_i64",
+                    GroupedAggOpKind::Max => "warp_reduce_max_i64",
+                };
+                smem_merge.push_str(&format!(
+                    "        int64_t _wa{a} = {reduce_fn}(a{a}_{g});\n"
+                ));
+            }
+            smem_merge.push_str(&format!(
+                "        if ((threadIdx.x & 31) == 0 && _wc > 0ULL) {{\n            atomicAdd((unsigned long long*)&s_cnt[{g}], (unsigned long long)_wc);\n"
             ));
             for (a, agg) in shape.aggs.iter().enumerate() {
                 match agg.kind {
                     GroupedAggOpKind::Sum => {
                         smem_merge.push_str(&format!(
-                            "        atomicAdd((unsigned long long*)&s_a{a}[{g}], (unsigned long long)a{a}_{g});\n"
+                            "            atomicAdd((unsigned long long*)&s_a{a}[{g}], (unsigned long long)_wa{a});\n"
                         ));
                     }
                     GroupedAggOpKind::Min => {
                         smem_merge.push_str(&format!(
-                            "        atomic_min_i64(&s_a{a}[{g}], a{a}_{g});\n"
+                            "            atomic_min_i64(&s_a{a}[{g}], _wa{a});\n"
                         ));
                     }
                     GroupedAggOpKind::Max => {
                         smem_merge.push_str(&format!(
-                            "        atomic_max_i64(&s_a{a}[{g}], a{a}_{g});\n"
+                            "            atomic_max_i64(&s_a{a}[{g}], _wa{a});\n"
                         ));
                     }
                 }
             }
-            smem_merge.push_str("    }\n");
+            smem_merge.push_str("        }\n    }\n");
         }
 
         format!(
@@ -647,6 +698,8 @@ mod tests {
         assert!(reg_shape.uses_register_mode());
         let reg_src = generate_grouped_agg_kernel(&reg_shape);
         assert!(reg_src.contains("switch (g)"));
+        assert!(reg_src.contains("warp_reduce_sum_u64"));
+        assert!(reg_src.contains("warp_reduce_max_i64"));
         assert!(reg_src.contains("mask0[w] & mask1[w]"));
         assert!(reg_src.contains("kmin0"));
         assert!(reg_src.contains("kstride1"));

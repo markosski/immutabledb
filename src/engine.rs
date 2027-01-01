@@ -2199,33 +2199,31 @@ impl ImmutableDb {
             let Some(cuda_lock) = &self.cuda else {
                 return self.execute_cpu_aggs_batch(entries, filter, group_by, aggs, strategy);
             };
-            let zms: Vec<&SegmentZoneMap> = entries.iter().map(|e| &e.zone_map).collect();
-            let group_domain = crate::backend::cuda::GpuGroupDomain::from_zone_maps(
-                group_by,
-                &zms,
-                crate::backend::cuda::jit::SHARED_GROUP_MAX_WORDS,
-            );
             let mut acc = empty_agg_output();
             let mut fallback_entries = Vec::new();
             {
                 let mut cuda = cuda_lock.lock().unwrap();
                 let residents = self.cuda_residents.lock().unwrap();
+                let mut resident_pairs = Vec::with_capacity(entries.len());
+                let mut resident_entries = Vec::with_capacity(entries.len());
                 for entry in entries {
                     if let Some(res) = residents.get(&entry.id) {
-                        match cuda.execute_aggs(
-                            res,
-                            Some(&entry.zone_map),
-                            group_domain.as_ref(),
-                            filter,
-                            group_by,
-                            aggs,
-                            strategy,
-                        )? {
-                            Some(out) => merge_agg_outputs(&mut acc, out),
-                            None => fallback_entries.push(Arc::clone(entry)),
-                        }
+                        resident_pairs.push((res.as_ref(), &entry.zone_map));
+                        resident_entries.push(Arc::clone(entry));
                     } else {
                         fallback_entries.push(Arc::clone(entry));
+                    }
+                }
+                if !resident_pairs.is_empty() {
+                    match cuda.execute_aggs_batch(
+                        &resident_pairs,
+                        filter,
+                        group_by,
+                        aggs,
+                        strategy,
+                    )? {
+                        Some(out) => merge_agg_outputs(&mut acc, out),
+                        None => fallback_entries.extend(resident_entries),
                     }
                 }
             }
