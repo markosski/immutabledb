@@ -300,7 +300,7 @@ Measures single-user interactive / BI dashboard wake-up latency with a 500 ms id
 
 | Query | DuckDB CPU p50 (ms) | DuckDB Sirius Cold / p50 / p99 (ms) | ImmutableDB CUDA Cold / p50 / p99 (ms) | CUDA vs DuckDB CPU (p50) | CUDA vs Sirius (p50) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **TPC-H Q6** (~1.9% sel) | 34.652 | 36.054 / 35.027 / 36.248 | **7.311** / **3.971** / **4.457** | **8.73×** | **8.82×** |
-| **TPC-H Q1** (~98.6% sel) | 141.791 | 213.883 / 215.243 / 236.510 | **20.264** / **16.824** / **18.704** | **8.43×** | **12.79×** |
+| **TPC-H Q6** (~1.9% sel) | 34.652 | 36.054 / 35.027 / 36.248 | **6.996** / **1.554** / **2.222** | **22.30×** | **22.54×** |
+| **TPC-H Q1** (~98.6% sel) | 141.791 | 213.883 / 215.243 / 236.510 | 82.746* / **11.149** / **12.122** | **12.72×** | **19.31×** |
 
-*Note: In `immutabledb-sql`, Q6 executes fully on GPU via Tier 2 NVRTC JIT (`3.971 ms` p50), while 2-column `GROUP BY` (Q1) currently falls back from `CudaBackend::execute_aggs` to the optimized CPU morsel engine (`16.824 ms` p50). Adding 2-column direct-indexed `GROUP BY` to CUDA (and skipping redundant `gpu_popcount` on Q6) is the next major GPU optimization.*
+*\*Q1 cold time includes one-time NVRTC JIT compilation (`jit_compiled=1`, ~70 ms) because Q1 was run ad-hoc rather than via `PREPARE`; warm iterations incur 0 ms compile time (`min=10.193 ms`, `p50=11.149 ms`). Q6 (`min=1.280 ms`, `p50=1.554 ms`) uses fused 4-bitmap `AND` inside the Tier 2 NVRTC kernel.*
