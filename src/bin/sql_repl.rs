@@ -114,6 +114,35 @@ fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize, pause_ms: u64) 
             }
             println!();
         }
+        Ok(CatalogResponse::ParquetSchema(info)) => {
+            println!(
+                "Parquet '{}' ({} rows, {} row groups, {}/{} columns supported):",
+                info.path,
+                info.num_rows,
+                info.num_row_groups,
+                info.supported_column_count(),
+                info.columns.len()
+            );
+            println!(
+                " {:<28} | {:<24} | {:<16} | status",
+                "column", "parquet_type", "immutabledb_type"
+            );
+            println!(
+                "------------------------------+--------------------------+------------------+----------------------------------"
+            );
+            for c in &info.columns {
+                let (imm_type, status) = if c.supported {
+                    (c.sql_type_label.as_str(), "supported")
+                } else {
+                    ("-", c.sql_type_label.as_str())
+                };
+                println!(
+                    " {:<28} | {:<24} | {:<16} | {}",
+                    c.name, c.parquet_type, imm_type, status
+                );
+            }
+            println!();
+        }
         Ok(CatalogResponse::CopiedCsv {
             table,
             path,
@@ -123,6 +152,18 @@ fn run_statement(catalog: &mut Catalog, sql: &str, iters: usize, pause_ms: u64) 
         }) => {
             println!(
                 "Staged {rows_staged} rows from '{path}' into '{table}' in {load_ms:.2} ms (pending={pending_total}; run OPTIMIZE {table}; to publish)\n"
+            );
+        }
+        Ok(CatalogResponse::CopiedParquet {
+            table,
+            path,
+            rows_loaded,
+            segments_created,
+            manifest_version,
+            load_ms,
+        }) => {
+            println!(
+                "Loaded {rows_loaded} rows from '{path}' into '{table}' ({segments_created} segment(s), manifest=v{manifest_version}) in {load_ms:.2} ms\n"
             );
         }
         Ok(CatalogResponse::Query(res)) => {

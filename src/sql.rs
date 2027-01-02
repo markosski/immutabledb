@@ -1868,11 +1868,18 @@ fn parse_placeholder(p: &str) -> Result<usize, String> {
 // Catalog-Level Compliant SQL DDL & COPY Parser
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFormat {
+    Csv,
+    Parquet,
+}
+
 #[derive(Debug, Clone)]
 pub struct CopyFromSpec {
     pub table: String,
     pub columns: Vec<String>,
     pub path: String,
+    pub format: CopyFormat,
     pub has_header: bool,
     pub delimiter: u8,
 }
@@ -1897,6 +1904,9 @@ pub enum CatalogStatement {
     },
     DescribeTable {
         name: String,
+    },
+    DescribeParquet {
+        path: String,
     },
     CopyFrom(CopyFromSpec),
     Optimize {
@@ -1954,7 +1964,7 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
         return parse_alter_table_vram(trimmed);
     }
 
-    // DESCRIBE <table> / DESC <table>
+    // DESCRIBE <table> / DESC <table> / DESCRIBE '<file.parquet>'
     if upper.starts_with("DESCRIBE ") || upper.starts_with("DESC ") {
         let rest = if upper.starts_with("DESCRIBE ") {
             trimmed[9..].trim()
@@ -1962,7 +1972,14 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
             trimmed[5..].trim()
         };
         if rest.is_empty() {
-            return Err("expected table name after DESCRIBE".into());
+            return Err("expected table name or quoted Parquet file path after DESCRIBE".into());
+        }
+        if rest.len() >= 2 && rest.starts_with('\'') && rest.ends_with('\'') {
+            let path = rest[1..rest.len() - 1].replace("''", "'");
+            if path.is_empty() {
+                return Err("expected non-empty Parquet file path after DESCRIBE".into());
+            }
+            return Ok(CatalogStatement::DescribeParquet { path });
         }
         return Ok(CatalogStatement::DescribeTable {
             name: rest.to_string(),
@@ -2121,15 +2138,20 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
                 CopyTarget::File { filename } => filename.clone(),
                 other => return Err(format!("unsupported COPY target: {other:?}")),
             };
+            let mut explicit_format: Option<CopyFormat> = None;
             let mut has_header = true;
             let mut delimiter = b',';
 
             for opt in options {
                 match opt {
                     CopyOption::Format(id) => {
-                        if !id.value.eq_ignore_ascii_case("csv") {
+                        if id.value.eq_ignore_ascii_case("csv") {
+                            explicit_format = Some(CopyFormat::Csv);
+                        } else if id.value.eq_ignore_ascii_case("parquet") {
+                            explicit_format = Some(CopyFormat::Parquet);
+                        } else {
                             return Err(format!(
-                                "unsupported COPY FORMAT '{}'; currently supported: CSV",
+                                "unsupported COPY FORMAT '{}'; supported: CSV, PARQUET",
                                 id.value
                             ));
                         }
@@ -2153,6 +2175,7 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
                         delimiter = *c as u8;
                     }
                     ast::CopyLegacyOption::Csv(csv_opts) => {
+                        explicit_format = Some(CopyFormat::Csv);
                         for co in csv_opts {
                             if matches!(co, ast::CopyLegacyCsvOption::Header) {
                                 has_header = true;
@@ -2163,10 +2186,19 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
                 }
             }
 
+            let format = explicit_format.unwrap_or_else(|| {
+                if path.to_ascii_lowercase().ends_with(".parquet") {
+                    CopyFormat::Parquet
+                } else {
+                    CopyFormat::Csv
+                }
+            });
+
             Ok(CatalogStatement::CopyFrom(CopyFromSpec {
                 table,
                 columns,
                 path,
+                format,
                 has_header,
                 delimiter,
             }))

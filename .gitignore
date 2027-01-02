@@ -3,4 +3,5 @@
 *.bin
 *.csv
 *.parquet
+!samples/*.parquet
 .DS_Store

@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod datagen;
 pub mod engine;
 pub mod expr;
+pub mod parquet_io;
 pub mod persist;
 pub mod query;
 pub mod segment;

@@ -298,6 +298,14 @@ pub struct OptimizeReport {
     pub total_ms: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct StreamIngestReport {
+    pub rows_loaded: usize,
+    pub segments_created: usize,
+    pub manifest_version: u64,
+    pub load_ms: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PromotionReport {
     pub promoted_segments: usize,
@@ -1207,6 +1215,137 @@ impl ImmutableDb {
             compile_ms,
             upload_and_prewarm_ms,
             total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    /// Configured target number of rows per immutable segment.
+    #[must_use]
+    pub fn target_segment_rows(&self) -> usize {
+        self.config.target_segment_rows.max(1)
+    }
+
+    /// Stream columnar batches directly into immutable segments without staging in RAM or `pwal`.
+    ///
+    /// Each batch is compiled into immutable `.seg` segments, saved to disk when persistent,
+    /// placed into VRAM if budget permits, and published atomically via `Manifest` swap once
+    /// the entire stream succeeds. On any error, newly created segments are reclaimed and the
+    /// manifest remains unchanged.
+    ///
+    /// # Errors
+    /// Returns an error if any batch in the stream fails, segment compilation fails, or
+    /// persisting segments/manifest to disk fails.
+    pub fn ingest_stream<I>(&self, batches: I) -> Result<StreamIngestReport, String>
+    where
+        I: IntoIterator<Item = Result<ColumnarBatch, String>>,
+    {
+        let _opt_guard = self.optimize_lock.lock().expect("optimize lock poisoned");
+        let t_total = Instant::now();
+        let current = self.manifest.load_full();
+        let first_new_id = self.next_segment_id.load(Ordering::Relaxed);
+
+        let result = self.ingest_stream_inner(&current, batches, t_total);
+        if result.is_err() {
+            let next_id = self.next_segment_id.load(Ordering::Relaxed);
+            for id in first_new_id..next_id {
+                self.reclaim_retired_segment(id);
+                if let Some(p) = &self.persistence {
+                    p.remove_segment(id);
+                }
+            }
+        }
+        result
+    }
+
+    fn ingest_stream_inner<I>(
+        &self,
+        current: &Manifest,
+        batches: I,
+        t_total: Instant,
+    ) -> Result<StreamIngestReport, String>
+    where
+        I: IntoIterator<Item = Result<ColumnarBatch, String>>,
+    {
+        let chunk_size = self.config.target_segment_rows.max(1);
+        let mut new_entries: Vec<Arc<SegmentEntry>> = Vec::new();
+        let mut rows_loaded = 0usize;
+
+        for batch_res in batches {
+            let batch = batch_res?;
+            if batch.num_rows == 0 {
+                continue;
+            }
+            let mut start = 0;
+            while start < batch.num_rows {
+                let end = (start + chunk_size).min(batch.num_rows);
+                let id = self.next_segment_id.fetch_add(1, Ordering::Relaxed);
+                let seg = Arc::new(compile_columnar_slice(
+                    id,
+                    &self.schema,
+                    &batch,
+                    start,
+                    end,
+                )?);
+                let zm = SegmentZoneMap::from_segment(&seg);
+                let seg_bytes = seg.memory_breakdown().total_bytes;
+                let (tier, vram_bytes) = self.try_place_in_vram(&seg, seg_bytes, 0)?;
+                let disk_path = if let Some(p) = &self.persistence {
+                    Some(p.save_segment(&seg)?)
+                } else {
+                    None
+                };
+
+                new_entries.push(Arc::new(SegmentEntry {
+                    id: seg.id,
+                    num_rows: seg.num_rows,
+                    zone_map: zm,
+                    tier,
+                    segment: Some(seg),
+                    disk_path,
+                    vram_bytes,
+                    heat: Arc::new(AtomicU64::new(0)),
+                }));
+                rows_loaded += end - start;
+                start = end;
+            }
+        }
+
+        if rows_loaded == 0 {
+            return Ok(StreamIngestReport {
+                rows_loaded: 0,
+                segments_created: 0,
+                manifest_version: current.version,
+                load_ms: t_total.elapsed().as_secs_f64() * 1e3,
+            });
+        }
+
+        let segments_created = new_entries.len();
+        let mut next_segments = current.segments.clone();
+        next_segments.extend(new_entries);
+        next_segments.sort_by_key(|e| e.id);
+
+        let next_version = current.version + 1;
+        let checkpoint_lsn = *self.checkpoint_lsn.lock().expect("checkpoint lock poisoned");
+
+        if let Some(p) = &self.persistence {
+            let pm = PersistedManifest {
+                version: next_version,
+                next_segment_id: self.next_segment_id.load(Ordering::Relaxed),
+                checkpoint_lsn,
+                segment_ids: next_segments.iter().map(|s| s.id).collect(),
+            };
+            p.write_manifest_atomic(&pm)?;
+        }
+
+        self.manifest.store(Arc::new(Manifest {
+            version: next_version,
+            segments: next_segments,
+        }));
+
+        Ok(StreamIngestReport {
+            rows_loaded,
+            segments_created,
+            manifest_version: next_version,
+            load_ms: t_total.elapsed().as_secs_f64() * 1e3,
         })
     }
 

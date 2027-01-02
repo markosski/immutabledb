@@ -1,11 +1,13 @@
 use crate::backend::Strategy;
 use crate::engine::{EngineConfig, ImmutableDb, OptimizeReport, SqlResponse, VramBudget, VramPriority};
+use crate::parquet_io::{ParquetBatchStream, ParquetFileSchema, describe_parquet};
 use crate::persist::{
     read_json_optional, write_json_atomic, PersistedCatalog, PersistedTableMeta, StagingWal,
     TablePersistence, DEFAULT_WAL_SEGMENT_BYTES,
 };
 use crate::sql::{
-    parse_catalog_sql, CatalogStatement, CopyFromSpec, ExecutionTier, PreparedQuery, SqlQueryResult,
+    parse_catalog_sql, CatalogStatement, CopyFormat, CopyFromSpec, ExecutionTier, PreparedQuery,
+    SqlQueryResult,
 };
 use crate::storage::{ColumnBuffer, ColumnType, ColumnarBatch, TableSchema};
 use pwal::WalPartitionId;
@@ -31,11 +33,20 @@ pub enum CatalogResponse {
         table: String,
         schema: TableSchema,
     },
+    ParquetSchema(ParquetFileSchema),
     CopiedCsv {
         table: String,
         path: String,
         rows_staged: usize,
         pending_total: usize,
+        load_ms: f64,
+    },
+    CopiedParquet {
+        table: String,
+        path: String,
+        rows_loaded: usize,
+        segments_created: usize,
+        manifest_version: u64,
         load_ms: f64,
     },
     Query(SqlQueryResult),
@@ -462,21 +473,48 @@ impl Catalog {
                     schema: db.schema().clone(),
                 })
             }
-            CatalogStatement::CopyFrom(spec) => {
-                let t0 = Instant::now();
-                let db = self.get_table(&spec.table)?;
-                let batch = load_csv_columnar_batch(&spec, db.schema())?;
-                let rows_staged = batch.num_rows;
-                db.stage_bulk_batch(batch)?;
-                let pending_total = db.pending_mutations();
-                Ok(CatalogResponse::CopiedCsv {
-                    table: spec.table,
-                    path: spec.path,
-                    rows_staged,
-                    pending_total,
-                    load_ms: t0.elapsed().as_secs_f64() * 1e3,
-                })
+            CatalogStatement::DescribeParquet { path } => {
+                let info = describe_parquet(Path::new(&path))?;
+                Ok(CatalogResponse::ParquetSchema(info))
             }
+            CatalogStatement::CopyFrom(spec) => match spec.format {
+                CopyFormat::Csv => {
+                    let t0 = Instant::now();
+                    let db = self.get_table(&spec.table)?;
+                    let batch = load_csv_columnar_batch(&spec, db.schema())?;
+                    let rows_staged = batch.num_rows;
+                    db.stage_bulk_batch(batch)?;
+                    let pending_total = db.pending_mutations();
+                    Ok(CatalogResponse::CopiedCsv {
+                        table: spec.table,
+                        path: spec.path,
+                        rows_staged,
+                        pending_total,
+                        load_ms: t0.elapsed().as_secs_f64() * 1e3,
+                    })
+                }
+                CopyFormat::Parquet => {
+                    let report = {
+                        let db = self.get_table(&spec.table)?;
+                        let stream = ParquetBatchStream::open(
+                            Path::new(&spec.path),
+                            db.schema(),
+                            &spec.columns,
+                            db.target_segment_rows(),
+                        )?;
+                        db.ingest_stream(stream)?
+                    };
+                    let _ = self.rebalance_vram();
+                    Ok(CatalogResponse::CopiedParquet {
+                        table: spec.table,
+                        path: spec.path,
+                        rows_loaded: report.rows_loaded,
+                        segments_created: report.segments_created,
+                        manifest_version: report.manifest_version,
+                        load_ms: report.load_ms,
+                    })
+                }
+            },
             CatalogStatement::Optimize { table } => {
                 let table_name = self.resolve_table_name(table.as_deref())?;
                 let report = {
