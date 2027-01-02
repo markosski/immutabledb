@@ -648,14 +648,7 @@ impl ImmutableDb {
                 .columns
                 .get(col_idx)
                 .ok_or_else(|| format!("column index {col_idx} out of bounds"))?;
-            let ok = matches!(
-                (spec.col_type, val),
-                (crate::storage::ColumnType::Bool, ScalarValue::Bool(_))
-                    | (crate::storage::ColumnType::U8, ScalarValue::U8(_))
-                    | (crate::storage::ColumnType::U16, ScalarValue::U16(_))
-                    | (crate::storage::ColumnType::U32, ScalarValue::U32(_))
-            );
-            if !ok {
+            if !val.matches_column_type(spec.col_type) {
                 return Err(format!(
                     "type mismatch for column '{}': expected {:?}",
                     spec.name, spec.col_type
@@ -872,10 +865,20 @@ impl ImmutableDb {
                 }
             });
             if !is_affected && !bulk_batches.is_empty() {
-                if let Some(ColumnZoneMap::Int { min, max }) = entry.zone_map.columns.get(pk_col) {
-                    is_affected = bulk_batches
-                        .iter()
-                        .any(|b| b.max_pk >= *min && b.min_pk <= *max);
+                match entry.zone_map.columns.get(pk_col) {
+                    Some(ColumnZoneMap::Int { min, max }) => {
+                        is_affected = bulk_batches
+                            .iter()
+                            .any(|b| b.max_pk >= *min && b.min_pk <= *max);
+                    }
+                    Some(ColumnZoneMap::SignedInt { min, max }) => {
+                        let lo = (*min as u64) ^ (1u64 << 63);
+                        let hi = (*max as u64) ^ (1u64 << 63);
+                        is_affected = bulk_batches
+                            .iter()
+                            .any(|b| b.max_pk >= lo && b.min_pk <= hi);
+                    }
+                    _ => {}
                 }
             }
             if is_affected {
@@ -1806,6 +1809,13 @@ impl ImmutableDb {
             });
         }
 
+        if let Some(off) = plan.offset {
+            if off >= rows.len() {
+                rows.clear();
+            } else {
+                rows.drain(..off);
+            }
+        }
         if let Some(lim) = plan.limit {
             rows.truncate(lim);
         }
@@ -1873,6 +1883,8 @@ impl ImmutableDb {
         let total_segments = manifest.segments.len();
 
         let effective_limit = plan.limit.unwrap_or(DEFAULT_ROW_SCAN_LIMIT);
+        let offset = plan.offset.unwrap_or(0);
+        let fetch_limit = effective_limit.saturating_add(offset);
 
         if effective_limit == 0 {
             return Ok(SqlQueryResult {
@@ -1894,14 +1906,14 @@ impl ImmutableDb {
 
         let has_order = !plan.order_by.is_empty();
         let can_early_stop = !has_order;
-        let top_k_compact_threshold = effective_limit.saturating_mul(4).max(4096);
+        let top_k_compact_threshold = fetch_limit.saturating_mul(4).max(4096);
 
         let mut pruned_segments = 0usize;
         let mut cpu_segments = 0usize;
         let mut disk_segments = 0usize;
         let mut cache_hits = 0u64;
         let mut cache_misses = 0u64;
-        let mut rows: Vec<Vec<AggValue>> = Vec::with_capacity(effective_limit.min(16_384));
+        let mut rows: Vec<Vec<AggValue>> = Vec::with_capacity(fetch_limit.min(16_384));
 
         let sort_rows = |rows: &mut Vec<Vec<AggValue>>| {
             rows.sort_by(|a, b| {
@@ -1916,7 +1928,7 @@ impl ImmutableDb {
         };
 
         for entry in &manifest.segments {
-            if can_early_stop && rows.len() >= effective_limit {
+            if can_early_stop && rows.len() >= fetch_limit {
                 break;
             }
             if let Some(f) = &bound_filter {
@@ -1992,6 +2004,21 @@ impl ImmutableDb {
                             crate::segment::ColumnData::U32 { raw, .. } => {
                                 AggValue::Int(raw.as_slice()[row_idx] as i64)
                             }
+                            crate::segment::ColumnData::U64 { raw, .. } => {
+                                AggValue::Int(raw.as_slice()[row_idx] as i64)
+                            }
+                            crate::segment::ColumnData::I8 { raw, .. } => {
+                                AggValue::Int(i64::from(raw.as_slice()[row_idx]))
+                            }
+                            crate::segment::ColumnData::I16 { raw, .. } => {
+                                AggValue::Int(i64::from(raw.as_slice()[row_idx]))
+                            }
+                            crate::segment::ColumnData::I32 { raw, .. } => {
+                                AggValue::Int(i64::from(raw.as_slice()[row_idx]))
+                            }
+                            crate::segment::ColumnData::I64 { raw, .. } => {
+                                AggValue::Int(raw.as_slice()[row_idx])
+                            }
                         },
                         BoundSegProj::Expr { bound, cols } => AggValue::Int(eval_norm_row(
                             &bound.shape.body,
@@ -2005,12 +2032,12 @@ impl ImmutableDb {
 
             let mut push_row = |row_idx: usize| -> bool {
                 rows.push(materialize_row(row_idx));
-                if can_early_stop && rows.len() >= effective_limit {
+                if can_early_stop && rows.len() >= fetch_limit {
                     return true;
                 }
                 if has_order && rows.len() >= top_k_compact_threshold {
                     sort_rows(&mut rows);
-                    rows.truncate(effective_limit);
+                    rows.truncate(fetch_limit);
                 }
                 false
             };
@@ -2042,6 +2069,13 @@ impl ImmutableDb {
 
         if has_order {
             sort_rows(&mut rows);
+        }
+        if offset > 0 {
+            if offset >= rows.len() {
+                rows.clear();
+            } else {
+                rows.drain(..offset);
+            }
         }
         rows.truncate(effective_limit);
 

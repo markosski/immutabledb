@@ -212,6 +212,115 @@ impl BitSlicedIndex {
         }
     }
 
+    pub fn from_u64(values: &[u64], bit_width: usize) -> Self {
+        assert!(bit_width <= 64);
+        let num_rows = values.len();
+        let num_words = Bitmap::word_count_for(num_rows);
+        let mut raw_slices: Vec<AlignedVec<u64>> = (0..bit_width)
+            .map(|_| AlignedVec::new_zeroed(num_words))
+            .collect();
+
+        let chunk_words = 4096;
+        let num_chunks = num_words.div_ceil(chunk_words);
+        let chunk_results: Vec<Vec<Vec<u64>>> = (0..num_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let w_start = c * chunk_words;
+                let w_end = (w_start + chunk_words).min(num_words);
+                let len = w_end - w_start;
+                let mut local = vec![vec![0u64; len]; bit_width];
+                for (offset, w) in (w_start..w_end).enumerate() {
+                    let row_start = w * 64;
+                    let row_end = (row_start + 64).min(num_rows);
+                    for r in row_start..row_end {
+                        let v = values[r];
+                        let bit_pos = 1u64 << (r - row_start);
+                        for k in 0..bit_width {
+                            if (v >> k) & 1 != 0 {
+                                local[k][offset] |= bit_pos;
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+
+        for (c, local) in chunk_results.into_iter().enumerate() {
+            let w_start = c * chunk_words;
+            for k in 0..bit_width {
+                let dst = &mut raw_slices[k][w_start..w_start + local[k].len()];
+                dst.copy_from_slice(&local[k]);
+            }
+        }
+
+        let slices = raw_slices
+            .into_iter()
+            .map(|w| Bitmap::from_words(num_rows, w))
+            .collect();
+        Self {
+            num_rows,
+            bit_width,
+            slices,
+        }
+    }
+
+    /// Build an order-preserving BSI for `i8` by flipping the MSB (`v ^ 0x80`).
+    pub fn from_i8(values: &[i8]) -> Self {
+        let encoded: Vec<u8> = values.iter().map(|&v| (v as u8) ^ 0x80).collect();
+        Self::from_u8(&encoded, 8)
+    }
+
+    /// Build an order-preserving BSI for `i16` by flipping the MSB (`v ^ 0x8000`).
+    pub fn from_i16(values: &[i16]) -> Self {
+        let encoded: Vec<u16> = values.iter().map(|&v| (v as u16) ^ 0x8000).collect();
+        Self::from_u16(&encoded, 16)
+    }
+
+    /// Build an order-preserving BSI for `i32` by flipping the MSB (`v ^ 0x8000_0000`).
+    pub fn from_i32(values: &[i32]) -> Self {
+        let encoded: Vec<u32> = values.iter().map(|&v| (v as u32) ^ 0x8000_0000).collect();
+        Self::from_u32(&encoded, 32)
+    }
+
+    /// Build an order-preserving BSI for `i64` by flipping the MSB (`v ^ (1 << 63)`).
+    pub fn from_i64(values: &[i64]) -> Self {
+        let encoded: Vec<u64> = values
+            .iter()
+            .map(|&v| (v as u64) ^ 0x8000_0000_0000_0000)
+            .collect();
+        Self::from_u64(&encoded, 64)
+    }
+
+    #[inline]
+    pub fn encode_signed(value: i64, bits: u32) -> u64 {
+        match bits {
+            8 => ((value as i8) as u8 ^ 0x80) as u64,
+            16 => ((value as i16) as u16 ^ 0x8000) as u64,
+            32 => ((value as i32) as u32 ^ 0x8000_0000) as u64,
+            64 => (value as u64) ^ 0x8000_0000_0000_0000,
+            _ => unreachable!("unsupported signed BSI bit width {bits}"),
+        }
+    }
+
+    #[inline]
+    pub fn decode_signed(encoded: u64, bits: u32) -> i64 {
+        match bits {
+            8 => ((encoded as u8) ^ 0x80) as i8 as i64,
+            16 => ((encoded as u16) ^ 0x8000) as i16 as i64,
+            32 => ((encoded as u32) ^ 0x8000_0000) as i32 as i64,
+            64 => (encoded ^ 0x8000_0000_0000_0000) as i64,
+            _ => unreachable!("unsupported signed BSI bit width {bits}"),
+        }
+    }
+
+    /// Convert an unsigned sum of MSB-flipped signed values back to the exact signed `i64` sum.
+    #[inline]
+    pub fn decode_signed_sum(encoded_sum: u64, count: u64, bits: u32) -> i64 {
+        let sign_bit = 1u64 << (bits - 1);
+        encoded_sum.wrapping_sub(count.wrapping_mul(sign_bit)) as i64
+    }
+
     #[inline]
     pub fn num_rows(&self) -> usize {
         self.num_rows
@@ -427,7 +536,7 @@ impl BitSlicedIndex {
                     let e = (s + chunk).min(m_words.len());
                     crate::simd::bsi_sum_masked_range(&slice_refs, m_words, s, e)
                 })
-                .sum()
+                .reduce(|| 0u64, |a, b| a.wrapping_add(b))
         } else {
             crate::simd::bsi_sum_masked_range(&slice_refs, m_words, 0, m_words.len())
         }
@@ -535,5 +644,81 @@ mod tests {
         assert_eq!(bsi.max_masked(&btw), expected_max);
         assert_eq!(bsi.min_masked(&Bitmap::new_zeroed(vals.len())), None);
         assert_eq!(bsi.max_masked(&Bitmap::new_zeroed(vals.len())), None);
+    }
+
+    #[test]
+    fn signed_and_64bit_bsi_comparisons_sum_minmax_match_raw() {
+        let vals_i8: Vec<i8> = (-128i8..=127i8).cycle().take(1000).collect();
+        let bsi8 = BitSlicedIndex::from_i8(&vals_i8);
+        let ge_neg10 = bsi8.gte(BitSlicedIndex::encode_signed(-10, 8));
+        let exp_ge_neg10 = vals_i8.iter().filter(|&&v| v >= -10).count() as u64;
+        assert_eq!(ge_neg10.count_ones(), exp_ge_neg10);
+
+        let btw_8 = bsi8.between(
+            BitSlicedIndex::encode_signed(-50, 8),
+            BitSlicedIndex::encode_signed(25, 8),
+        );
+        let exp_sum_8: i64 = vals_i8
+            .iter()
+            .filter(|&&v| (-50..=25).contains(&v))
+            .map(|&v| i64::from(v))
+            .sum();
+        let got_sum_8 = BitSlicedIndex::decode_signed_sum(
+            bsi8.sum_masked(&btw_8),
+            btw_8.count_ones(),
+            8,
+        );
+        assert_eq!(got_sum_8, exp_sum_8);
+        assert_eq!(
+            bsi8.min_masked(&btw_8)
+                .map(|x| BitSlicedIndex::decode_signed(x, 8)),
+            Some(-50)
+        );
+        assert_eq!(
+            bsi8.max_masked(&btw_8)
+                .map(|x| BitSlicedIndex::decode_signed(x, 8)),
+            Some(25)
+        );
+
+        let vals_i64: Vec<i64> = vec![
+            i64::MIN,
+            -1_000_000_000_000,
+            -1,
+            0,
+            42,
+            435_090_932_899_640_449,
+            i64::MAX,
+        ];
+        let bsi64 = BitSlicedIndex::from_i64(&vals_i64);
+        let eq_uid = bsi64.eq(BitSlicedIndex::encode_signed(435_090_932_899_640_449, 64));
+        assert_eq!(eq_uid.count_ones(), 1);
+        assert!(eq_uid.get(5));
+
+        let neg_mask = bsi64.lt(BitSlicedIndex::encode_signed(0, 64));
+        assert_eq!(neg_mask.count_ones(), 3);
+        assert_eq!(
+            bsi64
+                .min_masked(&neg_mask)
+                .map(|x| BitSlicedIndex::decode_signed(x, 64)),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            bsi64
+                .max_masked(&neg_mask)
+                .map(|x| BitSlicedIndex::decode_signed(x, 64)),
+            Some(-1)
+        );
+
+        let sub_mask = bsi64.between(
+            BitSlicedIndex::encode_signed(-1_000_000_000_000, 64),
+            BitSlicedIndex::encode_signed(435_090_932_899_640_449, 64),
+        );
+        let exp_sum_64: i64 = -1_000_000_000_000i64 - 1 + 42 + 435_090_932_899_640_449;
+        let got_sum_64 = BitSlicedIndex::decode_signed_sum(
+            bsi64.sum_masked(&sub_mask),
+            sub_mask.count_ones(),
+            64,
+        );
+        assert_eq!(got_sum_64, exp_sum_64);
     }
 }

@@ -172,13 +172,26 @@ fn col_ptr_type(ct: ColumnType) -> &'static str {
         ColumnType::U8 => "const uint8_t*",
         ColumnType::U16 => "const uint16_t*",
         ColumnType::U32 => "const uint32_t*",
+        ColumnType::U64 => "const uint64_t*",
+        ColumnType::I8 => "const int8_t*",
+        ColumnType::I16 => "const int16_t*",
+        ColumnType::I32 | ColumnType::Date => "const int32_t*",
+        ColumnType::I64 | ColumnType::Timestamp => "const int64_t*",
     }
 }
 
 fn emit_key_read_cuda(idx: usize, ct: ColumnType) -> String {
     match ct {
         ColumnType::Bool => format!("((uint64_t)((gk{idx}[r >> 6] >> (r & 63)) & 1ULL))"),
-        ColumnType::U8 | ColumnType::U16 | ColumnType::U32 => format!("((uint64_t)gk{idx}[r])"),
+        ColumnType::U8 | ColumnType::U16 | ColumnType::U32 | ColumnType::U64 => {
+            format!("((uint64_t)gk{idx}[r])")
+        }
+        ColumnType::I8
+        | ColumnType::I16
+        | ColumnType::I32
+        | ColumnType::I64
+        | ColumnType::Date
+        | ColumnType::Timestamp => format!("((uint64_t)(int64_t)gk{idx}[r])"),
     }
 }
 
@@ -186,7 +199,16 @@ fn emit_expr_cuda(expr: &NormalizedExpr, col_types: &[ColumnType]) -> String {
     match expr {
         NormalizedExpr::Col(idx) => match col_types[*idx] {
             ColumnType::Bool => format!("((int64_t)((c{idx}[r >> 6] >> (r & 63)) & 1ULL))"),
-            ColumnType::U8 | ColumnType::U16 | ColumnType::U32 => format!("((int64_t)c{idx}[r])"),
+            ColumnType::U8
+            | ColumnType::U16
+            | ColumnType::U32
+            | ColumnType::U64
+            | ColumnType::I8
+            | ColumnType::I16
+            | ColumnType::I32
+            | ColumnType::I64
+            | ColumnType::Date
+            | ColumnType::Timestamp => format!("((int64_t)c{idx}[r])"),
         },
         NormalizedExpr::Const(idx) => format!("k{idx}"),
         NormalizedExpr::Binary { left, op, right } => {
@@ -206,6 +228,9 @@ const CUDA_PREAMBLE: &str = r#"typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
+typedef signed char int8_t;
+typedef short int16_t;
+typedef int int32_t;
 typedef long long int64_t;
 
 __device__ __forceinline__ void atomic_min_i64(int64_t* addr, int64_t val) {

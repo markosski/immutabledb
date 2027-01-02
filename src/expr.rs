@@ -291,7 +291,7 @@ pub enum PartialAggState {
     Sum { sum: i64, count: u64 },
     Min(Option<i64>),
     Max(Option<i64>),
-    Avg { sum: i64, count: u64 },
+    Avg { sum: i128, count: u64 },
 }
 
 impl PartialAggState {
@@ -381,6 +381,11 @@ pub(crate) fn eval_norm_row(
             ColumnData::U8 { raw, .. } => raw.as_slice()[row] as i64,
             ColumnData::U16 { raw, .. } => raw.as_slice()[row] as i64,
             ColumnData::U32 { raw, .. } => raw.as_slice()[row] as i64,
+            ColumnData::U64 { raw, .. } => raw.as_slice()[row] as i64,
+            ColumnData::I8 { raw, .. } => raw.as_slice()[row] as i64,
+            ColumnData::I16 { raw, .. } => raw.as_slice()[row] as i64,
+            ColumnData::I32 { raw, .. } => raw.as_slice()[row] as i64,
+            ColumnData::I64 { raw, .. } => raw.as_slice()[row],
         },
         NormalizedExpr::Const(idx) => consts[*idx],
         NormalizedExpr::Binary { left, op, right } => {
@@ -441,6 +446,34 @@ pub(crate) fn eval_norm_batch_contig(
                 for i in 0..EXPR_BATCH {
                     out[i] = src[i] as i64;
                 }
+            }
+            ColumnData::U64 { raw, .. } => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
+            ColumnData::I8 { raw, .. } => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
+            ColumnData::I16 { raw, .. } => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
+            ColumnData::I32 { raw, .. } => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
+            ColumnData::I64 { raw, .. } => {
+                let src = &raw[base..base + EXPR_BATCH];
+                out.copy_from_slice(src);
             }
         },
         NormalizedExpr::Const(idx) => {
@@ -512,6 +545,36 @@ pub(crate) fn eval_norm_batch_sel(
                     out[i] = raw[sel[i]] as i64;
                 }
             }
+            ColumnData::U64 { raw, .. } => {
+                let raw = raw.as_slice();
+                for i in 0..len {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+            ColumnData::I8 { raw, .. } => {
+                let raw = raw.as_slice();
+                for i in 0..len {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+            ColumnData::I16 { raw, .. } => {
+                let raw = raw.as_slice();
+                for i in 0..len {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+            ColumnData::I32 { raw, .. } => {
+                let raw = raw.as_slice();
+                for i in 0..len {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+            ColumnData::I64 { raw, .. } => {
+                let raw = raw.as_slice();
+                for i in 0..len {
+                    out[i] = raw[sel[i]];
+                }
+            }
         },
         NormalizedExpr::Const(idx) => {
             out[..len].fill(consts[*idx]);
@@ -555,10 +618,18 @@ fn reduce_batch_into(local: &mut PartialAggState, vals: &[i64]) {
     }
     match local {
         PartialAggState::Count(cnt) => *cnt += n as u64,
-        PartialAggState::Sum { sum, count } | PartialAggState::Avg { sum, count } => {
+        PartialAggState::Sum { sum, count } => {
             let mut acc = 0i64;
             for &v in vals {
                 acc = acc.wrapping_add(v);
+            }
+            *sum = sum.wrapping_add(acc);
+            *count += n as u64;
+        }
+        PartialAggState::Avg { sum, count } => {
+            let mut acc = 0i128;
+            for &v in vals {
+                acc += i128::from(v);
             }
             *sum = sum.wrapping_add(acc);
             *count += n as u64;
@@ -776,7 +847,10 @@ fn try_eval_fused_mul_sum(
 
     Some(match bound.shape.agg_kind {
         AggKind::Sum => PartialAggState::Sum { sum, count },
-        AggKind::Avg => PartialAggState::Avg { sum, count },
+        AggKind::Avg => PartialAggState::Avg {
+            sum: i128::from(sum),
+            count,
+        },
         _ => unreachable!(),
     })
 }

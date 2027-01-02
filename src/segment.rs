@@ -26,6 +26,26 @@ pub enum ColumnData {
         raw: AlignedVec<u32>,
         bsi: Option<BitSlicedIndex>,
     },
+    U64 {
+        raw: AlignedVec<u64>,
+        bsi: Option<BitSlicedIndex>,
+    },
+    I8 {
+        raw: AlignedVec<i8>,
+        bsi: Option<BitSlicedIndex>,
+    },
+    I16 {
+        raw: AlignedVec<i16>,
+        bsi: Option<BitSlicedIndex>,
+    },
+    I32 {
+        raw: AlignedVec<i32>,
+        bsi: Option<BitSlicedIndex>,
+    },
+    I64 {
+        raw: AlignedVec<i64>,
+        bsi: Option<BitSlicedIndex>,
+    },
 }
 
 impl ColumnData {
@@ -36,6 +56,11 @@ impl ColumnData {
             ColumnData::U8 { raw, .. } => raw.byte_len(),
             ColumnData::U16 { raw, .. } => raw.byte_len(),
             ColumnData::U32 { raw, .. } => raw.byte_len(),
+            ColumnData::U64 { raw, .. } => raw.byte_len(),
+            ColumnData::I8 { raw, .. } => raw.byte_len(),
+            ColumnData::I16 { raw, .. } => raw.byte_len(),
+            ColumnData::I32 { raw, .. } => raw.byte_len(),
+            ColumnData::I64 { raw, .. } => raw.byte_len(),
         }
     }
 
@@ -44,7 +69,12 @@ impl ColumnData {
             ColumnData::Bool { .. } => 0,
             ColumnData::U8 { bsi, .. }
             | ColumnData::U16 { bsi, .. }
-            | ColumnData::U32 { bsi, .. } => bsi.as_ref().map(|b| b.byte_len()).unwrap_or(0),
+            | ColumnData::U32 { bsi, .. }
+            | ColumnData::U64 { bsi, .. }
+            | ColumnData::I8 { bsi, .. }
+            | ColumnData::I16 { bsi, .. }
+            | ColumnData::I32 { bsi, .. }
+            | ColumnData::I64 { bsi, .. } => bsi.as_ref().map(|b| b.byte_len()).unwrap_or(0),
         }
     }
 
@@ -142,6 +172,36 @@ impl Segment {
                     bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
                     eq_count: 0,
                 },
+                ColumnData::U64 { bsi, .. } => ColumnMeta {
+                    name: name.clone(),
+                    kind: ColumnKind::U64,
+                    bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
+                    eq_count: 0,
+                },
+                ColumnData::I8 { bsi, .. } => ColumnMeta {
+                    name: name.clone(),
+                    kind: ColumnKind::I8,
+                    bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
+                    eq_count: 0,
+                },
+                ColumnData::I16 { bsi, .. } => ColumnMeta {
+                    name: name.clone(),
+                    kind: ColumnKind::I16,
+                    bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
+                    eq_count: 0,
+                },
+                ColumnData::I32 { bsi, .. } => ColumnMeta {
+                    name: name.clone(),
+                    kind: ColumnKind::I32,
+                    bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
+                    eq_count: 0,
+                },
+                ColumnData::I64 { bsi, .. } => ColumnMeta {
+                    name: name.clone(),
+                    kind: ColumnKind::I64,
+                    bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
+                    eq_count: 0,
+                },
             };
             col_metas.push(meta);
         }
@@ -189,6 +249,46 @@ impl Segment {
                     }
                 }
                 ColumnData::U32 { raw, bsi } => {
+                    w.write_all(raw.as_bytes())?;
+                    if let Some(b) = bsi {
+                        for s in b.slices() {
+                            write_u64_slice(&mut w, s.words())?;
+                        }
+                    }
+                }
+                ColumnData::U64 { raw, bsi } => {
+                    w.write_all(raw.as_bytes())?;
+                    if let Some(b) = bsi {
+                        for s in b.slices() {
+                            write_u64_slice(&mut w, s.words())?;
+                        }
+                    }
+                }
+                ColumnData::I8 { raw, bsi } => {
+                    w.write_all(raw.as_bytes())?;
+                    if let Some(b) = bsi {
+                        for s in b.slices() {
+                            write_u64_slice(&mut w, s.words())?;
+                        }
+                    }
+                }
+                ColumnData::I16 { raw, bsi } => {
+                    w.write_all(raw.as_bytes())?;
+                    if let Some(b) = bsi {
+                        for s in b.slices() {
+                            write_u64_slice(&mut w, s.words())?;
+                        }
+                    }
+                }
+                ColumnData::I32 { raw, bsi } => {
+                    w.write_all(raw.as_bytes())?;
+                    if let Some(b) = bsi {
+                        for s in b.slices() {
+                            write_u64_slice(&mut w, s.words())?;
+                        }
+                    }
+                }
+                ColumnData::I64 { raw, bsi } => {
                     w.write_all(raw.as_bytes())?;
                     if let Some(b) = bsi {
                         for s in b.slices() {
@@ -279,18 +379,34 @@ impl Segment {
                     ColumnData::U16 { raw, bsi }
                 }
                 ColumnKind::U32 => {
-                    let raw = read_u32_aligned(&mut r, num_rows)?;
-                    let bsi = if cm.bsi_width > 0 {
-                        let mut slices = Vec::with_capacity(cm.bsi_width);
-                        for _ in 0..cm.bsi_width {
-                            let words = read_u64_aligned(&mut r, num_words)?;
-                            slices.push(Bitmap::from_words(num_rows, words));
-                        }
-                        Some(BitSlicedIndex::from_parts(num_rows, slices))
-                    } else {
-                        None
-                    };
+                    let raw = read_aligned::<u32, _>(&mut r, num_rows)?;
+                    let bsi = read_bsi_opt(&mut r, num_rows, num_words, cm.bsi_width)?;
                     ColumnData::U32 { raw, bsi }
+                }
+                ColumnKind::U64 => {
+                    let raw = read_aligned::<u64, _>(&mut r, num_rows)?;
+                    let bsi = read_bsi_opt(&mut r, num_rows, num_words, cm.bsi_width)?;
+                    ColumnData::U64 { raw, bsi }
+                }
+                ColumnKind::I8 => {
+                    let raw = read_aligned::<i8, _>(&mut r, num_rows)?;
+                    let bsi = read_bsi_opt(&mut r, num_rows, num_words, cm.bsi_width)?;
+                    ColumnData::I8 { raw, bsi }
+                }
+                ColumnKind::I16 => {
+                    let raw = read_aligned::<i16, _>(&mut r, num_rows)?;
+                    let bsi = read_bsi_opt(&mut r, num_rows, num_words, cm.bsi_width)?;
+                    ColumnData::I16 { raw, bsi }
+                }
+                ColumnKind::I32 => {
+                    let raw = read_aligned::<i32, _>(&mut r, num_rows)?;
+                    let bsi = read_bsi_opt(&mut r, num_rows, num_words, cm.bsi_width)?;
+                    ColumnData::I32 { raw, bsi }
+                }
+                ColumnKind::I64 => {
+                    let raw = read_aligned::<i64, _>(&mut r, num_rows)?;
+                    let bsi = read_bsi_opt(&mut r, num_rows, num_words, cm.bsi_width)?;
+                    ColumnData::I64 { raw, bsi }
                 }
             };
             seg.add_column(cm.name, col);
@@ -306,6 +422,11 @@ enum ColumnKind {
     U8,
     U16,
     U32,
+    U64,
+    I8,
+    I16,
+    I32,
+    I64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -351,10 +472,29 @@ fn read_u16_aligned<R: Read>(r: &mut R, len: usize) -> io::Result<AlignedVec<u16
     Ok(out)
 }
 
-fn read_u32_aligned<R: Read>(r: &mut R, len: usize) -> io::Result<AlignedVec<u32>> {
-    let mut out = AlignedVec::<u32>::new_zeroed(len);
+fn read_bsi_opt<R: Read>(
+    r: &mut R,
+    num_rows: usize,
+    num_words: usize,
+    bsi_width: usize,
+) -> io::Result<Option<BitSlicedIndex>> {
+    if bsi_width == 0 {
+        return Ok(None);
+    }
+    let mut slices = Vec::with_capacity(bsi_width);
+    for _ in 0..bsi_width {
+        let words = read_u64_aligned(r, num_words)?;
+        slices.push(Bitmap::from_words(num_rows, words));
+    }
+    Ok(Some(BitSlicedIndex::from_parts(num_rows, slices)))
+}
+
+fn read_aligned<T: Copy + Default, R: Read>(r: &mut R, len: usize) -> io::Result<AlignedVec<T>> {
+    let mut out = AlignedVec::<T>::new_zeroed(len);
+    // SAFETY: T is a plain primitive integer type; writing initialized bytes into
+    // an aligned buffer of `len` elements is valid.
     let bytes = unsafe {
-        std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * std::mem::size_of::<u32>())
+        std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * std::mem::size_of::<T>())
     };
     r.read_exact(bytes)?;
     Ok(out)

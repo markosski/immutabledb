@@ -31,10 +31,6 @@ name = "immutabledb-tpch"
 path = "src/bin/tpch.rs"
 
 [[bin]]
-name = "immutabledb-phase2"
-path = "src/bin/phase2_demo.rs"
-
-[[bin]]
 name = "immutabledb-sql"
 path = "src/bin/sql_repl.rs"
 

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 pub enum ColumnZoneMap {
     Bool { has_true: bool, has_false: bool },
     Int { min: u64, max: u64 },
+    SignedInt { min: i64, max: i64 },
 }
 
 /// Lightweight per-segment min/max metadata kept resident in Host RAM
@@ -85,6 +86,80 @@ impl SegmentZoneMap {
                         max: max as u64,
                     }
                 }
+                ColumnData::U64 { raw, .. } => {
+                    let mut min = u64::MAX;
+                    let mut max = u64::MIN;
+                    for &v in raw.as_slice() {
+                        if v < min {
+                            min = v;
+                        }
+                        if v > max {
+                            max = v;
+                        }
+                    }
+                    ColumnZoneMap::Int { min, max }
+                }
+                ColumnData::I8 { raw, .. } => {
+                    let mut min = i8::MAX;
+                    let mut max = i8::MIN;
+                    for &v in raw.as_slice() {
+                        if v < min {
+                            min = v;
+                        }
+                        if v > max {
+                            max = v;
+                        }
+                    }
+                    ColumnZoneMap::SignedInt {
+                        min: i64::from(min),
+                        max: i64::from(max),
+                    }
+                }
+                ColumnData::I16 { raw, .. } => {
+                    let mut min = i16::MAX;
+                    let mut max = i16::MIN;
+                    for &v in raw.as_slice() {
+                        if v < min {
+                            min = v;
+                        }
+                        if v > max {
+                            max = v;
+                        }
+                    }
+                    ColumnZoneMap::SignedInt {
+                        min: i64::from(min),
+                        max: i64::from(max),
+                    }
+                }
+                ColumnData::I32 { raw, .. } => {
+                    let mut min = i32::MAX;
+                    let mut max = i32::MIN;
+                    for &v in raw.as_slice() {
+                        if v < min {
+                            min = v;
+                        }
+                        if v > max {
+                            max = v;
+                        }
+                    }
+                    ColumnZoneMap::SignedInt {
+                        min: i64::from(min),
+                        max: i64::from(max),
+                    }
+                }
+                ColumnData::I64 { raw, .. } => {
+                    let mut min = i64::MAX;
+                    let mut max = i64::MIN;
+                    for &v in raw.as_slice() {
+                        if v < min {
+                            min = v;
+                        }
+                        if v > max {
+                            max = v;
+                        }
+                    }
+                    ColumnZoneMap::SignedInt { min, max }
+                }
             };
             columns.insert(name.clone(), zm);
         }
@@ -102,6 +177,11 @@ impl SegmentZoneMap {
         }
         match self.columns.get(pk_col) {
             Some(ColumnZoneMap::Int { min, max }) => key >= *min && key <= *max,
+            Some(ColumnZoneMap::SignedInt { min, max }) => {
+                let lo = (*min as u64) ^ (1u64 << 63);
+                let hi = (*max as u64) ^ (1u64 << 63);
+                key >= lo && key <= hi
+            }
             _ => true,
         }
     }
@@ -174,6 +254,72 @@ impl SegmentZoneMap {
                         }
                     }
                 },
+                Some(ColumnZoneMap::SignedInt { min, max }) => {
+                    let lo = i128::from(*min);
+                    let hi_zm = i128::from(*max);
+                    let v = i128::from(*value);
+                    match op {
+                        CompareOp::Eq => v >= lo && v <= hi_zm,
+                        CompareOp::Ne => !(lo == v && hi_zm == v),
+                        CompareOp::Lt => lo < v,
+                        CompareOp::LtEq => lo <= v,
+                        CompareOp::Gt => hi_zm > v,
+                        CompareOp::GtEq => hi_zm >= v,
+                        CompareOp::Between => {
+                            let h = i128::from(high.unwrap_or(*value));
+                            if v > h {
+                                false
+                            } else {
+                                hi_zm >= v && lo <= h
+                            }
+                        }
+                    }
+                }
+                _ => true,
+            },
+            Predicate::SignedInt {
+                column,
+                op,
+                value,
+                high,
+            } => match self.columns.get(column) {
+                Some(ColumnZoneMap::SignedInt { min, max }) => match op {
+                    CompareOp::Eq => *value >= *min && *value <= *max,
+                    CompareOp::Ne => !(*min == *value && *max == *value),
+                    CompareOp::Lt => *min < *value,
+                    CompareOp::LtEq => *min <= *value,
+                    CompareOp::Gt => *max > *value,
+                    CompareOp::GtEq => *max >= *value,
+                    CompareOp::Between => {
+                        let hi = high.unwrap_or(*value);
+                        if *value > hi {
+                            false
+                        } else {
+                            *max >= *value && *min <= hi
+                        }
+                    }
+                },
+                Some(ColumnZoneMap::Int { min, max }) => {
+                    let lo = i128::from(*min);
+                    let hi_zm = i128::from(*max);
+                    let v = i128::from(*value);
+                    match op {
+                        CompareOp::Eq => v >= lo && v <= hi_zm,
+                        CompareOp::Ne => !(lo == v && hi_zm == v),
+                        CompareOp::Lt => lo < v,
+                        CompareOp::LtEq => lo <= v,
+                        CompareOp::Gt => hi_zm > v,
+                        CompareOp::GtEq => hi_zm >= v,
+                        CompareOp::Between => {
+                            let h = i128::from(high.unwrap_or(*value));
+                            if v > h {
+                                false
+                            } else {
+                                hi_zm >= v && lo <= h
+                            }
+                        }
+                    }
+                }
                 _ => true,
             },
         }
@@ -204,6 +350,26 @@ impl SegmentZoneMap {
                 high,
             } => match self.columns.get(column) {
                 Some(ColumnZoneMap::Int { min, max }) => match op {
+                    CompareOp::Eq => *min == *value && *max == *value,
+                    CompareOp::Ne => *value < *min || *value > *max,
+                    CompareOp::Lt => *max < *value,
+                    CompareOp::LtEq => *max <= *value,
+                    CompareOp::Gt => *min > *value,
+                    CompareOp::GtEq => *min >= *value,
+                    CompareOp::Between => {
+                        let hi = high.unwrap_or(*value);
+                        *min >= *value && *max <= hi
+                    }
+                },
+                _ => false,
+            },
+            Predicate::SignedInt {
+                column,
+                op,
+                value,
+                high,
+            } => match self.columns.get(column) {
+                Some(ColumnZoneMap::SignedInt { min, max }) => match op {
                     CompareOp::Eq => *min == *value && *max == *value,
                     CompareOp::Ne => *value < *min || *value > *max,
                     CompareOp::Lt => *max < *value,
@@ -282,5 +448,36 @@ mod tests {
             col("age").gt(50),
             col("active").is_true(),
         ])));
+    }
+
+    #[test]
+    fn zonemap_prunes_signed_and_64bit_ranges() {
+        let mut seg = Segment::new(2, 4);
+        let mut raw_i8 = AlignedVec::<i8>::new_zeroed(4);
+        raw_i8.as_mut_slice().copy_from_slice(&[-5, -1, 0, 6]);
+        seg.add_column("src", ColumnData::I8 { raw: raw_i8, bsi: None });
+
+        let mut raw_i64 = AlignedVec::<i64>::new_zeroed(4);
+        raw_i64
+            .as_mut_slice()
+            .copy_from_slice(&[-100, 10, 435_090_932_899_640_449, 500_000_000_000_000_000]);
+        seg.add_column("uid", ColumnData::I64 { raw: raw_i64, bsi: None });
+
+        let zm = SegmentZoneMap::from_segment(&seg);
+        assert!(zm.may_match_filter(&col("src").eq_i64(-1)));
+        assert!(!zm.may_match_filter(&col("src").eq_i64(-6)));
+        assert!(!zm.may_match_filter(&col("src").gt_i64(6)));
+        assert!(zm.may_match_filter(&col("src").between_i64(-10, -5)));
+        assert!(!zm.may_match_filter(&col("src").between_i64(7, 10)));
+        assert!(!zm.may_match_filter(&Filter::not(col("src").gte_i64(-5))));
+
+        assert!(zm.may_match_filter(&col("uid").eq_i64(435_090_932_899_640_449)));
+        assert!(!zm.may_match_filter(&col("uid").lt_i64(-100)));
+
+        // Order-preserving signed PK lookup in zone map
+        let key_in = (-50i64 as u64) ^ (1u64 << 63);
+        let key_out = (-200i64 as u64) ^ (1u64 << 63);
+        assert!(zm.contains_key("uid", key_in));
+        assert!(!zm.contains_key("uid", key_out));
     }
 }

@@ -74,22 +74,7 @@ cargo run --release --features cuda --bin immutabledb-tpch -- \
   --input lineitem_sf10.bin --iters 20 --backend both
 ```
 
-### 5. Phase 2 Demo (Staged Mutations, Manual `OPTIMIZE`, Zone-Map Pruning & Hybrid GPU/CPU Execution)
-
-Run on CPU (macOS / Linux):
-
-```bash
-cargo run --release --bin immutabledb-phase2 -- --rows 400000 --segments 4
-```
-
-Run on CUDA (Linux / NVIDIA GPU) — set `--vram-budget-mb` smaller than the working set to exercise concurrent hybrid VRAM (CUDA) + Host-RAM (CPU) execution and heat-based promotion:
-
-```bash
-cargo run --release --features cuda --bin immutabledb-phase2 -- \
-  --rows 4000000 --segments 4 --vram-budget-mb 64
-```
-
-### 6. Interactive SQL Engine, DDL, CSV Loading & Durable `--data-dir` (`immutabledb-sql`)
+### 5. Interactive SQL Engine, DDL, CSV Loading & Durable `--data-dir` (`immutabledb-sql`)
 
 `immutabledb-sql` starts with an empty catalog (no hardcoded schemas or datasets). Pass `--data-dir ./mydb` to persist table schemas, compiled BSI `.seg` files, atomic `manifest.json` snapshots, and un-optimized staged mutations via `pwal` (ADR-0011):
 

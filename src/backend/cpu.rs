@@ -667,10 +667,10 @@ fn execute_aggs_with_mask(
                             }
                             AggKind::Avg => {
                                 let (s, sb) =
-                                    masked_sum_bsi_or_raw(seg, col_name, mask_ref, mode)?;
+                                    masked_sum_i128_bsi_or_raw(seg, col_name, mask_ref, mode)?;
                                 bytes_accessed += sb;
                                 PartialAggState::Avg {
-                                    sum: s as i64,
+                                    sum: s,
                                     count: row_count,
                                 }
                             }
@@ -678,13 +678,13 @@ fn execute_aggs_with_mask(
                                 let (v, mb) =
                                     masked_minmax_bsi_or_raw(seg, col_name, mask_ref, false)?;
                                 bytes_accessed += mb;
-                                PartialAggState::Min(v.map(|x| x as i64))
+                                PartialAggState::Min(v)
                             }
                             AggKind::Max => {
                                 let (v, mb) =
                                     masked_minmax_bsi_or_raw(seg, col_name, mask_ref, true)?;
                                 bytes_accessed += mb;
-                                PartialAggState::Max(v.map(|x| x as i64))
+                                PartialAggState::Max(v)
                             }
                             AggKind::Count => unreachable!(),
                         }
@@ -818,28 +818,32 @@ fn execute_ungrouped_range_into_acc(
                 if let Some(col_name) = agg.expr.as_ref().and_then(|e| e.as_simple_column()) {
                     match agg.kind {
                         AggKind::Sum => {
-                            let s = masked_sum_range_resolved(seg, col_name, mask, ws, we)?;
+                            let s = masked_sum_range_resolved(
+                                seg, col_name, mask, ws, we, row_count,
+                            )?;
                             PartialAggState::Sum {
                                 sum: s as i64,
                                 count: row_count,
                             }
                         }
                         AggKind::Avg => {
-                            let s = masked_sum_range_resolved(seg, col_name, mask, ws, we)?;
+                            let s = masked_sum_range_resolved(
+                                seg, col_name, mask, ws, we, row_count,
+                            )?;
                             PartialAggState::Avg {
-                                sum: s as i64,
+                                sum: s,
                                 count: row_count,
                             }
                         }
                         AggKind::Min => {
                             let v =
                                 masked_minmax_range_resolved(seg, col_name, mask, ws, we, false)?;
-                            PartialAggState::Min(v.map(|x| x as i64))
+                            PartialAggState::Min(v)
                         }
                         AggKind::Max => {
                             let v =
                                 masked_minmax_range_resolved(seg, col_name, mask, ws, we, true)?;
-                            PartialAggState::Max(v.map(|x| x as i64))
+                            PartialAggState::Max(v)
                         }
                         AggKind::Count => unreachable!(),
                     }
@@ -862,28 +866,29 @@ fn masked_sum_range_resolved(
     mask: &ResolvedMask,
     ws: usize,
     we: usize,
-) -> Result<u64, String> {
+    row_count: u64,
+) -> Result<i128, String> {
     let col = seg
         .column(col_name)
         .ok_or_else(|| format!("missing sum column: {col_name}"))?;
     let num_rows = seg.num_rows;
 
     // Fast path: BSI sum_masked over [ws..we) using L1-resident stack chunk mask for AndAll/All.
-    let bsi_opt = match col {
+    let bsi_info: Option<(&crate::bsi::BitSlicedIndex, Option<u32>)> = match col {
         ColumnData::U8 { bsi: Some(b), .. }
         | ColumnData::U16 { bsi: Some(b), .. }
-        | ColumnData::U32 { bsi: Some(b), .. } => Some(b),
+        | ColumnData::U32 { bsi: Some(b), .. } => Some((b, None)),
+        ColumnData::I8 { bsi: Some(b), .. } => Some((b, Some(8))),
+        ColumnData::I16 { bsi: Some(b), .. } => Some((b, Some(16))),
+        ColumnData::I32 { bsi: Some(b), .. } => Some((b, Some(32))),
         _ => None,
     };
-    if let Some(bsi) = bsi_opt {
+    if let Some((bsi, signed_bits)) = bsi_info {
         let slice_refs: Vec<&[u64]> = bsi.slices().iter().map(|s| s.words()).collect();
-        return match mask {
-            ResolvedMask::Single(bm) => Ok(crate::simd::bsi_sum_masked_range(
-                &slice_refs,
-                bm.words(),
-                ws,
-                we,
-            )),
+        let raw_sum = match mask {
+            ResolvedMask::Single(bm) => {
+                crate::simd::bsi_sum_masked_range(&slice_refs, bm.words(), ws, we)
+            }
             ResolvedMask::All | ResolvedMask::AndAll(_) => {
                 // Evaluate 256 words (2 KB, L1-resident) at a time.
                 let mut tmp = [0u64; 256];
@@ -895,16 +900,22 @@ fn masked_sum_range_resolved(
                     mask.fill_chunk_mask(cur, end, num_rows, &mut tmp[..len]);
                     for (k, s) in slice_refs.iter().enumerate() {
                         let cnt = crate::simd::and_popcount_words(&tmp[..len], &s[cur..end]);
-                        total += cnt << k;
+                        total = total.wrapping_add(cnt.wrapping_shl(k as u32));
                     }
                     cur = end;
                 }
-                Ok(total)
+                total
             }
         };
+        return Ok(match signed_bits {
+            Some(bits) => i128::from(crate::bsi::BitSlicedIndex::decode_signed_sum(
+                raw_sum, row_count, bits,
+            )),
+            None => i128::from(raw_sum),
+        });
     }
 
-    let mut total = 0u64;
+    let mut total = 0i128;
     match col {
         ColumnData::U32 { raw, .. } => {
             let slice = raw.as_slice();
@@ -915,7 +926,7 @@ fn masked_sum_range_resolved(
                 }
                 let base = w * 64;
                 let end = (base + 64).min(slice.len());
-                total += crate::simd::masked_sum_u32_word(&slice[base..end], m);
+                total += i128::from(crate::simd::masked_sum_u32_word(&slice[base..end], m));
             }
         }
         ColumnData::U8 { raw, .. } => {
@@ -927,7 +938,7 @@ fn masked_sum_range_resolved(
                 }
                 let base = w * 64;
                 let end = (base + 64).min(slice.len());
-                total += crate::simd::masked_sum_u8_word(&slice[base..end], m);
+                total += i128::from(crate::simd::masked_sum_u8_word(&slice[base..end], m));
             }
         }
         ColumnData::U16 { raw, .. } => {
@@ -937,7 +948,67 @@ fn masked_sum_range_resolved(
                 let base = w * 64;
                 while m != 0 {
                     let r = base + m.trailing_zeros() as usize;
-                    total += slice[r] as u64;
+                    total += i128::from(slice[r]);
+                    m &= m - 1;
+                }
+            }
+        }
+        ColumnData::U64 { raw, .. } => {
+            let slice = raw.as_slice();
+            for w in ws..we {
+                let mut m = mask.word_at(w, num_rows);
+                let base = w * 64;
+                while m != 0 {
+                    let r = base + m.trailing_zeros() as usize;
+                    total += i128::from(slice[r]);
+                    m &= m - 1;
+                }
+            }
+        }
+        ColumnData::I8 { raw, .. } => {
+            let slice = raw.as_slice();
+            for w in ws..we {
+                let mut m = mask.word_at(w, num_rows);
+                let base = w * 64;
+                while m != 0 {
+                    let r = base + m.trailing_zeros() as usize;
+                    total += i128::from(slice[r]);
+                    m &= m - 1;
+                }
+            }
+        }
+        ColumnData::I16 { raw, .. } => {
+            let slice = raw.as_slice();
+            for w in ws..we {
+                let mut m = mask.word_at(w, num_rows);
+                let base = w * 64;
+                while m != 0 {
+                    let r = base + m.trailing_zeros() as usize;
+                    total += i128::from(slice[r]);
+                    m &= m - 1;
+                }
+            }
+        }
+        ColumnData::I32 { raw, .. } => {
+            let slice = raw.as_slice();
+            for w in ws..we {
+                let mut m = mask.word_at(w, num_rows);
+                let base = w * 64;
+                while m != 0 {
+                    let r = base + m.trailing_zeros() as usize;
+                    total += i128::from(slice[r]);
+                    m &= m - 1;
+                }
+            }
+        }
+        ColumnData::I64 { raw, .. } => {
+            let slice = raw.as_slice();
+            for w in ws..we {
+                let mut m = mask.word_at(w, num_rows);
+                let base = w * 64;
+                while m != 0 {
+                    let r = base + m.trailing_zeros() as usize;
+                    total += i128::from(slice[r]);
                     m &= m - 1;
                 }
             }
@@ -954,18 +1025,18 @@ fn masked_minmax_range_resolved(
     ws: usize,
     we: usize,
     is_max: bool,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<i64>, String> {
     let col = seg
         .column(col_name)
         .ok_or_else(|| format!("missing column '{col_name}'"))?;
     let num_rows = seg.num_rows;
-    let mut best: Option<u64> = None;
+    let mut best: Option<i64> = None;
     for w in ws..we {
         let mut m = mask.word_at(w, num_rows);
         let base = w * 64;
         while m != 0 {
             let r = base + m.trailing_zeros() as usize;
-            let v = read_col_i64(col, r) as u64;
+            let v = read_col_i64(col, r);
             best = Some(match best {
                 Some(cur) => {
                     if is_max {
@@ -1213,13 +1284,13 @@ fn execute_grouped_range_into_acc(
             let c1 = group_cols.get(1).copied();
             let mut sel = [0usize; EXPR_BATCH];
             let mut sel_len = 0usize;
-            let mut keys = [0u64; EXPR_BATCH];
+            let mut keys = [0u128; EXPR_BATCH];
             let mut slots = [0usize; EXPR_BATCH];
             let mut vals = [0i64; EXPR_BATCH];
 
             let flush_sel = |table: &mut FastGroupTable,
                              sel: &[usize],
-                             keys: &mut [u64; EXPR_BATCH],
+                             keys: &mut [u128; EXPR_BATCH],
                              slots: &mut [usize; EXPR_BATCH],
                              vals: &mut [i64; EXPR_BATCH]| {
                 let n = sel.len();
@@ -1395,12 +1466,17 @@ impl ExecutionBackend for CpuBackend {
         for pred in predicates {
             let filter = Filter::Pred(pred.clone());
             // Use BSI when available, falling back to raw if column has no BSI.
-            let use_bsi = match resident.segment.column(pred.column()) {
+            let use_bsi = matches!(
+                resident.segment.column(pred.column()),
                 Some(ColumnData::U8 { bsi: Some(_), .. })
-                | Some(ColumnData::U16 { bsi: Some(_), .. })
-                | Some(ColumnData::U32 { bsi: Some(_), .. }) => true,
-                _ => false,
-            };
+                    | Some(ColumnData::U16 { bsi: Some(_), .. })
+                    | Some(ColumnData::U32 { bsi: Some(_), .. })
+                    | Some(ColumnData::U64 { bsi: Some(_), .. })
+                    | Some(ColumnData::I8 { bsi: Some(_), .. })
+                    | Some(ColumnData::I16 { bsi: Some(_), .. })
+                    | Some(ColumnData::I32 { bsi: Some(_), .. })
+                    | Some(ColumnData::I64 { bsi: Some(_), .. })
+            );
             self.eval_filter_bitmap(
                 &resident.segment,
                 &filter,
@@ -1696,6 +1772,37 @@ enum BoundRawPred<'a> {
     U8 { raw: &'a [u8], op: CompareOp, value: u64, high: Option<u64> },
     U16 { raw: &'a [u16], op: CompareOp, value: u64, high: Option<u64> },
     U32 { raw: &'a [u32], op: CompareOp, value: u64, high: Option<u64> },
+    U64 { raw: &'a [u64], op: CompareOp, value: u64, high: Option<u64> },
+    I8 { raw: &'a [i8], op: CompareOp, value: i64, high: Option<i64> },
+    I16 { raw: &'a [i16], op: CompareOp, value: i64, high: Option<i64> },
+    I32 { raw: &'a [i32], op: CompareOp, value: i64, high: Option<i64> },
+    I64 { raw: &'a [i64], op: CompareOp, value: i64, high: Option<i64> },
+}
+
+#[inline]
+fn cmp_u64_op(v: u64, op: CompareOp, value: u64, high: Option<u64>) -> bool {
+    match op {
+        CompareOp::Eq => v == value,
+        CompareOp::Ne => v != value,
+        CompareOp::Lt => v < value,
+        CompareOp::LtEq => v <= value,
+        CompareOp::Gt => v > value,
+        CompareOp::GtEq => v >= value,
+        CompareOp::Between => v >= value && v <= high.unwrap_or(value),
+    }
+}
+
+#[inline]
+fn cmp_i64_op(v: i64, op: CompareOp, value: i64, high: Option<i64>) -> bool {
+    match op {
+        CompareOp::Eq => v == value,
+        CompareOp::Ne => v != value,
+        CompareOp::Lt => v < value,
+        CompareOp::LtEq => v <= value,
+        CompareOp::Gt => v > value,
+        CompareOp::GtEq => v >= value,
+        CompareOp::Between => v >= value && v <= high.unwrap_or(value),
+    }
 }
 
 impl<'a> BoundRawPred<'a> {
@@ -1735,7 +1842,69 @@ impl<'a> BoundRawPred<'a> {
                     value: *value,
                     high: *high,
                 },
+                Some(ColumnData::U64 { raw, .. }) => BoundRawPred::U64 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value,
+                    high: *high,
+                },
+                Some(ColumnData::I8 { raw, .. }) => BoundRawPred::I8 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value as i64,
+                    high: high.map(|h| h as i64),
+                },
+                Some(ColumnData::I16 { raw, .. }) => BoundRawPred::I16 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value as i64,
+                    high: high.map(|h| h as i64),
+                },
+                Some(ColumnData::I32 { raw, .. }) => BoundRawPred::I32 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value as i64,
+                    high: high.map(|h| h as i64),
+                },
+                Some(ColumnData::I64 { raw, .. }) => BoundRawPred::I64 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value as i64,
+                    high: high.map(|h| h as i64),
+                },
                 _ => panic!("missing int column: {column}"),
+            },
+            Predicate::SignedInt {
+                column,
+                op,
+                value,
+                high,
+            } => match seg.column(column) {
+                Some(ColumnData::I8 { raw, .. }) => BoundRawPred::I8 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value,
+                    high: *high,
+                },
+                Some(ColumnData::I16 { raw, .. }) => BoundRawPred::I16 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value,
+                    high: *high,
+                },
+                Some(ColumnData::I32 { raw, .. }) => BoundRawPred::I32 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value,
+                    high: *high,
+                },
+                Some(ColumnData::I64 { raw, .. }) => BoundRawPred::I64 {
+                    raw: raw.as_slice(),
+                    op: *op,
+                    value: *value,
+                    high: *high,
+                },
+                _ => panic!("missing signed int column: {column}"),
             },
         }
     }
@@ -1786,6 +1955,81 @@ impl<'a> BoundRawPred<'a> {
             } => {
                 let row_end = (row_start + 64).min(raw.len());
                 crate::simd::eval_pred_u32_64(&raw[row_start..row_end], *op, *value, *high)
+            }
+            BoundRawPred::U64 {
+                raw,
+                op,
+                value,
+                high,
+            } => {
+                let row_end = (row_start + 64).min(raw.len());
+                let mut mask = 0u64;
+                for (i, &v) in raw[row_start..row_end].iter().enumerate() {
+                    if cmp_u64_op(v, *op, *value, *high) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            BoundRawPred::I8 {
+                raw,
+                op,
+                value,
+                high,
+            } => {
+                let row_end = (row_start + 64).min(raw.len());
+                let mut mask = 0u64;
+                for (i, &v) in raw[row_start..row_end].iter().enumerate() {
+                    if cmp_i64_op(i64::from(v), *op, *value, *high) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            BoundRawPred::I16 {
+                raw,
+                op,
+                value,
+                high,
+            } => {
+                let row_end = (row_start + 64).min(raw.len());
+                let mut mask = 0u64;
+                for (i, &v) in raw[row_start..row_end].iter().enumerate() {
+                    if cmp_i64_op(i64::from(v), *op, *value, *high) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            BoundRawPred::I32 {
+                raw,
+                op,
+                value,
+                high,
+            } => {
+                let row_end = (row_start + 64).min(raw.len());
+                let mut mask = 0u64;
+                for (i, &v) in raw[row_start..row_end].iter().enumerate() {
+                    if cmp_i64_op(i64::from(v), *op, *value, *high) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            BoundRawPred::I64 {
+                raw,
+                op,
+                value,
+                high,
+            } => {
+                let row_end = (row_start + 64).min(raw.len());
+                let mut mask = 0u64;
+                for (i, &v) in raw[row_start..row_end].iter().enumerate() {
+                    if cmp_i64_op(v, *op, *value, *high) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
             }
         }
     }
@@ -1913,8 +2157,36 @@ fn execute_raw_fused(seg: &Segment, query: &Query) -> Result<ExecutionResult, St
                         (0..num_words).map(eval_w).sum()
                     }
                 }
-                ColumnData::U16 { .. } => {
-                    return Err(format!("u16 SUM not implemented in raw-fused: {col_name}"))
+                ColumnData::U16 { .. }
+                | ColumnData::U64 { .. }
+                | ColumnData::I8 { .. }
+                | ColumnData::I16 { .. }
+                | ColumnData::I32 { .. }
+                | ColumnData::I64 { .. } => {
+                    let eval_w = |w: usize| -> u64 {
+                        let mut m = bound_filter.eval_word(w);
+                        if m == 0 {
+                            return 0;
+                        }
+                        let base = w * 64;
+                        let mut s = 0u64;
+                        while m != 0 {
+                            let r = base + m.trailing_zeros() as usize;
+                            s = s.wrapping_add(read_col_i64(col, r) as u64);
+                            m &= m - 1;
+                        }
+                        s
+                    };
+                    if num_words >= PARALLEL_WORD_THRESHOLD {
+                        (0..num_words)
+                            .into_par_iter()
+                            .map(eval_w)
+                            .reduce(|| 0u64, |a, b| a.wrapping_add(b))
+                    } else {
+                        (0..num_words)
+                            .map(eval_w)
+                            .fold(0u64, |a, b| a.wrapping_add(b))
+                    }
                 }
                 ColumnData::Bool { .. } => {
                     return Err(format!("cannot SUM bool column: {col_name}"))
@@ -2006,8 +2278,39 @@ fn masked_sum_raw_with_mode(
                 m_words.iter().enumerate().map(eval_w).sum()
             }
         }
-        ColumnData::U16 { .. } => {
-            return Err(format!("u16 SUM not implemented in masked_sum_raw: {col_name}"))
+        ColumnData::U16 { .. }
+        | ColumnData::U64 { .. }
+        | ColumnData::I8 { .. }
+        | ColumnData::I16 { .. }
+        | ColumnData::I32 { .. }
+        | ColumnData::I64 { .. } => {
+            let eval_w = |(w, &m_in): (usize, &u64)| -> u64 {
+                let mut m = m_in;
+                if m == 0 {
+                    return 0;
+                }
+                let base = w * 64;
+                let mut s = 0u64;
+                while m != 0 {
+                    let r = base + m.trailing_zeros() as usize;
+                    s = s.wrapping_add(read_col_i64(col, r) as u64);
+                    m &= m - 1;
+                }
+                s
+            };
+            if use_par {
+                m_words
+                    .par_iter()
+                    .enumerate()
+                    .map(eval_w)
+                    .reduce(|| 0u64, |a, b| a.wrapping_add(b))
+            } else {
+                m_words
+                    .iter()
+                    .enumerate()
+                    .map(eval_w)
+                    .fold(0u64, |a, b| a.wrapping_add(b))
+            }
         }
         ColumnData::Bool { .. } => return Err(format!("cannot SUM bool column: {col_name}")),
     };
@@ -2208,8 +2511,36 @@ impl CpuBackend {
                             (0..num_words).map(eval_w).sum()
                         }
                     }
-                    ColumnData::U16 { .. } => {
-                        return Err(format!("u16 SUM not implemented in fused-persist: {col_name}"))
+                    ColumnData::U16 { .. }
+                    | ColumnData::U64 { .. }
+                    | ColumnData::I8 { .. }
+                    | ColumnData::I16 { .. }
+                    | ColumnData::I32 { .. }
+                    | ColumnData::I64 { .. } => {
+                        let eval_w = |w: usize| -> u64 {
+                            let mut m = eval_mask_word(w);
+                            if m == 0 {
+                                return 0;
+                            }
+                            let base = w * 64;
+                            let mut s = 0u64;
+                            while m != 0 {
+                                let r = base + m.trailing_zeros() as usize;
+                                s = s.wrapping_add(read_col_i64(col, r) as u64);
+                                m &= m - 1;
+                            }
+                            s
+                        };
+                        if num_words >= PARALLEL_WORD_THRESHOLD {
+                            (0..num_words)
+                                .into_par_iter()
+                                .map(eval_w)
+                                .reduce(|| 0u64, |a, b| a.wrapping_add(b))
+                        } else {
+                            (0..num_words)
+                                .map(eval_w)
+                                .fold(0u64, |a, b| a.wrapping_add(b))
+                        }
                     }
                     ColumnData::Bool { .. } => {
                         return Err(format!("cannot SUM bool column: {col_name}"))
@@ -2512,6 +2843,93 @@ fn lookup_precomputed_bitmap_seq(seg: &Segment, pred: &Predicate) -> Option<Arc<
     }
 }
 
+fn eval_signed_bsi_op(
+    bsi: &crate::bsi::BitSlicedIndex,
+    bits: u32,
+    op: CompareOp,
+    value: i64,
+    high: Option<i64>,
+    seq: bool,
+) -> Bitmap {
+    let (min_v, max_v) = match bits {
+        8 => (i64::from(i8::MIN), i64::from(i8::MAX)),
+        16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        64 => (i64::MIN, i64::MAX),
+        _ => unreachable!("unsupported signed bit width {bits}"),
+    };
+    let n = bsi.num_rows();
+    match op {
+        CompareOp::Eq => {
+            if value < min_v || value > max_v {
+                return Bitmap::new_zeroed(n);
+            }
+            let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+            if seq { bsi.eq_seq(enc) } else { bsi.eq(enc) }
+        }
+        CompareOp::Ne => {
+            if value < min_v || value > max_v {
+                return Bitmap::new_ones(n);
+            }
+            let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+            if seq { bsi.ne_seq(enc) } else { bsi.ne(enc) }
+        }
+        CompareOp::Lt => {
+            if value <= min_v {
+                return Bitmap::new_zeroed(n);
+            }
+            if value > max_v {
+                return Bitmap::new_ones(n);
+            }
+            let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+            if seq { bsi.lt_seq(enc) } else { bsi.lt(enc) }
+        }
+        CompareOp::LtEq => {
+            if value < min_v {
+                return Bitmap::new_zeroed(n);
+            }
+            if value >= max_v {
+                return Bitmap::new_ones(n);
+            }
+            let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+            if seq { bsi.lte_seq(enc) } else { bsi.lte(enc) }
+        }
+        CompareOp::Gt => {
+            if value < min_v {
+                return Bitmap::new_ones(n);
+            }
+            if value >= max_v {
+                return Bitmap::new_zeroed(n);
+            }
+            let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+            if seq { bsi.gt_seq(enc) } else { bsi.gt(enc) }
+        }
+        CompareOp::GtEq => {
+            if value <= min_v {
+                return Bitmap::new_ones(n);
+            }
+            if value > max_v {
+                return Bitmap::new_zeroed(n);
+            }
+            let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+            if seq { bsi.gte_seq(enc) } else { bsi.gte(enc) }
+        }
+        CompareOp::Between => {
+            let hi = high.unwrap_or(value);
+            if value > hi || hi < min_v || value > max_v {
+                return Bitmap::new_zeroed(n);
+            }
+            let lo_c = crate::bsi::BitSlicedIndex::encode_signed(value.max(min_v), bits);
+            let hi_c = crate::bsi::BitSlicedIndex::encode_signed(hi.min(max_v), bits);
+            if seq {
+                bsi.between_seq(lo_c, hi_c)
+            } else {
+                bsi.between(lo_c, hi_c)
+            }
+        }
+    }
+}
+
 fn eval_pred_bsi_seq(seg: &Segment, pred: &Predicate) -> Result<(Bitmap, usize), String> {
     match pred {
         Predicate::Bool { column, value } => {
@@ -2531,22 +2949,72 @@ fn eval_pred_bsi_seq(seg: &Segment, pred: &Predicate) -> Result<(Bitmap, usize),
             value,
             high,
         } => {
-            let bsi = match seg.column(column) {
-                Some(ColumnData::U8 { bsi: Some(b), .. })
-                | Some(ColumnData::U16 { bsi: Some(b), .. })
-                | Some(ColumnData::U32 { bsi: Some(b), .. }) => b,
-                _ => return Err(format!("missing BSI for column: {column}")),
-            };
-            let bm = match op {
-                CompareOp::Eq => bsi.eq_seq(*value),
-                CompareOp::Ne => bsi.ne_seq(*value),
-                CompareOp::Lt => bsi.lt_seq(*value),
-                CompareOp::LtEq => bsi.lte_seq(*value),
-                CompareOp::Gt => bsi.gt_seq(*value),
-                CompareOp::GtEq => bsi.gte_seq(*value),
-                CompareOp::Between => bsi.between_seq(*value, high.unwrap_or(*value)),
-            };
-            Ok((bm, bsi.byte_len()))
+            let col = seg
+                .column(column)
+                .ok_or_else(|| format!("missing column: {column}"))?;
+            match col {
+                ColumnData::U8 { bsi: Some(b), .. }
+                | ColumnData::U16 { bsi: Some(b), .. }
+                | ColumnData::U32 { bsi: Some(b), .. }
+                | ColumnData::U64 { bsi: Some(b), .. } => {
+                    let bm = match op {
+                        CompareOp::Eq => b.eq_seq(*value),
+                        CompareOp::Ne => b.ne_seq(*value),
+                        CompareOp::Lt => b.lt_seq(*value),
+                        CompareOp::LtEq => b.lte_seq(*value),
+                        CompareOp::Gt => b.gt_seq(*value),
+                        CompareOp::GtEq => b.gte_seq(*value),
+                        CompareOp::Between => b.between_seq(*value, high.unwrap_or(*value)),
+                    };
+                    Ok((bm, b.byte_len()))
+                }
+                ColumnData::I8 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 8, *op, *value as i64, high.map(|h| h as i64), true),
+                    b.byte_len(),
+                )),
+                ColumnData::I16 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 16, *op, *value as i64, high.map(|h| h as i64), true),
+                    b.byte_len(),
+                )),
+                ColumnData::I32 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 32, *op, *value as i64, high.map(|h| h as i64), true),
+                    b.byte_len(),
+                )),
+                ColumnData::I64 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 64, *op, *value as i64, high.map(|h| h as i64), true),
+                    b.byte_len(),
+                )),
+                _ => Ok((eval_pred_to_bitmap_raw_seq(seg, pred), col.raw_byte_len())),
+            }
+        }
+        Predicate::SignedInt {
+            column,
+            op,
+            value,
+            high,
+        } => {
+            let col = seg
+                .column(column)
+                .ok_or_else(|| format!("missing column: {column}"))?;
+            match col {
+                ColumnData::I8 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 8, *op, *value, *high, true),
+                    b.byte_len(),
+                )),
+                ColumnData::I16 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 16, *op, *value, *high, true),
+                    b.byte_len(),
+                )),
+                ColumnData::I32 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 32, *op, *value, *high, true),
+                    b.byte_len(),
+                )),
+                ColumnData::I64 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 64, *op, *value, *high, true),
+                    b.byte_len(),
+                )),
+                _ => Ok((eval_pred_to_bitmap_raw_seq(seg, pred), col.raw_byte_len())),
+            }
         }
     }
 }
@@ -2570,22 +3038,72 @@ fn eval_pred_bsi(seg: &Segment, pred: &Predicate) -> Result<(Bitmap, usize), Str
             value,
             high,
         } => {
-            let bsi = match seg.column(column) {
-                Some(ColumnData::U8 { bsi: Some(b), .. })
-                | Some(ColumnData::U16 { bsi: Some(b), .. })
-                | Some(ColumnData::U32 { bsi: Some(b), .. }) => b,
-                _ => return Err(format!("missing BSI for column: {column}")),
-            };
-            let bm = match op {
-                CompareOp::Eq => bsi.eq(*value),
-                CompareOp::Ne => bsi.ne(*value),
-                CompareOp::Lt => bsi.lt(*value),
-                CompareOp::LtEq => bsi.lte(*value),
-                CompareOp::Gt => bsi.gt(*value),
-                CompareOp::GtEq => bsi.gte(*value),
-                CompareOp::Between => bsi.between(*value, high.unwrap_or(*value)),
-            };
-            Ok((bm, bsi.byte_len()))
+            let col = seg
+                .column(column)
+                .ok_or_else(|| format!("missing column: {column}"))?;
+            match col {
+                ColumnData::U8 { bsi: Some(b), .. }
+                | ColumnData::U16 { bsi: Some(b), .. }
+                | ColumnData::U32 { bsi: Some(b), .. }
+                | ColumnData::U64 { bsi: Some(b), .. } => {
+                    let bm = match op {
+                        CompareOp::Eq => b.eq(*value),
+                        CompareOp::Ne => b.ne(*value),
+                        CompareOp::Lt => b.lt(*value),
+                        CompareOp::LtEq => b.lte(*value),
+                        CompareOp::Gt => b.gt(*value),
+                        CompareOp::GtEq => b.gte(*value),
+                        CompareOp::Between => b.between(*value, high.unwrap_or(*value)),
+                    };
+                    Ok((bm, b.byte_len()))
+                }
+                ColumnData::I8 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 8, *op, *value as i64, high.map(|h| h as i64), false),
+                    b.byte_len(),
+                )),
+                ColumnData::I16 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 16, *op, *value as i64, high.map(|h| h as i64), false),
+                    b.byte_len(),
+                )),
+                ColumnData::I32 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 32, *op, *value as i64, high.map(|h| h as i64), false),
+                    b.byte_len(),
+                )),
+                ColumnData::I64 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 64, *op, *value as i64, high.map(|h| h as i64), false),
+                    b.byte_len(),
+                )),
+                _ => Ok((eval_pred_to_bitmap_raw(seg, pred), col.raw_byte_len())),
+            }
+        }
+        Predicate::SignedInt {
+            column,
+            op,
+            value,
+            high,
+        } => {
+            let col = seg
+                .column(column)
+                .ok_or_else(|| format!("missing column: {column}"))?;
+            match col {
+                ColumnData::I8 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 8, *op, *value, *high, false),
+                    b.byte_len(),
+                )),
+                ColumnData::I16 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 16, *op, *value, *high, false),
+                    b.byte_len(),
+                )),
+                ColumnData::I32 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 32, *op, *value, *high, false),
+                    b.byte_len(),
+                )),
+                ColumnData::I64 { bsi: Some(b), .. } => Ok((
+                    eval_signed_bsi_op(b, 64, *op, *value, *high, false),
+                    b.byte_len(),
+                )),
+                _ => Ok((eval_pred_to_bitmap_raw(seg, pred), col.raw_byte_len())),
+            }
         }
     }
 }
@@ -2631,15 +3149,27 @@ fn masked_sum_bsi_with_mode(
     mask: &Bitmap,
     mode: ExecMode,
 ) -> Result<(u64, usize), String> {
-    let bsi = match seg.column(col_name) {
+    let (bsi, signed_bits) = match seg.column(col_name) {
         Some(ColumnData::U8 { bsi: Some(b), .. })
         | Some(ColumnData::U16 { bsi: Some(b), .. })
-        | Some(ColumnData::U32 { bsi: Some(b), .. }) => b,
+        | Some(ColumnData::U32 { bsi: Some(b), .. })
+        | Some(ColumnData::U64 { bsi: Some(b), .. }) => (b, None),
+        Some(ColumnData::I8 { bsi: Some(b), .. }) => (b, Some(8u32)),
+        Some(ColumnData::I16 { bsi: Some(b), .. }) => (b, Some(16u32)),
+        Some(ColumnData::I32 { bsi: Some(b), .. }) => (b, Some(32u32)),
+        Some(ColumnData::I64 { bsi: Some(b), .. }) => (b, Some(64u32)),
         _ => return Err(format!("missing BSI for sum column: {col_name}")),
     };
-    let sum = match mode {
+    let raw_sum = match mode {
         ExecMode::Parallel => bsi.sum_masked(mask),
         ExecMode::Sequential => bsi.sum_masked_seq(mask),
+    };
+    let sum = match signed_bits {
+        Some(bits) => {
+            let cnt = mask.count_ones();
+            crate::bsi::BitSlicedIndex::decode_signed_sum(raw_sum, cnt, bits) as u64
+        }
+        None => raw_sum,
     };
     Ok((sum, mask.byte_len() + bsi.byte_len()))
 }
@@ -2656,64 +3186,11 @@ fn read_col_i64(col: &ColumnData, row: usize) -> i64 {
         ColumnData::U8 { raw, .. } => raw[row] as i64,
         ColumnData::U16 { raw, .. } => raw[row] as i64,
         ColumnData::U32 { raw, .. } => raw[row] as i64,
-    }
-}
-
-#[inline]
-fn read_col_u32_batch_contig(col: &ColumnData, base: usize, out: &mut [u32; EXPR_BATCH]) {
-    match col {
-        ColumnData::Bool { bitmap } => {
-            let mut w = bitmap.words()[base >> 6];
-            for dst in out.iter_mut() {
-                *dst = (w & 1) as u32;
-                w >>= 1;
-            }
-        }
-        ColumnData::U8 { raw, .. } => {
-            let src = &raw[base..base + EXPR_BATCH];
-            for i in 0..EXPR_BATCH {
-                out[i] = src[i] as u32;
-            }
-        }
-        ColumnData::U16 { raw, .. } => {
-            let src = &raw[base..base + EXPR_BATCH];
-            for i in 0..EXPR_BATCH {
-                out[i] = src[i] as u32;
-            }
-        }
-        ColumnData::U32 { raw, .. } => {
-            out.copy_from_slice(&raw[base..base + EXPR_BATCH]);
-        }
-    }
-}
-
-#[inline]
-fn read_col_u32_batch_sel(col: &ColumnData, sel: &[usize], out: &mut [u32; EXPR_BATCH]) {
-    let n = sel.len();
-    match col {
-        ColumnData::Bool { bitmap } => {
-            for i in 0..n {
-                out[i] = bitmap.get(sel[i]) as u32;
-            }
-        }
-        ColumnData::U8 { raw, .. } => {
-            let raw = raw.as_slice();
-            for i in 0..n {
-                out[i] = raw[sel[i]] as u32;
-            }
-        }
-        ColumnData::U16 { raw, .. } => {
-            let raw = raw.as_slice();
-            for i in 0..n {
-                out[i] = raw[sel[i]] as u32;
-            }
-        }
-        ColumnData::U32 { raw, .. } => {
-            let raw = raw.as_slice();
-            for i in 0..n {
-                out[i] = raw[sel[i]];
-            }
-        }
+        ColumnData::U64 { raw, .. } => raw[row] as i64,
+        ColumnData::I8 { raw, .. } => i64::from(raw[row]),
+        ColumnData::I16 { raw, .. } => i64::from(raw[row]),
+        ColumnData::I32 { raw, .. } => i64::from(raw[row]),
+        ColumnData::I64 { raw, .. } => raw[row],
     }
 }
 
@@ -2722,19 +3199,19 @@ fn fill_packed_keys_contig(
     c0: &ColumnData,
     c1: Option<&ColumnData>,
     base: usize,
-    out: &mut [u64; EXPR_BATCH],
+    out: &mut [u128; EXPR_BATCH],
 ) {
-    let mut k0 = [0u32; EXPR_BATCH];
-    read_col_u32_batch_contig(c0, base, &mut k0);
+    let mut k0 = [0i64; EXPR_BATCH];
+    read_col_batch_contig(c0, base, &mut k0);
     if let Some(col1) = c1 {
-        let mut k1 = [0u32; EXPR_BATCH];
-        read_col_u32_batch_contig(col1, base, &mut k1);
+        let mut k1 = [0i64; EXPR_BATCH];
+        read_col_batch_contig(col1, base, &mut k1);
         for i in 0..EXPR_BATCH {
-            out[i] = (k0[i] as u64) | ((k1[i] as u64) << 32);
+            out[i] = u128::from(k0[i] as u64) | (u128::from(k1[i] as u64) << 64);
         }
     } else {
         for i in 0..EXPR_BATCH {
-            out[i] = k0[i] as u64;
+            out[i] = u128::from(k0[i] as u64);
         }
     }
 }
@@ -2744,20 +3221,20 @@ fn fill_packed_keys_sel(
     c0: &ColumnData,
     c1: Option<&ColumnData>,
     sel: &[usize],
-    out: &mut [u64; EXPR_BATCH],
+    out: &mut [u128; EXPR_BATCH],
 ) {
     let n = sel.len();
-    let mut k0 = [0u32; EXPR_BATCH];
-    read_col_u32_batch_sel(c0, sel, &mut k0);
+    let mut k0 = [0i64; EXPR_BATCH];
+    read_col_batch_sel(c0, sel, &mut k0);
     if let Some(col1) = c1 {
-        let mut k1 = [0u32; EXPR_BATCH];
-        read_col_u32_batch_sel(col1, sel, &mut k1);
+        let mut k1 = [0i64; EXPR_BATCH];
+        read_col_batch_sel(col1, sel, &mut k1);
         for i in 0..n {
-            out[i] = (k0[i] as u64) | ((k1[i] as u64) << 32);
+            out[i] = u128::from(k0[i] as u64) | (u128::from(k1[i] as u64) << 64);
         }
     } else {
         for i in 0..n {
-            out[i] = k0[i] as u64;
+            out[i] = u128::from(k0[i] as u64);
         }
     }
 }
@@ -2790,6 +3267,33 @@ fn read_col_batch_contig(col: &ColumnData, base: usize, out: &mut [i64; EXPR_BAT
                 out[i] = src[i] as i64;
             }
         }
+        ColumnData::U64 { raw, .. } => {
+            let src = &raw[base..base + EXPR_BATCH];
+            for i in 0..EXPR_BATCH {
+                out[i] = src[i] as i64;
+            }
+        }
+        ColumnData::I8 { raw, .. } => {
+            let src = &raw[base..base + EXPR_BATCH];
+            for i in 0..EXPR_BATCH {
+                out[i] = i64::from(src[i]);
+            }
+        }
+        ColumnData::I16 { raw, .. } => {
+            let src = &raw[base..base + EXPR_BATCH];
+            for i in 0..EXPR_BATCH {
+                out[i] = i64::from(src[i]);
+            }
+        }
+        ColumnData::I32 { raw, .. } => {
+            let src = &raw[base..base + EXPR_BATCH];
+            for i in 0..EXPR_BATCH {
+                out[i] = i64::from(src[i]);
+            }
+        }
+        ColumnData::I64 { raw, .. } => {
+            out.copy_from_slice(&raw[base..base + EXPR_BATCH]);
+        }
     }
 }
 
@@ -2820,6 +3324,36 @@ fn read_col_batch_sel(col: &ColumnData, sel: &[usize], out: &mut [i64; EXPR_BATC
                 out[i] = raw[sel[i]] as i64;
             }
         }
+        ColumnData::U64 { raw, .. } => {
+            let raw = raw.as_slice();
+            for i in 0..n {
+                out[i] = raw[sel[i]] as i64;
+            }
+        }
+        ColumnData::I8 { raw, .. } => {
+            let raw = raw.as_slice();
+            for i in 0..n {
+                out[i] = i64::from(raw[sel[i]]);
+            }
+        }
+        ColumnData::I16 { raw, .. } => {
+            let raw = raw.as_slice();
+            for i in 0..n {
+                out[i] = i64::from(raw[sel[i]]);
+            }
+        }
+        ColumnData::I32 { raw, .. } => {
+            let raw = raw.as_slice();
+            for i in 0..n {
+                out[i] = i64::from(raw[sel[i]]);
+            }
+        }
+        ColumnData::I64 { raw, .. } => {
+            let raw = raw.as_slice();
+            for i in 0..n {
+                out[i] = raw[sel[i]];
+            }
+        }
     }
 }
 
@@ -2829,8 +3363,8 @@ const DIRECT_GROUP_MAX_SLOTS: usize = 4_096;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DirectGroupSpec {
-    min0: u64,
-    min1: u64,
+    min0: i64,
+    min1: i64,
     range1: usize,
     num_cols: usize,
     total_slots: usize,
@@ -2844,9 +3378,9 @@ impl DirectGroupSpec {
         if group_by.is_empty() || group_by.len() > 2 || zone_maps.is_empty() {
             return None;
         }
-        let col_bounds = |col: &str| -> Option<(u64, u64)> {
-            let mut min_v = u64::MAX;
-            let mut max_v = 0u64;
+        let col_bounds = |col: &str| -> Option<(i64, i64)> {
+            let mut min_v = i64::MAX;
+            let mut max_v = i64::MIN;
             let mut saw_any = false;
             for zm in zone_maps {
                 if zm.num_rows == 0 {
@@ -2854,12 +3388,19 @@ impl DirectGroupSpec {
                 }
                 match zm.columns.get(col)? {
                     ColumnZoneMap::Int { min, max } => {
+                        let lo = i64::try_from(*min).ok()?;
+                        let hi = i64::try_from(*max).ok()?;
+                        min_v = min_v.min(lo);
+                        max_v = max_v.max(hi);
+                        saw_any = true;
+                    }
+                    ColumnZoneMap::SignedInt { min, max } => {
                         min_v = min_v.min(*min);
                         max_v = max_v.max(*max);
                         saw_any = true;
                     }
                     ColumnZoneMap::Bool { .. } => {
-                        min_v = 0;
+                        min_v = min_v.min(0);
                         max_v = max_v.max(1);
                         saw_any = true;
                     }
@@ -2873,7 +3414,8 @@ impl DirectGroupSpec {
         };
 
         let (min0, max0) = col_bounds(&group_by[0])?;
-        let range0 = usize::try_from(max0.checked_sub(min0)?.checked_add(1)?).ok()?;
+        let span0 = (i128::from(max0) - i128::from(min0)) + 1;
+        let range0 = usize::try_from(span0).ok()?;
         if range0 == 0 || range0 > DIRECT_GROUP_MAX_SLOTS {
             return None;
         }
@@ -2889,7 +3431,8 @@ impl DirectGroupSpec {
         }
 
         let (min1, max1) = col_bounds(&group_by[1])?;
-        let range1 = usize::try_from(max1.checked_sub(min1)?.checked_add(1)?).ok()?;
+        let span1 = (i128::from(max1) - i128::from(min1)) + 1;
+        let range1 = usize::try_from(span1).ok()?;
         let total_slots = range0.checked_mul(range1)?;
         if total_slots == 0 || total_slots > DIRECT_GROUP_MAX_SLOTS {
             return None;
@@ -3117,6 +3660,14 @@ impl SoaAccumulators {
                     w >>= 1;
                 }
             }
+            (UniqueOpKind::Sum, _) => {
+                let mut tmp = [0i64; EXPR_BATCH];
+                read_col_batch_contig(col, base, &mut tmp);
+                for i in 0..EXPR_BATCH {
+                    let s = slots[i];
+                    acc[s] = acc[s].wrapping_add(tmp[i]);
+                }
+            }
             (UniqueOpKind::Min, _) => {
                 let mut tmp = [0i64; EXPR_BATCH];
                 read_col_batch_contig(col, base, &mut tmp);
@@ -3189,6 +3740,17 @@ impl SoaAccumulators {
                     w >>= 1;
                 }
             }
+            (UniqueOpKind::Sum, _) => {
+                let mut tmp = [0i64; EXPR_BATCH];
+                read_col_batch_contig(col, base, &mut tmp);
+                let mut m = mask;
+                for i in 0..EXPR_BATCH {
+                    let keep = -((m & 1) as i64);
+                    let s = slots[i];
+                    acc[s] = acc[s].wrapping_add(tmp[i] & keep);
+                    m >>= 1;
+                }
+            }
             (UniqueOpKind::Min, _) => {
                 let mut tmp = [0i64; EXPR_BATCH];
                 read_col_batch_contig(col, base, &mut tmp);
@@ -3251,6 +3813,14 @@ impl SoaAccumulators {
                 for i in 0..n {
                     let s = slots[i];
                     acc[s] = acc[s].wrapping_add(bitmap.get(sel[i]) as i64);
+                }
+            }
+            (UniqueOpKind::Sum, _) => {
+                let mut tmp = [0i64; EXPR_BATCH];
+                read_col_batch_sel(col, sel, &mut tmp);
+                for i in 0..n {
+                    let s = slots[i];
+                    acc[s] = acc[s].wrapping_add(tmp[i]);
                 }
             }
             (UniqueOpKind::Min, _) => {
@@ -3421,7 +3991,7 @@ impl SoaAccumulators {
                     count: cnt,
                 },
                 AggOutputMap::Avg(u) => PartialAggState::Avg {
-                    sum: self.values[u][slot],
+                    sum: i128::from(self.values[u][slot]),
                     count: cnt,
                 },
                 AggOutputMap::Min(u) => {
@@ -3443,25 +4013,28 @@ fn fill_direct_slots_contig(
     base: usize,
     out: &mut [usize; EXPR_BATCH],
 ) {
-    let min0 = spec.min0 as usize;
+    let min0 = spec.min0;
     if let Some(col1) = c1 {
-        let min1 = spec.min1 as usize;
+        let min1 = spec.min1;
         let stride = spec.range1;
         match (c0, col1) {
             (ColumnData::U8 { raw: r0, .. }, ColumnData::U8 { raw: r1, .. }) => {
                 let s0 = &r0[base..base + EXPR_BATCH];
                 let s1 = &r1[base..base + EXPR_BATCH];
+                let m0 = min0 as usize;
+                let m1 = min1 as usize;
                 for i in 0..EXPR_BATCH {
-                    out[i] = (s0[i] as usize - min0) * stride + (s1[i] as usize - min1);
+                    out[i] = (s0[i] as usize - m0) * stride + (s1[i] as usize - m1);
                 }
             }
             _ => {
-                let mut k0 = [0u32; EXPR_BATCH];
-                let mut k1 = [0u32; EXPR_BATCH];
-                read_col_u32_batch_contig(c0, base, &mut k0);
-                read_col_u32_batch_contig(col1, base, &mut k1);
+                let mut k0 = [0i64; EXPR_BATCH];
+                let mut k1 = [0i64; EXPR_BATCH];
+                read_col_batch_contig(c0, base, &mut k0);
+                read_col_batch_contig(col1, base, &mut k1);
                 for i in 0..EXPR_BATCH {
-                    out[i] = (k0[i] as usize - min0) * stride + (k1[i] as usize - min1);
+                    out[i] =
+                        (k0[i] - min0) as usize * stride + (k1[i] - min1) as usize;
                 }
             }
         }
@@ -3469,21 +4042,23 @@ fn fill_direct_slots_contig(
         match c0 {
             ColumnData::U8 { raw: r0, .. } => {
                 let s0 = &r0[base..base + EXPR_BATCH];
+                let m0 = min0 as usize;
                 for i in 0..EXPR_BATCH {
-                    out[i] = s0[i] as usize - min0;
+                    out[i] = s0[i] as usize - m0;
                 }
             }
             ColumnData::U16 { raw: r0, .. } => {
                 let s0 = &r0[base..base + EXPR_BATCH];
+                let m0 = min0 as usize;
                 for i in 0..EXPR_BATCH {
-                    out[i] = s0[i] as usize - min0;
+                    out[i] = s0[i] as usize - m0;
                 }
             }
             _ => {
-                let mut k0 = [0u32; EXPR_BATCH];
-                read_col_u32_batch_contig(c0, base, &mut k0);
+                let mut k0 = [0i64; EXPR_BATCH];
+                read_col_batch_contig(c0, base, &mut k0);
                 for i in 0..EXPR_BATCH {
-                    out[i] = k0[i] as usize - min0;
+                    out[i] = (k0[i] - min0) as usize;
                 }
             }
         }
@@ -3499,26 +4074,29 @@ fn fill_direct_slots_sel(
     out: &mut [usize; EXPR_BATCH],
 ) {
     let n = sel.len();
-    let min0 = spec.min0 as usize;
+    let min0 = spec.min0;
     if let Some(col1) = c1 {
-        let min1 = spec.min1 as usize;
+        let min1 = spec.min1;
         let stride = spec.range1;
         match (c0, col1) {
             (ColumnData::U8 { raw: r0, .. }, ColumnData::U8 { raw: r1, .. }) => {
                 let s0 = r0.as_slice();
                 let s1 = r1.as_slice();
+                let m0 = min0 as usize;
+                let m1 = min1 as usize;
                 for i in 0..n {
                     let r = sel[i];
-                    out[i] = (s0[r] as usize - min0) * stride + (s1[r] as usize - min1);
+                    out[i] = (s0[r] as usize - m0) * stride + (s1[r] as usize - m1);
                 }
             }
             _ => {
-                let mut k0 = [0u32; EXPR_BATCH];
-                let mut k1 = [0u32; EXPR_BATCH];
-                read_col_u32_batch_sel(c0, sel, &mut k0);
-                read_col_u32_batch_sel(col1, sel, &mut k1);
+                let mut k0 = [0i64; EXPR_BATCH];
+                let mut k1 = [0i64; EXPR_BATCH];
+                read_col_batch_sel(c0, sel, &mut k0);
+                read_col_batch_sel(col1, sel, &mut k1);
                 for i in 0..n {
-                    out[i] = (k0[i] as usize - min0) * stride + (k1[i] as usize - min1);
+                    out[i] =
+                        (k0[i] - min0) as usize * stride + (k1[i] - min1) as usize;
                 }
             }
         }
@@ -3526,21 +4104,23 @@ fn fill_direct_slots_sel(
         match c0 {
             ColumnData::U8 { raw: r0, .. } => {
                 let s0 = r0.as_slice();
+                let m0 = min0 as usize;
                 for i in 0..n {
-                    out[i] = s0[sel[i]] as usize - min0;
+                    out[i] = s0[sel[i]] as usize - m0;
                 }
             }
             ColumnData::U16 { raw: r0, .. } => {
                 let s0 = r0.as_slice();
+                let m0 = min0 as usize;
                 for i in 0..n {
-                    out[i] = s0[sel[i]] as usize - min0;
+                    out[i] = s0[sel[i]] as usize - m0;
                 }
             }
             _ => {
-                let mut k0 = [0u32; EXPR_BATCH];
-                read_col_u32_batch_sel(c0, sel, &mut k0);
+                let mut k0 = [0i64; EXPR_BATCH];
+                read_col_batch_sel(c0, sel, &mut k0);
                 for i in 0..n {
-                    out[i] = k0[i] as usize - min0;
+                    out[i] = (k0[i] - min0) as usize;
                 }
             }
         }
@@ -3574,11 +4154,11 @@ impl DirectGroupTable {
                 continue;
             }
             let key_vec = if self.spec.num_cols == 1 {
-                vec![(self.spec.min0 + slot as u64) as i64]
+                vec![self.spec.min0 + slot as i64]
             } else {
-                let k0 = self.spec.min0 + (slot / self.spec.range1) as u64;
-                let k1 = self.spec.min1 + (slot % self.spec.range1) as u64;
-                vec![k0 as i64, k1 as i64]
+                let k0 = self.spec.min0 + (slot / self.spec.range1) as i64;
+                let k1 = self.spec.min1 + (slot % self.spec.range1) as i64;
+                vec![k0, k1]
             };
             out.insert(key_vec, self.soa.emit_partial_states(slot, plan));
         }
@@ -3587,9 +4167,9 @@ impl DirectGroupTable {
 }
 
 /// Flat open-addressed hash table with SoA untagged accumulators for 1- or 2-column
-/// integer `GROUP BY` keys packed into `u64`.
+/// integer `GROUP BY` keys packed into `u128`.
 struct FastGroupTable {
-    keys: Vec<u64>,
+    keys: Vec<u128>,
     occupied: Vec<bool>,
     soa: SoaAccumulators,
     len: usize,
@@ -3611,13 +4191,15 @@ impl FastGroupTable {
     }
 
     #[inline(always)]
-    fn hash_key(k: u64) -> usize {
-        let h = k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    fn hash_key(k: u128) -> usize {
+        let lo = k as u64;
+        let hi = (k >> 64) as u64;
+        let h = (lo ^ hi.rotate_left(31)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         (h ^ (h >> 32)) as usize
     }
 
     #[inline]
-    fn get_or_insert_slot(&mut self, key: u64) -> usize {
+    fn get_or_insert_slot(&mut self, key: u128) -> usize {
         if (self.len + 1) * 10 >= self.keys.len() * 7 {
             self.grow();
         }
@@ -3642,7 +4224,7 @@ impl FastGroupTable {
         let old_cap = self.keys.len();
         let new_cap = old_cap * 2;
         let new_mask = new_cap - 1;
-        let mut new_keys = vec![0u64; new_cap];
+        let mut new_keys = vec![0u128; new_cap];
         let mut new_occ = vec![false; new_cap];
         let mut new_soa = SoaAccumulators::new(new_cap, &self.soa.op_kinds);
 
@@ -3687,9 +4269,9 @@ impl FastGroupTable {
             }
             let k = self.keys[slot];
             let key_vec = if self.num_group_cols == 1 {
-                vec![k as u32 as i64]
+                vec![k as u64 as i64]
             } else {
-                vec![(k as u32) as i64, ((k >> 32) as u32) as i64]
+                vec![k as u64 as i64, (k >> 64) as u64 as i64]
             };
             out.insert(key_vec, self.soa.emit_partial_states(slot, plan));
         }
@@ -3827,8 +4409,12 @@ fn eval_norm_inline(expr: &NormalizedExpr, cols: &[&ColumnData], consts: &[i64],
 fn update_partial(state: &mut PartialAggState, v: i64) {
     match state {
         PartialAggState::Count(c) => *c += 1,
-        PartialAggState::Sum { sum, count } | PartialAggState::Avg { sum, count } => {
+        PartialAggState::Sum { sum, count } => {
             *sum = sum.wrapping_add(v);
+            *count += 1;
+        }
+        PartialAggState::Avg { sum, count } => {
+            *sum = sum.wrapping_add(i128::from(v));
             *count += 1;
         }
         PartialAggState::Min(cur) => {
@@ -3836,6 +4422,70 @@ fn update_partial(state: &mut PartialAggState, v: i64) {
         }
         PartialAggState::Max(cur) => {
             *cur = Some(cur.map_or(v, |x| x.max(v)));
+        }
+    }
+}
+
+fn masked_sum_i128_bsi_or_raw(
+    seg: &Segment,
+    col_name: &str,
+    mask: &Bitmap,
+    mode: ExecMode,
+) -> Result<(i128, usize), String> {
+    match seg.column(col_name) {
+        Some(ColumnData::I64 { raw, .. }) => {
+            let slice = raw.as_slice();
+            let m_words = mask.words();
+            let use_par = mode == ExecMode::Parallel && m_words.len() >= PARALLEL_WORD_THRESHOLD;
+            let eval_w = |(w, &m_in): (usize, &u64)| -> i128 {
+                let mut m = m_in;
+                if m == 0 {
+                    return 0;
+                }
+                let base = w * 64;
+                let mut s = 0i128;
+                while m != 0 {
+                    let r = base + m.trailing_zeros() as usize;
+                    s += i128::from(slice[r]);
+                    m &= m - 1;
+                }
+                s
+            };
+            let sum = if use_par {
+                m_words.par_iter().enumerate().map(eval_w).sum()
+            } else {
+                m_words.iter().enumerate().map(eval_w).sum()
+            };
+            Ok((sum, mask.byte_len() + raw.byte_len()))
+        }
+        Some(ColumnData::U64 { raw, .. }) => {
+            let slice = raw.as_slice();
+            let m_words = mask.words();
+            let use_par = mode == ExecMode::Parallel && m_words.len() >= PARALLEL_WORD_THRESHOLD;
+            let eval_w = |(w, &m_in): (usize, &u64)| -> i128 {
+                let mut m = m_in;
+                if m == 0 {
+                    return 0;
+                }
+                let base = w * 64;
+                let mut s = 0i128;
+                while m != 0 {
+                    let r = base + m.trailing_zeros() as usize;
+                    s += i128::from(slice[r]);
+                    m &= m - 1;
+                }
+                s
+            };
+            let sum = if use_par {
+                m_words.par_iter().enumerate().map(eval_w).sum()
+            } else {
+                m_words.iter().enumerate().map(eval_w).sum()
+            };
+            Ok((sum, mask.byte_len() + raw.byte_len()))
+        }
+        _ => {
+            let (s, bytes) = masked_sum_bsi_or_raw(seg, col_name, mask, mode)?;
+            Ok((i128::from(s as i64), bytes))
         }
     }
 }
@@ -3849,7 +4499,12 @@ fn masked_sum_bsi_or_raw(
     match seg.column(col_name) {
         Some(ColumnData::U8 { bsi: Some(_), .. })
         | Some(ColumnData::U16 { bsi: Some(_), .. })
-        | Some(ColumnData::U32 { bsi: Some(_), .. }) => {
+        | Some(ColumnData::U32 { bsi: Some(_), .. })
+        | Some(ColumnData::U64 { bsi: Some(_), .. })
+        | Some(ColumnData::I8 { bsi: Some(_), .. })
+        | Some(ColumnData::I16 { bsi: Some(_), .. })
+        | Some(ColumnData::I32 { bsi: Some(_), .. })
+        | Some(ColumnData::I64 { bsi: Some(_), .. }) => {
             masked_sum_bsi_with_mode(seg, col_name, mask, mode)
         }
         _ => masked_sum_raw_with_mode(seg, col_name, mask, mode),
@@ -3861,29 +4516,80 @@ fn masked_minmax_bsi_or_raw(
     col_name: &str,
     mask: &Bitmap,
     is_max: bool,
-) -> Result<(Option<u64>, usize), String> {
+) -> Result<(Option<i64>, usize), String> {
     match seg.column(col_name) {
         Some(ColumnData::U8 { bsi: Some(b), .. })
         | Some(ColumnData::U16 { bsi: Some(b), .. })
-        | Some(ColumnData::U32 { bsi: Some(b), .. }) => {
+        | Some(ColumnData::U32 { bsi: Some(b), .. })
+        | Some(ColumnData::U64 { bsi: Some(b), .. }) => {
             let v = if is_max {
                 b.max_masked(mask)
             } else {
                 b.min_masked(mask)
             };
-            Ok((v, mask.byte_len() + b.byte_len()))
+            Ok((v.map(|x| x as i64), mask.byte_len() + b.byte_len()))
+        }
+        Some(ColumnData::I8 { bsi: Some(b), .. }) => {
+            let v = if is_max {
+                b.max_masked(mask)
+            } else {
+                b.min_masked(mask)
+            };
+            Ok((
+                v.map(|x| crate::bsi::BitSlicedIndex::decode_signed(x, 8)),
+                mask.byte_len() + b.byte_len(),
+            ))
+        }
+        Some(ColumnData::I16 { bsi: Some(b), .. }) => {
+            let v = if is_max {
+                b.max_masked(mask)
+            } else {
+                b.min_masked(mask)
+            };
+            Ok((
+                v.map(|x| crate::bsi::BitSlicedIndex::decode_signed(x, 16)),
+                mask.byte_len() + b.byte_len(),
+            ))
+        }
+        Some(ColumnData::I32 { bsi: Some(b), .. }) => {
+            let v = if is_max {
+                b.max_masked(mask)
+            } else {
+                b.min_masked(mask)
+            };
+            Ok((
+                v.map(|x| crate::bsi::BitSlicedIndex::decode_signed(x, 32)),
+                mask.byte_len() + b.byte_len(),
+            ))
+        }
+        Some(ColumnData::I64 { bsi: Some(b), .. }) => {
+            let v = if is_max {
+                b.max_masked(mask)
+            } else {
+                b.min_masked(mask)
+            };
+            Ok((
+                v.map(|x| crate::bsi::BitSlicedIndex::decode_signed(x, 64)),
+                mask.byte_len() + b.byte_len(),
+            ))
         }
         Some(col) => {
             let m_words = mask.words();
-            let mut best: Option<u64> = None;
+            let mut best: Option<i64> = None;
             for (w, &word) in m_words.iter().enumerate() {
                 let mut m = word;
                 let base = w * 64;
                 while m != 0 {
                     let r = base + m.trailing_zeros() as usize;
-                    let v = read_col_i64(col, r) as u64;
+                    let v = read_col_i64(col, r);
                     best = Some(match best {
-                        Some(cur) => if is_max { cur.max(v) } else { cur.min(v) },
+                        Some(cur) => {
+                            if is_max {
+                                cur.max(v)
+                            } else {
+                                cur.min(v)
+                            }
+                        }
                         None => v,
                     });
                     m &= m - 1;

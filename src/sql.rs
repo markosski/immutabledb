@@ -32,14 +32,18 @@ impl fmt::Display for ExecutionTier {
 /// Filter value that can be either a static literal or a `$N` prepared-statement parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterValue {
-    Literal(u64),
+    LiteralU64(u64),
+    LiteralI64(i64),
     Param(usize),
 }
 
 impl FilterValue {
-    fn resolve(&self, params: &[i64]) -> Result<u64, String> {
+    fn resolve_u64(&self, params: &[i64]) -> Result<u64, String> {
         match *self {
-            FilterValue::Literal(v) => Ok(v),
+            FilterValue::LiteralU64(v) => Ok(v),
+            FilterValue::LiteralI64(v) => u64::try_from(v).map_err(|_| {
+                format!("literal {v} must be non-negative for unsigned column")
+            }),
             FilterValue::Param(p) => {
                 if p == 0 || p > params.len() {
                     return Err(format!(
@@ -49,9 +53,29 @@ impl FilterValue {
                 }
                 let v = params[p - 1];
                 if v < 0 {
-                    return Err(format!("parameter ${p} ({v}) must be non-negative for unsigned column"));
+                    return Err(format!(
+                        "parameter ${p} ({v}) must be non-negative for unsigned column"
+                    ));
                 }
                 Ok(v as u64)
+            }
+        }
+    }
+
+    fn resolve_i64(&self, params: &[i64]) -> Result<i64, String> {
+        match *self {
+            FilterValue::LiteralI64(v) => Ok(v),
+            FilterValue::LiteralU64(v) => i64::try_from(v).map_err(|_| {
+                format!("literal {v} out of range for signed 64-bit column")
+            }),
+            FilterValue::Param(p) => {
+                if p == 0 || p > params.len() {
+                    return Err(format!(
+                        "missing parameter ${p} (provided {} params)",
+                        params.len()
+                    ));
+                }
+                Ok(params[p - 1])
             }
         }
     }
@@ -64,6 +88,12 @@ pub enum ParamPredicate {
         value: bool,
     },
     Int {
+        column: String,
+        op: CompareOp,
+        value: FilterValue,
+        high: Option<FilterValue>,
+    },
+    SignedInt {
         column: String,
         op: CompareOp,
         value: FilterValue,
@@ -96,9 +126,23 @@ impl ParamFilter {
             }) => Ok(Filter::Pred(Predicate::Int {
                 column: column.clone(),
                 op: *op,
-                value: value.resolve(params)?,
+                value: value.resolve_u64(params)?,
                 high: match high {
-                    Some(h) => Some(h.resolve(params)?),
+                    Some(h) => Some(h.resolve_u64(params)?),
+                    None => None,
+                },
+            })),
+            ParamFilter::Pred(ParamPredicate::SignedInt {
+                column,
+                op,
+                value,
+                high,
+            }) => Ok(Filter::Pred(Predicate::SignedInt {
+                column: column.clone(),
+                op: *op,
+                value: value.resolve_i64(params)?,
+                high: match high {
+                    Some(h) => Some(h.resolve_i64(params)?),
                     None => None,
                 },
             })),
@@ -148,6 +192,7 @@ pub struct SelectPlan {
     pub filter: Option<ParamFilter>,
     pub order_by: Vec<OrderByItem>,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
     pub tier: ExecutionTier,
     pub tier2_shapes: Vec<ExprShape>,
 }
@@ -552,7 +597,20 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
                     }
                     pos - 1
                 }
-                _ => return Err(format!("unsupported ORDER BY expression: {expr}")),
+                other => {
+                    let target = other.to_string();
+                    projections
+                        .iter()
+                        .position(|p| match p {
+                            ProjectionItem::Agg { alias, .. }
+                            | ProjectionItem::Expr { alias, .. }
+                            | ProjectionItem::GroupCol { alias, .. }
+                            | ProjectionItem::Column { alias, .. } => {
+                                alias.eq_ignore_ascii_case(&target)
+                            }
+                        })
+                        .ok_or_else(|| format!("unsupported ORDER BY expression: {other}"))?
+                }
             };
             order_by.push(OrderByItem {
                 col_idx,
@@ -570,6 +628,18 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
         None => None,
     };
 
+    // OFFSET
+    let offset = match &q.offset {
+        Some(off) => match &off.value {
+            SqlExpr::Value(Value::Number(n, _)) => Some(
+                n.parse::<usize>()
+                    .map_err(|_| format!("invalid OFFSET: {n}"))?,
+            ),
+            other => return Err(format!("unsupported OFFSET expression: {other}")),
+        },
+        None => None,
+    };
+
     Ok(SelectPlan {
         projections,
         group_by,
@@ -577,6 +647,7 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
         filter,
         order_by,
         limit,
+        offset,
         tier,
         tier2_shapes,
     })
@@ -641,19 +712,79 @@ fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilt
             high,
         } => {
             let col = extract_ident(expr)?;
-            ensure_int_col(schema, &col)?;
-            let lo = extract_filter_u64(low)?;
-            let hi = extract_filter_u64(high)?;
-            let pred = ParamFilter::Pred(ParamPredicate::Int {
-                column: col,
-                op: CompareOp::Between,
-                value: lo,
-                high: Some(hi),
-            });
+            let col_type = col_type_of(schema, &col)?;
+            if col_type == ColumnType::Bool {
+                return Err(format!("column '{col}' is boolean, expected integer/date/timestamp"));
+            }
+            let lo = extract_filter_value(low, col_type)?;
+            let hi = extract_filter_value(high, col_type)?;
+            let pred = if col_type.is_signed() {
+                ParamFilter::Pred(ParamPredicate::SignedInt {
+                    column: col,
+                    op: CompareOp::Between,
+                    value: lo,
+                    high: Some(hi),
+                })
+            } else {
+                ParamFilter::Pred(ParamPredicate::Int {
+                    column: col,
+                    op: CompareOp::Between,
+                    value: lo,
+                    high: Some(hi),
+                })
+            };
             if *negated {
                 Ok(ParamFilter::Not(Box::new(pred)))
             } else {
                 Ok(pred)
+            }
+        }
+        SqlExpr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let col = extract_ident(expr)?;
+            let col_type = col_type_of(schema, &col)?;
+            if list.is_empty() {
+                return Err(format!("empty IN list for column '{col}'"));
+            }
+            let mut eqs = Vec::with_capacity(list.len());
+            for item in list {
+                let p = if col_type == ColumnType::Bool {
+                    ParamFilter::Pred(ParamPredicate::Bool {
+                        column: col.clone(),
+                        value: extract_bool(item)?,
+                    })
+                } else {
+                    let val = extract_filter_value(item, col_type)?;
+                    if col_type.is_signed() {
+                        ParamFilter::Pred(ParamPredicate::SignedInt {
+                            column: col.clone(),
+                            op: CompareOp::Eq,
+                            value: val,
+                            high: None,
+                        })
+                    } else {
+                        ParamFilter::Pred(ParamPredicate::Int {
+                            column: col.clone(),
+                            op: CompareOp::Eq,
+                            value: val,
+                            high: None,
+                        })
+                    }
+                };
+                eqs.push(p);
+            }
+            let combined = if eqs.len() == 1 {
+                eqs.pop().expect("non-empty IN list")
+            } else {
+                ParamFilter::Or(eqs)
+            };
+            if *negated {
+                Ok(ParamFilter::Not(Box::new(combined)))
+            } else {
+                Ok(combined)
             }
         }
         SqlExpr::BinaryOp { left, op, right } => match op {
@@ -698,13 +829,22 @@ fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilt
                     BinaryOperator::GtEq => CompareOp::GtEq,
                     _ => unreachable!(),
                 };
-                let val = extract_filter_u64(right)?;
-                Ok(ParamFilter::Pred(ParamPredicate::Int {
-                    column: col,
-                    op: cmp,
-                    value: val,
-                    high: None,
-                }))
+                let val = extract_filter_value(right, col_type)?;
+                if col_type.is_signed() {
+                    Ok(ParamFilter::Pred(ParamPredicate::SignedInt {
+                        column: col,
+                        op: cmp,
+                        value: val,
+                        high: None,
+                    }))
+                } else {
+                    Ok(ParamFilter::Pred(ParamPredicate::Int {
+                        column: col,
+                        op: cmp,
+                        value: val,
+                        high: None,
+                    }))
+                }
             }
             _ => Err(format!("unsupported WHERE operator: {op}")),
         },
@@ -847,10 +987,11 @@ fn extract_pk_equality(selection: Option<&SqlExpr>, schema: &TableSchema) -> Res
                     schema.primary_key, col
                 ));
             }
-            match extract_filter_u64(right)? {
-                FilterValue::Literal(v) => Ok(v),
-                FilterValue::Param(_) => Err("UPDATE/DELETE key must be a literal integer".into()),
-            }
+            let pk_type = col_type_of(schema, &schema.primary_key)?;
+            let scalar = parse_scalar_expr(right, pk_type)?;
+            scalar
+                .as_u64()
+                .ok_or_else(|| "UPDATE/DELETE key must be an integer".to_string())
         }
         _ => Err(format!(
             "UPDATE/DELETE requires simple WHERE {} = <key>",
@@ -880,6 +1021,28 @@ fn parse_scalar_expr(expr: &SqlExpr, col_type: ColumnType) -> Result<ScalarValue
                 .map(ScalarValue::U32)
                 .map_err(|_| format!("value {v} out of range for U32"))
         }
+        ColumnType::U64 => Ok(ScalarValue::U64(extract_u64_lit(expr)?)),
+        ColumnType::I8 => {
+            let v = extract_i64_lit(expr)?;
+            i8::try_from(v)
+                .map(ScalarValue::I8)
+                .map_err(|_| format!("value {v} out of range for I8"))
+        }
+        ColumnType::I16 => {
+            let v = extract_i64_lit(expr)?;
+            i16::try_from(v)
+                .map(ScalarValue::I16)
+                .map_err(|_| format!("value {v} out of range for I16"))
+        }
+        ColumnType::I32 => {
+            let v = extract_i64_lit(expr)?;
+            i32::try_from(v)
+                .map(ScalarValue::I32)
+                .map_err(|_| format!("value {v} out of range for I32"))
+        }
+        ColumnType::I64 => Ok(ScalarValue::I64(extract_i64_lit(expr)?)),
+        ColumnType::Date => Ok(ScalarValue::I32(extract_date_lit(expr)?)),
+        ColumnType::Timestamp => Ok(ScalarValue::I64(extract_timestamp_lit(expr)?)),
     }
 }
 
@@ -898,15 +1061,6 @@ fn col_type_of(schema: &TableSchema, name: &str) -> Result<ColumnType, String> {
         .find(|c| c.name == name)
         .map(|c| c.col_type)
         .ok_or_else(|| format!("unknown column '{name}'"))
-}
-
-fn ensure_int_col(schema: &TableSchema, name: &str) -> Result<(), String> {
-    let ct = col_type_of(schema, name)?;
-    if ct == ColumnType::Bool {
-        Err(format!("column '{name}' is boolean, expected integer"))
-    } else {
-        Ok(())
-    }
 }
 
 fn extract_ident(expr: &SqlExpr) -> Result<String, String> {
@@ -928,18 +1082,70 @@ fn extract_u64_lit(expr: &SqlExpr) -> Result<u64, String> {
         SqlExpr::Value(Value::Number(n, _)) => n
             .parse::<u64>()
             .map_err(|_| format!("expected unsigned integer literal, got '{n}'")),
+        SqlExpr::Nested(inner) => extract_u64_lit(inner),
         other => Err(format!("expected unsigned integer literal, got '{other}'")),
     }
 }
 
-fn extract_filter_u64(expr: &SqlExpr) -> Result<FilterValue, String> {
+fn extract_i64_lit(expr: &SqlExpr) -> Result<i64, String> {
     match expr {
-        SqlExpr::Value(Value::Number(n, _)) => Ok(FilterValue::Literal(
-            n.parse::<u64>()
-                .map_err(|_| format!("expected unsigned integer literal, got '{n}'"))?,
-        )),
-        SqlExpr::Value(Value::Placeholder(p)) => Ok(FilterValue::Param(parse_placeholder(p)?)),
-        other => Err(format!("expected integer literal or $N parameter, got '{other}'")),
+        SqlExpr::Value(Value::Number(n, _)) => n
+            .parse::<i64>()
+            .map_err(|_| format!("expected signed integer literal, got '{n}'")),
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => {
+            if let SqlExpr::Value(Value::Number(n, _)) = expr.as_ref() {
+                format!("-{n}")
+                    .parse::<i64>()
+                    .map_err(|_| format!("signed integer literal '-{n}' out of range"))
+            } else {
+                Ok(-extract_i64_lit(expr)?)
+            }
+        }
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => extract_i64_lit(expr),
+        SqlExpr::Nested(inner) => extract_i64_lit(inner),
+        other => Err(format!("expected signed integer literal, got '{other}'")),
+    }
+}
+
+fn extract_date_lit(expr: &SqlExpr) -> Result<i32, String> {
+    match expr {
+        SqlExpr::Value(Value::SingleQuotedString(s)) => crate::storage::parse_date_days(s),
+        SqlExpr::TypedString { value, .. } => crate::storage::parse_date_days(value),
+        SqlExpr::Nested(inner) => extract_date_lit(inner),
+        other => {
+            let v = extract_i64_lit(other)?;
+            i32::try_from(v).map_err(|_| format!("date days {v} out of i32 range"))
+        }
+    }
+}
+
+fn extract_timestamp_lit(expr: &SqlExpr) -> Result<i64, String> {
+    match expr {
+        SqlExpr::Value(Value::SingleQuotedString(s)) => crate::storage::parse_timestamp_secs(s),
+        SqlExpr::TypedString { value, .. } => crate::storage::parse_timestamp_secs(value),
+        SqlExpr::Nested(inner) => extract_timestamp_lit(inner),
+        other => extract_i64_lit(other),
+    }
+}
+
+fn extract_filter_value(expr: &SqlExpr, col_type: ColumnType) -> Result<FilterValue, String> {
+    if let SqlExpr::Value(Value::Placeholder(p)) = expr {
+        return Ok(FilterValue::Param(parse_placeholder(p)?));
+    }
+    if let SqlExpr::Nested(inner) = expr {
+        return extract_filter_value(inner, col_type);
+    }
+    match col_type {
+        ColumnType::Date => Ok(FilterValue::LiteralI64(i64::from(extract_date_lit(expr)?))),
+        ColumnType::Timestamp => Ok(FilterValue::LiteralI64(extract_timestamp_lit(expr)?)),
+        ct if ct.is_signed() => Ok(FilterValue::LiteralI64(extract_i64_lit(expr)?)),
+        _ => Ok(FilterValue::LiteralU64(extract_u64_lit(expr)?)),
     }
 }
 
@@ -1126,6 +1332,15 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
                     ColumnType::U8 => ColumnSpec::u8(col_name, true, false),
                     ColumnType::U16 => ColumnSpec::u16(col_name, true),
                     ColumnType::U32 => ColumnSpec::u32(col_name, true),
+                    // Skip BSI by default on 64-bit columns (high-entropy hashes/IDs)
+                    // to avoid doubling VRAM footprint unnecessarily.
+                    ColumnType::U64 => ColumnSpec::u64(col_name, false),
+                    ColumnType::I8 => ColumnSpec::i8(col_name, true),
+                    ColumnType::I16 => ColumnSpec::i16(col_name, true),
+                    ColumnType::I32 => ColumnSpec::i32(col_name, true),
+                    ColumnType::I64 => ColumnSpec::i64(col_name, false),
+                    ColumnType::Date => ColumnSpec::date(col_name, true),
+                    ColumnType::Timestamp => ColumnSpec::timestamp(col_name, false),
                 };
                 cols.push(spec);
             }
@@ -1340,39 +1555,41 @@ fn parse_alter_table_vram(trimmed: &str) -> Result<CatalogStatement, String> {
 fn map_sql_data_type(dt: &DataType) -> Result<ColumnType, String> {
     match dt {
         DataType::Boolean | DataType::Bool => Ok(ColumnType::Bool),
-        DataType::TinyInt(_)
-        | DataType::UnsignedTinyInt(_)
-        | DataType::Int8(_)
-        | DataType::UInt8 => Ok(ColumnType::U8),
-        DataType::SmallInt(_)
-        | DataType::UnsignedSmallInt(_)
-        | DataType::Int16
-        | DataType::UInt16 => Ok(ColumnType::U16),
-        DataType::Int(_)
-        | DataType::Integer(_)
-        | DataType::UnsignedInt(_)
-        | DataType::UnsignedInteger(_)
-        | DataType::Int4(_)
-        | DataType::Int32
-        | DataType::UInt32
-        | DataType::BigInt(_)
-        | DataType::UnsignedBigInt(_)
-        | DataType::Int64
-        | DataType::UInt64 => Ok(ColumnType::U32),
+        DataType::TinyInt(_) | DataType::Int8(_) => Ok(ColumnType::I8),
+        DataType::UnsignedTinyInt(_) | DataType::UInt8 => Ok(ColumnType::U8),
+        DataType::SmallInt(_) | DataType::Int16 => Ok(ColumnType::I16),
+        DataType::UnsignedSmallInt(_) | DataType::UInt16 => Ok(ColumnType::U16),
+        DataType::Int(_) | DataType::Integer(_) | DataType::Int4(_) | DataType::Int32 => {
+            Ok(ColumnType::I32)
+        }
+        DataType::UnsignedInt(_) | DataType::UnsignedInteger(_) | DataType::UInt32 => {
+            Ok(ColumnType::U32)
+        }
+        DataType::BigInt(_) | DataType::Int64 => Ok(ColumnType::I64),
+        DataType::UnsignedBigInt(_) | DataType::UInt64 => Ok(ColumnType::U64),
+        DataType::Date => Ok(ColumnType::Date),
+        DataType::Timestamp(_, _) | DataType::Datetime(_) => Ok(ColumnType::Timestamp),
         DataType::Custom(obj, _) => {
             let name = object_name_last(obj)?.to_ascii_uppercase();
             match name.as_str() {
                 "BOOL" | "BOOLEAN" => Ok(ColumnType::Bool),
-                "UTINYINT" | "UINT8" | "U8" | "TINYINT" => Ok(ColumnType::U8),
-                "USMALLINT" | "UINT16" | "U16" | "SMALLINT" => Ok(ColumnType::U16),
-                "UINTEGER" | "UINT32" | "U32" | "INT" | "INTEGER" => Ok(ColumnType::U32),
+                "TINYINT" | "INT8" | "I8" => Ok(ColumnType::I8),
+                "UTINYINT" | "UINT8" | "U8" => Ok(ColumnType::U8),
+                "SMALLINT" | "INT16" | "I16" => Ok(ColumnType::I16),
+                "USMALLINT" | "UINT16" | "U16" => Ok(ColumnType::U16),
+                "INT" | "INTEGER" | "INT32" | "I32" => Ok(ColumnType::I32),
+                "UINTEGER" | "UINT32" | "U32" => Ok(ColumnType::U32),
+                "BIGINT" | "INT64" | "I64" => Ok(ColumnType::I64),
+                "UBIGINT" | "UINT64" | "U64" => Ok(ColumnType::U64),
+                "DATE" => Ok(ColumnType::Date),
+                "TIMESTAMP" | "DATETIME" => Ok(ColumnType::Timestamp),
                 _ => Err(format!(
-                    "unsupported column type '{name}' (supported: BOOLEAN, TINYINT/UINT8, SMALLINT/UINT16, INT/UINT32)"
+                    "unsupported column type '{name}' (supported: BOOLEAN, [U]TINYINT, [U]SMALLINT, [U]INT, [U]BIGINT, DATE, TIMESTAMP)"
                 )),
             }
         }
         other => Err(format!(
-            "unsupported column type '{other}' (supported: BOOLEAN, TINYINT/UINT8, SMALLINT/UINT16, INT/UINT32)"
+            "unsupported column type '{other}' (supported: BOOLEAN, [U]TINYINT, [U]SMALLINT, [U]INT, [U]BIGINT, DATE, TIMESTAMP)"
         )),
     }
 }

@@ -81,6 +81,31 @@ pub enum CudaColumn {
         raw_bytes: usize,
         bsi: Option<CudaBsi>,
     },
+    U64 {
+        raw: CudaSlice<u64>,
+        raw_bytes: usize,
+        bsi: Option<CudaBsi>,
+    },
+    I8 {
+        raw: CudaSlice<i8>,
+        raw_bytes: usize,
+        bsi: Option<CudaBsi>,
+    },
+    I16 {
+        raw: CudaSlice<i16>,
+        raw_bytes: usize,
+        bsi: Option<CudaBsi>,
+    },
+    I32 {
+        raw: CudaSlice<i32>,
+        raw_bytes: usize,
+        bsi: Option<CudaBsi>,
+    },
+    I64 {
+        raw: CudaSlice<i64>,
+        raw_bytes: usize,
+        bsi: Option<CudaBsi>,
+    },
 }
 
 pub struct CudaResidentSegment {
@@ -362,6 +387,98 @@ impl CudaBackend {
                     _ => Err(format!("missing int column on GPU: {column}")),
                 }
             }
+            Predicate::SignedInt { column, .. } => Err(format!(
+                "raw signed predicate on GPU requires BSI for column: {column}"
+            )),
+        }
+    }
+
+    fn gpu_eval_signed_bsi(
+        &self,
+        bsi: &CudaBsi,
+        bits: u32,
+        op: CompareOp,
+        value: i64,
+        high: Option<i64>,
+        num_rows: usize,
+        num_words: usize,
+    ) -> Result<CudaSlice<u64>, String> {
+        let (min_v, max_v) = match bits {
+            8 => (i64::from(i8::MIN), i64::from(i8::MAX)),
+            16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            64 => (i64::MIN, i64::MAX),
+            _ => unreachable!("unsupported signed bit width {bits}"),
+        };
+        let all_zeros = || self.alloc_zero_bitmap(num_words);
+        let all_ones = || {
+            let z = self.alloc_zero_bitmap(num_words)?;
+            self.gpu_not(&z, num_rows, num_words)
+        };
+        match op {
+            CompareOp::Eq => {
+                if value < min_v || value > max_v {
+                    return all_zeros();
+                }
+                let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+                self.gpu_bsi_eval(bsi, op, enc, None, num_rows, num_words)
+            }
+            CompareOp::Ne => {
+                if value < min_v || value > max_v {
+                    return all_ones();
+                }
+                let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+                self.gpu_bsi_eval(bsi, op, enc, None, num_rows, num_words)
+            }
+            CompareOp::Lt => {
+                if value <= min_v {
+                    return all_zeros();
+                }
+                if value > max_v {
+                    return all_ones();
+                }
+                let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+                self.gpu_bsi_eval(bsi, op, enc, None, num_rows, num_words)
+            }
+            CompareOp::LtEq => {
+                if value < min_v {
+                    return all_zeros();
+                }
+                if value >= max_v {
+                    return all_ones();
+                }
+                let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+                self.gpu_bsi_eval(bsi, op, enc, None, num_rows, num_words)
+            }
+            CompareOp::Gt => {
+                if value < min_v {
+                    return all_ones();
+                }
+                if value >= max_v {
+                    return all_zeros();
+                }
+                let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+                self.gpu_bsi_eval(bsi, op, enc, None, num_rows, num_words)
+            }
+            CompareOp::GtEq => {
+                if value <= min_v {
+                    return all_ones();
+                }
+                if value > max_v {
+                    return all_zeros();
+                }
+                let enc = crate::bsi::BitSlicedIndex::encode_signed(value, bits);
+                self.gpu_bsi_eval(bsi, op, enc, None, num_rows, num_words)
+            }
+            CompareOp::Between => {
+                let hi = high.unwrap_or(value);
+                if value > hi || hi < min_v || value > max_v {
+                    return all_zeros();
+                }
+                let lo_c = crate::bsi::BitSlicedIndex::encode_signed(value.max(min_v), bits);
+                let hi_c = crate::bsi::BitSlicedIndex::encode_signed(hi.min(max_v), bits);
+                self.gpu_bsi_eval(bsi, op, lo_c, Some(hi_c), num_rows, num_words)
+            }
         }
     }
 
@@ -377,16 +494,89 @@ impl CudaBackend {
                 op,
                 value,
                 high,
-            } => {
-                let bsi = match res.columns.get(column) {
-                    Some(CudaColumn::U8 { bsi: Some(b), .. })
-                    | Some(CudaColumn::U16 { bsi: Some(b), .. })
-                    | Some(CudaColumn::U32 { bsi: Some(b), .. }) => b,
-                    _ => return Err(format!("missing BSI on GPU for column: {column}")),
-                };
-                let bm = self.gpu_bsi_eval(bsi, *op, *value, *high, res.num_rows, res.num_words)?;
-                Ok((bm, bsi.byte_len))
-            }
+            } => match res.columns.get(column) {
+                Some(CudaColumn::U8 { bsi: Some(b), .. })
+                | Some(CudaColumn::U16 { bsi: Some(b), .. })
+                | Some(CudaColumn::U32 { bsi: Some(b), .. })
+                | Some(CudaColumn::U64 { bsi: Some(b), .. }) => {
+                    let bm =
+                        self.gpu_bsi_eval(b, *op, *value, *high, res.num_rows, res.num_words)?;
+                    Ok((bm, b.byte_len))
+                }
+                Some(CudaColumn::I8 { bsi: Some(b), .. }) => Ok((
+                    self.gpu_eval_signed_bsi(
+                        b,
+                        8,
+                        *op,
+                        *value as i64,
+                        high.map(|h| h as i64),
+                        res.num_rows,
+                        res.num_words,
+                    )?,
+                    b.byte_len,
+                )),
+                Some(CudaColumn::I16 { bsi: Some(b), .. }) => Ok((
+                    self.gpu_eval_signed_bsi(
+                        b,
+                        16,
+                        *op,
+                        *value as i64,
+                        high.map(|h| h as i64),
+                        res.num_rows,
+                        res.num_words,
+                    )?,
+                    b.byte_len,
+                )),
+                Some(CudaColumn::I32 { bsi: Some(b), .. }) => Ok((
+                    self.gpu_eval_signed_bsi(
+                        b,
+                        32,
+                        *op,
+                        *value as i64,
+                        high.map(|h| h as i64),
+                        res.num_rows,
+                        res.num_words,
+                    )?,
+                    b.byte_len,
+                )),
+                Some(CudaColumn::I64 { bsi: Some(b), .. }) => Ok((
+                    self.gpu_eval_signed_bsi(
+                        b,
+                        64,
+                        *op,
+                        *value as i64,
+                        high.map(|h| h as i64),
+                        res.num_rows,
+                        res.num_words,
+                    )?,
+                    b.byte_len,
+                )),
+                _ => Err(format!("missing BSI on GPU for column: {column}")),
+            },
+            Predicate::SignedInt {
+                column,
+                op,
+                value,
+                high,
+            } => match res.columns.get(column) {
+                Some(CudaColumn::I8 { bsi: Some(b), .. }) => Ok((
+                    self.gpu_eval_signed_bsi(b, 8, *op, *value, *high, res.num_rows, res.num_words)?,
+                    b.byte_len,
+                )),
+                Some(CudaColumn::I16 { bsi: Some(b), .. }) => Ok((
+                    self.gpu_eval_signed_bsi(b, 16, *op, *value, *high, res.num_rows, res.num_words)?,
+                    b.byte_len,
+                )),
+                Some(CudaColumn::I32 { bsi: Some(b), .. }) => Ok((
+                    self.gpu_eval_signed_bsi(b, 32, *op, *value, *high, res.num_rows, res.num_words)?,
+                    b.byte_len,
+                )),
+                Some(CudaColumn::I64 { bsi: Some(b), .. }) => Ok((
+                    self.gpu_eval_signed_bsi(b, 64, *op, *value, *high, res.num_rows, res.num_words)?,
+                    b.byte_len,
+                )),
+                _ => Err(format!("missing signed BSI on GPU for column: {column}")),
+            },
         }
     }
 
@@ -1056,6 +1246,106 @@ impl CudaBackend {
                         bsi: dev_bsi,
                     }
                 }
+                ColumnData::U64 { raw, bsi } => {
+                    let dev_raw = self
+                        .stream
+                        .clone_htod(raw.as_slice())
+                        .map_err(|e| (format!("htod u64 {name} failed"), e))?;
+                    vram_bytes += raw.byte_len();
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::U64 {
+                        raw: dev_raw,
+                        raw_bytes: raw.byte_len(),
+                        bsi: dev_bsi,
+                    }
+                }
+                ColumnData::I8 { raw, bsi } => {
+                    let dev_raw = self
+                        .stream
+                        .clone_htod(raw.as_slice())
+                        .map_err(|e| (format!("htod i8 {name} failed"), e))?;
+                    vram_bytes += raw.byte_len();
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::I8 {
+                        raw: dev_raw,
+                        raw_bytes: raw.byte_len(),
+                        bsi: dev_bsi,
+                    }
+                }
+                ColumnData::I16 { raw, bsi } => {
+                    let dev_raw = self
+                        .stream
+                        .clone_htod(raw.as_slice())
+                        .map_err(|e| (format!("htod i16 {name} failed"), e))?;
+                    vram_bytes += raw.byte_len();
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::I16 {
+                        raw: dev_raw,
+                        raw_bytes: raw.byte_len(),
+                        bsi: dev_bsi,
+                    }
+                }
+                ColumnData::I32 { raw, bsi } => {
+                    let dev_raw = self
+                        .stream
+                        .clone_htod(raw.as_slice())
+                        .map_err(|e| (format!("htod i32 {name} failed"), e))?;
+                    vram_bytes += raw.byte_len();
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::I32 {
+                        raw: dev_raw,
+                        raw_bytes: raw.byte_len(),
+                        bsi: dev_bsi,
+                    }
+                }
+                ColumnData::I64 { raw, bsi } => {
+                    let dev_raw = self
+                        .stream
+                        .clone_htod(raw.as_slice())
+                        .map_err(|e| (format!("htod i64 {name} failed"), e))?;
+                    vram_bytes += raw.byte_len();
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::I64 {
+                        raw: dev_raw,
+                        raw_bytes: raw.byte_len(),
+                        bsi: dev_bsi,
+                    }
+                }
             };
             columns.insert(name.clone(), gpu_col);
         }
@@ -1596,8 +1886,8 @@ impl GpuGroupDomain {
         let mut total_slots = 1usize;
 
         for col in group_by {
-            let mut min_v = u64::MAX;
-            let mut max_v = 0u64;
+            let mut min_v = i64::MAX;
+            let mut max_v = i64::MIN;
             let mut saw_any = false;
             for zm in zone_maps {
                 if zm.num_rows == 0 {
@@ -1605,12 +1895,19 @@ impl GpuGroupDomain {
                 }
                 match zm.columns.get(col)? {
                     ColumnZoneMap::Int { min, max } => {
+                        let lo = i64::try_from(*min).ok()?;
+                        let hi = i64::try_from(*max).ok()?;
+                        min_v = min_v.min(lo);
+                        max_v = max_v.max(hi);
+                        saw_any = true;
+                    }
+                    ColumnZoneMap::SignedInt { min, max } => {
                         min_v = min_v.min(*min);
                         max_v = max_v.max(*max);
                         saw_any = true;
                     }
                     ColumnZoneMap::Bool { .. } => {
-                        min_v = 0;
+                        min_v = min_v.min(0);
                         max_v = max_v.max(1);
                         saw_any = true;
                     }
@@ -1619,13 +1916,14 @@ impl GpuGroupDomain {
             if !saw_any || max_v < min_v {
                 return None;
             }
-            let range = max_v.checked_sub(min_v)?.checked_add(1)?;
+            let span = (i128::from(max_v) - i128::from(min_v)) + 1;
+            let range = u64::try_from(span).ok()?;
             let range_usize = usize::try_from(range).ok()?;
             total_slots = total_slots.checked_mul(range_usize)?;
             if total_slots == 0 || total_slots > max_slots {
                 return None;
             }
-            mins.push(min_v);
+            mins.push(min_v as u64);
             ranges.push(range);
         }
 
@@ -1701,6 +1999,11 @@ fn cuda_col_type(col: &CudaColumn) -> ColumnType {
         CudaColumn::U8 { .. } => ColumnType::U8,
         CudaColumn::U16 { .. } => ColumnType::U16,
         CudaColumn::U32 { .. } => ColumnType::U32,
+        CudaColumn::U64 { .. } => ColumnType::U64,
+        CudaColumn::I8 { .. } => ColumnType::I8,
+        CudaColumn::I16 { .. } => ColumnType::I16,
+        CudaColumn::I32 { .. } => ColumnType::I32,
+        CudaColumn::I64 { .. } => ColumnType::I64,
     }
 }
 
@@ -1889,7 +2192,7 @@ impl PreparedGroupedJitPlan {
                         count: cnt,
                     },
                     GroupedOutMap::Avg(u) => PartialAggState::Avg {
-                        sum: host[(1 + u) * num_slots + g],
+                        sum: i128::from(host[(1 + u) * num_slots + g]),
                         count: cnt,
                     },
                     GroupedOutMap::Min(u) => PartialAggState::Min(Some(host[(1 + u) * num_slots + g])),
@@ -2090,7 +2393,7 @@ impl CudaBackend {
                         count: cnt,
                     },
                     AggKind::Avg => PartialAggState::Avg {
-                        sum: acc,
+                        sum: i128::from(acc),
                         count: cnt,
                     },
                     AggKind::Min => PartialAggState::Min(if cnt > 0 { Some(acc) } else { None }),
@@ -2316,7 +2619,7 @@ impl CudaBackend {
                                         s
                                     };
                                     PartialAggState::Avg {
-                                        sum: s as i64,
+                                        sum: i128::from(s as i64),
                                         count: row_count,
                                     }
                                 }
@@ -2538,6 +2841,26 @@ impl CudaBackend {
                     bytes_accessed += *raw_bytes;
                     bld.arg(raw);
                 }
+                Some(CudaColumn::U64 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I8 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I16 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I32 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I64 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
                 None => return Err(format!("missing column '{name}' on GPU for Tier 2 JIT")),
             }
         }
@@ -2594,7 +2917,7 @@ impl CudaBackend {
                 count: cnt,
             },
             AggKind::Avg => PartialAggState::Avg {
-                sum: acc,
+                sum: i128::from(acc),
                 count: cnt,
             },
             AggKind::Min => PartialAggState::Min(if cnt > 0 { Some(acc) } else { None }),
@@ -2651,6 +2974,26 @@ impl CudaBackend {
                     bytes_accessed += *raw_bytes;
                     bld.arg(raw);
                 }
+                Some(CudaColumn::U64 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I8 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I16 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I32 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I64 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
                 None => return Err(format!("missing group key column '{col}' on GPU")),
             }
         }
@@ -2673,6 +3016,26 @@ impl CudaBackend {
                     bld.arg(raw);
                 }
                 Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::U64 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I8 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I16 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I32 { raw, raw_bytes, .. }) => {
+                    bytes_accessed += *raw_bytes;
+                    bld.arg(raw);
+                }
+                Some(CudaColumn::I64 { raw, raw_bytes, .. }) => {
                     bytes_accessed += *raw_bytes;
                     bld.arg(raw);
                 }
@@ -2919,7 +3282,7 @@ impl CudaBackend {
                                 count: s.cnt[g],
                             },
                             AggKind::Avg => PartialAggState::Avg {
-                                sum: s.sum[g] as i64,
+                                sum: i128::from(s.sum[g] as i64),
                                 count: s.cnt[g],
                             },
                             AggKind::Min => PartialAggState::Min(Some(s.min[g] as i64)),

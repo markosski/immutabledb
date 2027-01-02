@@ -13,6 +13,139 @@ pub enum ColumnType {
     U8,
     U16,
     U32,
+    U64,
+    I8,
+    I16,
+    I32,
+    I64,
+    /// Calendar date stored internally as signed `i32` days since `1970-01-01`.
+    Date,
+    /// Timestamp stored internally as signed `i64` Unix seconds since `1970-01-01 00:00:00`.
+    Timestamp,
+}
+
+impl ColumnType {
+    /// Returns `true` for signed integer and temporal (`Date`, `Timestamp`) columns.
+    #[inline]
+    pub fn is_signed(self) -> bool {
+        matches!(
+            self,
+            ColumnType::I8
+                | ColumnType::I16
+                | ColumnType::I32
+                | ColumnType::I64
+                | ColumnType::Date
+                | ColumnType::Timestamp
+        )
+    }
+}
+
+/// Convert a Gregorian `(year, month, day)` to signed days since `1970-01-01`
+/// using Howard Hinnant's civil-from-days algorithm.
+pub fn days_from_civil(year: i32, month: u32, day: u32) -> Result<i32, String> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(format!("invalid calendar date {year:04}-{month:02}-{day:02}"));
+    }
+    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    i32::try_from(days).map_err(|_| format!("date out of i32 range: {year:04}-{month:02}-{day:02}"))
+}
+
+/// Convert signed days since `1970-01-01` back to `(year, month, day)`.
+pub fn civil_from_days(days: i32) -> (i32, u32, u32) {
+    let z = i64::from(days) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u32, d as u32)
+}
+
+/// Parse an ISO date string (`YYYY-MM-DD`) or raw integer days since `1970-01-01`.
+pub fn parse_date_days(s: &str) -> Result<i32, String> {
+    let s = s.trim();
+    if let Ok(days) = s.parse::<i32>() {
+        return Ok(days);
+    }
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 3 {
+        return Err(format!("invalid DATE literal '{s}' (expected YYYY-MM-DD)"));
+    }
+    let year: i32 = parts[0]
+        .parse()
+        .map_err(|_| format!("invalid year in DATE '{s}'"))?;
+    let month: u32 = parts[1]
+        .parse()
+        .map_err(|_| format!("invalid month in DATE '{s}'"))?;
+    let day: u32 = parts[2]
+        .parse()
+        .map_err(|_| format!("invalid day in DATE '{s}'"))?;
+    days_from_civil(year, month, day)
+}
+
+/// Format days since `1970-01-01` as `YYYY-MM-DD`.
+pub fn format_date_days(days: i32) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Parse an ISO timestamp (`YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DDTHH:MM:SS[Z]`) or raw Unix seconds.
+pub fn parse_timestamp_secs(s: &str) -> Result<i64, String> {
+    let s = s.trim();
+    if let Ok(secs) = s.parse::<i64>() {
+        return Ok(secs);
+    }
+    let s_clean = s.trim_end_matches('Z').trim_end_matches('z');
+    let (date_part, time_part) = s_clean
+        .split_once(' ')
+        .or_else(|| s_clean.split_once('T'))
+        .or_else(|| s_clean.split_once('t'))
+        .ok_or_else(|| {
+            format!("invalid TIMESTAMP literal '{s}' (expected YYYY-MM-DD HH:MM:SS)")
+        })?;
+    let days = i64::from(parse_date_days(date_part)?);
+    let time_no_frac = time_part.split('.').next().unwrap_or(time_part);
+    let tparts: Vec<&str> = time_no_frac.split(':').collect();
+    if tparts.len() != 3 {
+        return Err(format!(
+            "invalid time in TIMESTAMP '{s}' (expected HH:MM:SS)"
+        ));
+    }
+    let hour: i64 = tparts[0]
+        .parse()
+        .map_err(|_| format!("invalid hour in TIMESTAMP '{s}'"))?;
+    let min: i64 = tparts[1]
+        .parse()
+        .map_err(|_| format!("invalid minute in TIMESTAMP '{s}'"))?;
+    let sec: i64 = tparts[2]
+        .parse()
+        .map_err(|_| format!("invalid second in TIMESTAMP '{s}'"))?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) {
+        return Err(format!("out-of-range time in TIMESTAMP '{s}'"));
+    }
+    Ok(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+/// Format Unix seconds as `YYYY-MM-DD HH:MM:SS`.
+pub fn format_timestamp_secs(secs: i64) -> String {
+    let days = secs.div_euclid(86_400) as i32;
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +192,69 @@ impl ColumnSpec {
             build_eq_bitmaps: false,
         }
     }
+
+    pub fn u64(name: impl Into<String>, build_bsi: bool) -> Self {
+        Self {
+            name: name.into(),
+            col_type: ColumnType::U64,
+            build_bsi,
+            build_eq_bitmaps: false,
+        }
+    }
+
+    pub fn i8(name: impl Into<String>, build_bsi: bool) -> Self {
+        Self {
+            name: name.into(),
+            col_type: ColumnType::I8,
+            build_bsi,
+            build_eq_bitmaps: false,
+        }
+    }
+
+    pub fn i16(name: impl Into<String>, build_bsi: bool) -> Self {
+        Self {
+            name: name.into(),
+            col_type: ColumnType::I16,
+            build_bsi,
+            build_eq_bitmaps: false,
+        }
+    }
+
+    pub fn i32(name: impl Into<String>, build_bsi: bool) -> Self {
+        Self {
+            name: name.into(),
+            col_type: ColumnType::I32,
+            build_bsi,
+            build_eq_bitmaps: false,
+        }
+    }
+
+    pub fn i64(name: impl Into<String>, build_bsi: bool) -> Self {
+        Self {
+            name: name.into(),
+            col_type: ColumnType::I64,
+            build_bsi,
+            build_eq_bitmaps: false,
+        }
+    }
+
+    pub fn date(name: impl Into<String>, build_bsi: bool) -> Self {
+        Self {
+            name: name.into(),
+            col_type: ColumnType::Date,
+            build_bsi,
+            build_eq_bitmaps: false,
+        }
+    }
+
+    pub fn timestamp(name: impl Into<String>, build_bsi: bool) -> Self {
+        Self {
+            name: name.into(),
+            col_type: ColumnType::Timestamp,
+            build_bsi,
+            build_eq_bitmaps: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,14 +297,7 @@ impl TableSchema {
             ));
         }
         for (spec, val) in self.columns.iter().zip(&row.values) {
-            let ok = matches!(
-                (spec.col_type, val),
-                (ColumnType::Bool, ScalarValue::Bool(_))
-                    | (ColumnType::U8, ScalarValue::U8(_))
-                    | (ColumnType::U16, ScalarValue::U16(_))
-                    | (ColumnType::U32, ScalarValue::U32(_))
-            );
-            if !ok {
+            if !val.matches_column_type(spec.col_type) {
                 return Err(format!(
                     "type mismatch for column '{}': expected {:?}",
                     spec.name, spec.col_type
@@ -127,16 +316,46 @@ pub enum ScalarValue {
     U8(u8),
     U16(u16),
     U32(u32),
+    U64(u64),
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
 }
 
 impl ScalarValue {
+    /// Order-preserving `u64` primary-key encoding.
+    /// Unsigned values map directly; signed values flip bit 63 so negative keys
+    /// sort strictly before non-negative keys in `u64` order.
+    #[inline]
     pub fn as_u64(&self) -> Option<u64> {
         match *self {
             ScalarValue::U8(v) => Some(v as u64),
             ScalarValue::U16(v) => Some(v as u64),
             ScalarValue::U32(v) => Some(v as u64),
+            ScalarValue::U64(v) => Some(v),
+            ScalarValue::I8(v) => Some((i64::from(v) as u64) ^ (1u64 << 63)),
+            ScalarValue::I16(v) => Some((i64::from(v) as u64) ^ (1u64 << 63)),
+            ScalarValue::I32(v) => Some((i64::from(v) as u64) ^ (1u64 << 63)),
+            ScalarValue::I64(v) => Some((v as u64) ^ (1u64 << 63)),
             ScalarValue::Bool(_) => None,
         }
+    }
+
+    #[inline]
+    pub fn matches_column_type(&self, ct: ColumnType) -> bool {
+        matches!(
+            (ct, self),
+            (ColumnType::Bool, ScalarValue::Bool(_))
+                | (ColumnType::U8, ScalarValue::U8(_))
+                | (ColumnType::U16, ScalarValue::U16(_))
+                | (ColumnType::U32, ScalarValue::U32(_))
+                | (ColumnType::U64, ScalarValue::U64(_))
+                | (ColumnType::I8, ScalarValue::I8(_))
+                | (ColumnType::I16, ScalarValue::I16(_))
+                | (ColumnType::I32 | ColumnType::Date, ScalarValue::I32(_))
+                | (ColumnType::I64 | ColumnType::Timestamp, ScalarValue::I64(_))
+        )
     }
 }
 
@@ -185,6 +404,11 @@ pub enum ColumnBuffer {
     U8(Vec<u8>),
     U16(Vec<u16>),
     U32(Vec<u32>),
+    U64(Vec<u64>),
+    I8(Vec<i8>),
+    I16(Vec<i16>),
+    I32(Vec<i32>),
+    I64(Vec<i64>),
 }
 
 impl ColumnBuffer {
@@ -194,6 +418,11 @@ impl ColumnBuffer {
             ColumnBuffer::U8(v) => v.len(),
             ColumnBuffer::U16(v) => v.len(),
             ColumnBuffer::U32(v) => v.len(),
+            ColumnBuffer::U64(v) => v.len(),
+            ColumnBuffer::I8(v) => v.len(),
+            ColumnBuffer::I16(v) => v.len(),
+            ColumnBuffer::I32(v) => v.len(),
+            ColumnBuffer::I64(v) => v.len(),
         }
     }
 
@@ -207,6 +436,11 @@ impl ColumnBuffer {
             ColumnBuffer::U8(v) => ScalarValue::U8(v[row]),
             ColumnBuffer::U16(v) => ScalarValue::U16(v[row]),
             ColumnBuffer::U32(v) => ScalarValue::U32(v[row]),
+            ColumnBuffer::U64(v) => ScalarValue::U64(v[row]),
+            ColumnBuffer::I8(v) => ScalarValue::I8(v[row]),
+            ColumnBuffer::I16(v) => ScalarValue::I16(v[row]),
+            ColumnBuffer::I32(v) => ScalarValue::I32(v[row]),
+            ColumnBuffer::I64(v) => ScalarValue::I64(v[row]),
         }
     }
 
@@ -216,6 +450,11 @@ impl ColumnBuffer {
             ColumnBuffer::U8(v) => ColumnBuffer::U8(v[start..end].to_vec()),
             ColumnBuffer::U16(v) => ColumnBuffer::U16(v[start..end].to_vec()),
             ColumnBuffer::U32(v) => ColumnBuffer::U32(v[start..end].to_vec()),
+            ColumnBuffer::U64(v) => ColumnBuffer::U64(v[start..end].to_vec()),
+            ColumnBuffer::I8(v) => ColumnBuffer::I8(v[start..end].to_vec()),
+            ColumnBuffer::I16(v) => ColumnBuffer::I16(v[start..end].to_vec()),
+            ColumnBuffer::I32(v) => ColumnBuffer::I32(v[start..end].to_vec()),
+            ColumnBuffer::I64(v) => ColumnBuffer::I64(v[start..end].to_vec()),
         }
     }
 }
@@ -315,6 +554,67 @@ pub fn compile_columnar_slice(
                 };
                 ColumnData::U32 { raw, bsi }
             }
+            (ColumnType::U64, ColumnBuffer::U64(vals)) => {
+                let slice = &vals[start..end];
+                let mut raw = AlignedVec::<u64>::new_zeroed(n);
+                raw.as_mut_slice().copy_from_slice(slice);
+                let max_v = slice.iter().copied().max().unwrap_or(0);
+                let bsi = if spec.build_bsi {
+                    let bw = if max_v == 0 {
+                        1
+                    } else {
+                        (64 - max_v.leading_zeros()) as usize
+                    };
+                    Some(BitSlicedIndex::from_u64(raw.as_slice(), bw))
+                } else {
+                    None
+                };
+                ColumnData::U64 { raw, bsi }
+            }
+            (ColumnType::I8, ColumnBuffer::I8(vals)) => {
+                let slice = &vals[start..end];
+                let mut raw = AlignedVec::<i8>::new_zeroed(n);
+                raw.as_mut_slice().copy_from_slice(slice);
+                let bsi = if spec.build_bsi {
+                    Some(BitSlicedIndex::from_i8(raw.as_slice()))
+                } else {
+                    None
+                };
+                ColumnData::I8 { raw, bsi }
+            }
+            (ColumnType::I16, ColumnBuffer::I16(vals)) => {
+                let slice = &vals[start..end];
+                let mut raw = AlignedVec::<i16>::new_zeroed(n);
+                raw.as_mut_slice().copy_from_slice(slice);
+                let bsi = if spec.build_bsi {
+                    Some(BitSlicedIndex::from_i16(raw.as_slice()))
+                } else {
+                    None
+                };
+                ColumnData::I16 { raw, bsi }
+            }
+            (ColumnType::I32 | ColumnType::Date, ColumnBuffer::I32(vals)) => {
+                let slice = &vals[start..end];
+                let mut raw = AlignedVec::<i32>::new_zeroed(n);
+                raw.as_mut_slice().copy_from_slice(slice);
+                let bsi = if spec.build_bsi {
+                    Some(BitSlicedIndex::from_i32(raw.as_slice()))
+                } else {
+                    None
+                };
+                ColumnData::I32 { raw, bsi }
+            }
+            (ColumnType::I64 | ColumnType::Timestamp, ColumnBuffer::I64(vals)) => {
+                let slice = &vals[start..end];
+                let mut raw = AlignedVec::<i64>::new_zeroed(n);
+                raw.as_mut_slice().copy_from_slice(slice);
+                let bsi = if spec.build_bsi {
+                    Some(BitSlicedIndex::from_i64(raw.as_slice()))
+                } else {
+                    None
+                };
+                ColumnData::I64 { raw, bsi }
+            }
             _ => return Err(format!("column buffer type mismatch for '{}'", spec.name)),
         };
         seg.add_column(spec.name.clone(), col_data);
@@ -360,14 +660,7 @@ impl StagingLog {
                 .columns
                 .get(col_idx)
                 .ok_or_else(|| format!("column index {col_idx} out of bounds"))?;
-            let ok = matches!(
-                (spec.col_type, val),
-                (ColumnType::Bool, ScalarValue::Bool(_))
-                    | (ColumnType::U8, ScalarValue::U8(_))
-                    | (ColumnType::U16, ScalarValue::U16(_))
-                    | (ColumnType::U32, ScalarValue::U32(_))
-            );
-            if !ok {
+            if !val.matches_column_type(spec.col_type) {
                 return Err(format!(
                     "type mismatch for column '{}': expected {:?}",
                     spec.name, spec.col_type
@@ -542,6 +835,103 @@ pub fn compile_segment(id: u64, schema: &TableSchema, rows: &[Row]) -> Result<Se
                 };
                 ColumnData::U32 { raw, bsi }
             }
+            ColumnType::U64 => {
+                let mut raw = AlignedVec::<u64>::new_zeroed(n);
+                let mut max_v = 0u64;
+                let dst = raw.as_mut_slice();
+                for (r, row) in rows.iter().enumerate() {
+                    if let ScalarValue::U64(v) = row.values[col_idx] {
+                        dst[r] = v;
+                        if v > max_v {
+                            max_v = v;
+                        }
+                    } else {
+                        return Err(format!("invalid u64 value in column {}", spec.name));
+                    }
+                }
+                let bsi = if spec.build_bsi {
+                    let bit_width = if max_v == 0 {
+                        1
+                    } else {
+                        (64 - max_v.leading_zeros()) as usize
+                    };
+                    Some(BitSlicedIndex::from_u64(raw.as_slice(), bit_width))
+                } else {
+                    None
+                };
+                ColumnData::U64 { raw, bsi }
+            }
+            ColumnType::I8 => {
+                let mut raw = AlignedVec::<i8>::new_zeroed(n);
+                let dst = raw.as_mut_slice();
+                for (r, row) in rows.iter().enumerate() {
+                    if let ScalarValue::I8(v) = row.values[col_idx] {
+                        dst[r] = v;
+                    } else {
+                        return Err(format!("invalid i8 value in column {}", spec.name));
+                    }
+                }
+                let bsi = if spec.build_bsi {
+                    Some(BitSlicedIndex::from_i8(raw.as_slice()))
+                } else {
+                    None
+                };
+                ColumnData::I8 { raw, bsi }
+            }
+            ColumnType::I16 => {
+                let mut raw = AlignedVec::<i16>::new_zeroed(n);
+                let dst = raw.as_mut_slice();
+                for (r, row) in rows.iter().enumerate() {
+                    if let ScalarValue::I16(v) = row.values[col_idx] {
+                        dst[r] = v;
+                    } else {
+                        return Err(format!("invalid i16 value in column {}", spec.name));
+                    }
+                }
+                let bsi = if spec.build_bsi {
+                    Some(BitSlicedIndex::from_i16(raw.as_slice()))
+                } else {
+                    None
+                };
+                ColumnData::I16 { raw, bsi }
+            }
+            ColumnType::I32 | ColumnType::Date => {
+                let mut raw = AlignedVec::<i32>::new_zeroed(n);
+                let dst = raw.as_mut_slice();
+                for (r, row) in rows.iter().enumerate() {
+                    if let ScalarValue::I32(v) = row.values[col_idx] {
+                        dst[r] = v;
+                    } else {
+                        return Err(format!("invalid i32/date value in column {}", spec.name));
+                    }
+                }
+                let bsi = if spec.build_bsi {
+                    Some(BitSlicedIndex::from_i32(raw.as_slice()))
+                } else {
+                    None
+                };
+                ColumnData::I32 { raw, bsi }
+            }
+            ColumnType::I64 | ColumnType::Timestamp => {
+                let mut raw = AlignedVec::<i64>::new_zeroed(n);
+                let dst = raw.as_mut_slice();
+                for (r, row) in rows.iter().enumerate() {
+                    if let ScalarValue::I64(v) = row.values[col_idx] {
+                        dst[r] = v;
+                    } else {
+                        return Err(format!(
+                            "invalid i64/timestamp value in column {}",
+                            spec.name
+                        ));
+                    }
+                }
+                let bsi = if spec.build_bsi {
+                    Some(BitSlicedIndex::from_i64(raw.as_slice()))
+                } else {
+                    None
+                };
+                ColumnData::I64 { raw, bsi }
+            }
         };
         seg.add_column(spec.name.clone(), col_data);
     }
@@ -569,6 +959,11 @@ fn segment_scalar(col: &ColumnData, row: usize) -> ScalarValue {
         ColumnData::U8 { raw, .. } => ScalarValue::U8(raw[row]),
         ColumnData::U16 { raw, .. } => ScalarValue::U16(raw[row]),
         ColumnData::U32 { raw, .. } => ScalarValue::U32(raw[row]),
+        ColumnData::U64 { raw, .. } => ScalarValue::U64(raw[row]),
+        ColumnData::I8 { raw, .. } => ScalarValue::I8(raw[row]),
+        ColumnData::I16 { raw, .. } => ScalarValue::I16(raw[row]),
+        ColumnData::I32 { raw, .. } => ScalarValue::I32(raw[row]),
+        ColumnData::I64 { raw, .. } => ScalarValue::I64(raw[row]),
     }
 }
 
@@ -879,5 +1274,27 @@ mod tests {
         assert_eq!(extracted0[0].1, row(2, 35, 250, true));
         assert_eq!(extracted0[1].0, 3);
         assert_eq!(extracted1[0].0, 4);
+    }
+
+    #[test]
+    fn temporal_date_and_timestamp_roundtrip() {
+        assert_eq!(parse_date_days("1970-01-01").unwrap(), 0);
+        assert_eq!(format_date_days(0), "1970-01-01");
+        assert_eq!(parse_date_days("1969-12-31").unwrap(), -1);
+        assert_eq!(format_date_days(-1), "1969-12-31");
+
+        let d2013 = parse_date_days("2013-07-01").unwrap();
+        assert_eq!(d2013, 15_887);
+        assert_eq!(format_date_days(d2013), "2013-07-01");
+
+        let leap = parse_date_days("2000-02-29").unwrap();
+        assert_eq!(format_date_days(leap), "2000-02-29");
+
+        let ts = parse_timestamp_secs("2013-07-01 00:00:00").unwrap();
+        assert_eq!(ts, 1_372_636_800);
+        assert_eq!(format_timestamp_secs(ts), "2013-07-01 00:00:00");
+
+        let ts2 = parse_timestamp_secs("2013-07-15T12:34:56Z").unwrap();
+        assert_eq!(format_timestamp_secs(ts2), "2013-07-15 12:34:56");
     }
 }

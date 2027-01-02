@@ -579,7 +579,7 @@ pub(crate) mod scalar {
                 continue;
             }
             for k in 0..bw {
-                total += ((m & slices[k][w]).count_ones() as u64) << k;
+                total = total.wrapping_add(((m & slices[k][w]).count_ones() as u64).wrapping_shl(k as u32));
             }
         }
         total
@@ -1101,12 +1101,12 @@ mod neon {
                     acc = vaddq_u8(acc, vcntq_u8(vandq_u8(vm, vs)));
                     i += 2;
                 }
-                total += hsum_u8x16(acc) << k;
+                total = total.wrapping_add(hsum_u8x16(acc).wrapping_shl(k as u32));
             }
             w = tile_end;
         }
         if w < w_end {
-            total += super::scalar::bsi_sum_masked_range(slices, mask, w, w_end);
+            total = total.wrapping_add(super::scalar::bsi_sum_masked_range(slices, mask, w, w_end));
         }
         total
     }
@@ -1209,7 +1209,7 @@ mod x86_popcnt {
                 continue;
             }
             for k in 0..bw {
-                total += ((m & slices[k][w]).count_ones() as u64) << k;
+                total = total.wrapping_add(((m & slices[k][w]).count_ones() as u64).wrapping_shl(k as u32));
             }
         }
         total
@@ -1666,12 +1666,12 @@ mod avx2 {
                     acc = _mm256_add_epi8(acc, popcnt256_vpshufb(_mm256_and_si256(vm, vs)));
                     i += 4;
                 }
-                total += hsum_sad_u64(acc) << k;
+                total = total.wrapping_add(hsum_sad_u64(acc).wrapping_shl(k as u32));
             }
             w = tile_end;
         }
         if w < w_end {
-            total += super::x86_popcnt::bsi_sum_masked_range(slices, mask, w, w_end);
+            total = total.wrapping_add(super::x86_popcnt::bsi_sum_masked_range(slices, mask, w, w_end));
         }
         total
     }

@@ -23,6 +23,12 @@ pub enum Predicate {
         value: u64,
         high: Option<u64>,
     },
+    SignedInt {
+        column: String,
+        op: CompareOp,
+        value: i64,
+        high: Option<i64>,
+    },
 }
 
 impl Predicate {
@@ -30,6 +36,7 @@ impl Predicate {
         match self {
             Predicate::Bool { column, .. } => column,
             Predicate::Int { column, .. } => column,
+            Predicate::SignedInt { column, .. } => column,
         }
     }
 
@@ -179,6 +186,69 @@ impl ColRef {
 
     pub fn between(self, low: u64, high: u64) -> Filter {
         Filter::Pred(Predicate::Int {
+            column: self.0,
+            op: CompareOp::Between,
+            value: low,
+            high: Some(high),
+        })
+    }
+
+    pub fn eq_i64(self, value: i64) -> Filter {
+        Filter::Pred(Predicate::SignedInt {
+            column: self.0,
+            op: CompareOp::Eq,
+            value,
+            high: None,
+        })
+    }
+
+    pub fn ne_i64(self, value: i64) -> Filter {
+        Filter::Pred(Predicate::SignedInt {
+            column: self.0,
+            op: CompareOp::Ne,
+            value,
+            high: None,
+        })
+    }
+
+    pub fn lt_i64(self, value: i64) -> Filter {
+        Filter::Pred(Predicate::SignedInt {
+            column: self.0,
+            op: CompareOp::Lt,
+            value,
+            high: None,
+        })
+    }
+
+    pub fn lte_i64(self, value: i64) -> Filter {
+        Filter::Pred(Predicate::SignedInt {
+            column: self.0,
+            op: CompareOp::LtEq,
+            value,
+            high: None,
+        })
+    }
+
+    pub fn gt_i64(self, value: i64) -> Filter {
+        Filter::Pred(Predicate::SignedInt {
+            column: self.0,
+            op: CompareOp::Gt,
+            value,
+            high: None,
+        })
+    }
+
+    pub fn gte_i64(self, value: i64) -> Filter {
+        Filter::Pred(Predicate::SignedInt {
+            column: self.0,
+            op: CompareOp::GtEq,
+            value,
+            high: None,
+        })
+    }
+
+    pub fn between_i64(self, low: i64, high: i64) -> Filter {
+        Filter::Pred(Predicate::SignedInt {
             column: self.0,
             op: CompareOp::Between,
             value: low,

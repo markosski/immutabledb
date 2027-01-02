@@ -645,6 +645,11 @@ pub fn load_csv_columnar_batch(
             ColumnType::U8 => ColumnBuffer::U8(Vec::new()),
             ColumnType::U16 => ColumnBuffer::U16(Vec::new()),
             ColumnType::U32 => ColumnBuffer::U32(Vec::new()),
+            ColumnType::U64 => ColumnBuffer::U64(Vec::new()),
+            ColumnType::I8 => ColumnBuffer::I8(Vec::new()),
+            ColumnType::I16 => ColumnBuffer::I16(Vec::new()),
+            ColumnType::I32 | ColumnType::Date => ColumnBuffer::I32(Vec::new()),
+            ColumnType::I64 | ColumnType::Timestamp => ColumnBuffer::I64(Vec::new()),
         })
         .collect();
 
@@ -722,6 +727,107 @@ pub fn load_csv_columnar_batch(
                     if schema_i == pk_idx {
                         min_pk = min_pk.min(x as u64);
                         max_pk = max_pk.max(x as u64);
+                    }
+                    v.push(x);
+                }
+                ColumnBuffer::U64(v) => {
+                    let x: u64 = field.parse().map_err(|_| {
+                        format!(
+                            "invalid u64 '{}' at row {}, col '{}'",
+                            field,
+                            num_rows + 1,
+                            schema.columns[schema_i].name
+                        )
+                    })?;
+                    if schema_i == pk_idx {
+                        min_pk = min_pk.min(x);
+                        max_pk = max_pk.max(x);
+                    }
+                    v.push(x);
+                }
+                ColumnBuffer::I8(v) => {
+                    let x: i8 = field.parse().map_err(|_| {
+                        format!(
+                            "invalid i8 '{}' at row {}, col '{}'",
+                            field,
+                            num_rows + 1,
+                            schema.columns[schema_i].name
+                        )
+                    })?;
+                    if schema_i == pk_idx {
+                        let k = (i64::from(x) as u64) ^ (1u64 << 63);
+                        min_pk = min_pk.min(k);
+                        max_pk = max_pk.max(k);
+                    }
+                    v.push(x);
+                }
+                ColumnBuffer::I16(v) => {
+                    let x: i16 = field.parse().map_err(|_| {
+                        format!(
+                            "invalid i16 '{}' at row {}, col '{}'",
+                            field,
+                            num_rows + 1,
+                            schema.columns[schema_i].name
+                        )
+                    })?;
+                    if schema_i == pk_idx {
+                        let k = (i64::from(x) as u64) ^ (1u64 << 63);
+                        min_pk = min_pk.min(k);
+                        max_pk = max_pk.max(k);
+                    }
+                    v.push(x);
+                }
+                ColumnBuffer::I32(v) => {
+                    let x: i32 = if schema.columns[schema_i].col_type == ColumnType::Date {
+                        crate::storage::parse_date_days(field).map_err(|e| {
+                            format!(
+                                "invalid date '{}' at row {}, col '{}': {e}",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })?
+                    } else {
+                        field.parse().map_err(|_| {
+                            format!(
+                                "invalid i32 '{}' at row {}, col '{}'",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })?
+                    };
+                    if schema_i == pk_idx {
+                        let k = (i64::from(x) as u64) ^ (1u64 << 63);
+                        min_pk = min_pk.min(k);
+                        max_pk = max_pk.max(k);
+                    }
+                    v.push(x);
+                }
+                ColumnBuffer::I64(v) => {
+                    let x: i64 = if schema.columns[schema_i].col_type == ColumnType::Timestamp {
+                        crate::storage::parse_timestamp_secs(field).map_err(|e| {
+                            format!(
+                                "invalid timestamp '{}' at row {}, col '{}': {e}",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })?
+                    } else {
+                        field.parse().map_err(|_| {
+                            format!(
+                                "invalid i64 '{}' at row {}, col '{}'",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })?
+                    };
+                    if schema_i == pk_idx {
+                        let k = (x as u64) ^ (1u64 << 63);
+                        min_pk = min_pk.min(k);
+                        max_pk = max_pk.max(k);
                     }
                     v.push(x);
                 }
@@ -1222,6 +1328,275 @@ mod tests {
             assert_eq!(q2.rows[0][0], AggValue::Int(55));
         }
 
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn clickbench_phase1_signed_64bit_temporal_in_offset_end_to_end() {
+        let csv_path = std::env::temp_dir().join("immutabledb_clickbench_phase1_test.csv");
+        {
+            let mut f = File::create(&csv_path).unwrap();
+            writeln!(
+                f,
+                "WatchID,AdvEngineID,ResolutionWidth,UserID,EventDate,EventTime,TraficSourceID"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "1000000000001,0,1920,100000000000000000,2013-07-01,2013-07-01 08:00:00,-1"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "1000000000002,2,1280,435090932899640449,2013-07-10,2013-07-10 12:30:00,6"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "1000000000003,2,1024,200000000000000000,2013-07-15,2013-07-15 18:45:00,-1"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "1000000000004,5,1600,300000000000000000,2013-07-20,2013-07-20 23:59:59,3"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "1000000000005,2,1440,500000000000000000,2013-07-25,2013-07-25 00:00:01,6"
+            )
+            .unwrap();
+        }
+
+        let data_dir = std::env::temp_dir().join(format!(
+            "immutabledb_cb_p1_db_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+
+        let cfg = EngineConfig {
+            target_segment_rows: 2,
+            enable_cuda: false,
+            ..Default::default()
+        };
+
+        {
+            let mut cat = Catalog::open(data_dir.clone(), cfg.clone()).unwrap();
+            cat.execute_sql(
+                "CREATE TABLE hits ( \
+                    WatchID BIGINT PRIMARY KEY, \
+                    AdvEngineID SMALLINT, \
+                    ResolutionWidth SMALLINT, \
+                    UserID BIGINT, \
+                    EventDate DATE, \
+                    EventTime TIMESTAMP, \
+                    TraficSourceID TINYINT \
+                )",
+                Strategy::BsiWithCache,
+            )
+            .unwrap();
+
+            let copy_sql = format!(
+                "COPY hits FROM '{}' (FORMAT CSV, HEADER true)",
+                csv_path.display()
+            );
+            cat.execute_sql(&copy_sql, Strategy::BsiWithCache).unwrap();
+            cat.execute_sql("OPTIMIZE hits", Strategy::BsiWithCache)
+                .unwrap();
+        }
+
+        // Reopen from disk to exercise Segment::save / Segment::load for all new column types!
+        let mut cat = Catalog::open(data_dir.clone(), cfg).unwrap();
+
+        for strat in Strategy::ALL {
+            // Q0
+            let CatalogResponse::Query(q0) = cat
+                .execute_sql("SELECT COUNT(*) FROM hits", strat)
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(q0.rows, vec![vec![AggValue::Int(5)]], "Q0 failed for {strat}");
+
+            // Q1
+            let CatalogResponse::Query(q1) = cat
+                .execute_sql("SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0", strat)
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(q1.rows, vec![vec![AggValue::Int(4)]], "Q1 failed for {strat}");
+
+            // Q2
+            let CatalogResponse::Query(q2) = cat
+                .execute_sql(
+                    "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(q2.rows[0][0], AggValue::Int(11), "Q2 sum for {strat}");
+            assert_eq!(q2.rows[0][1], AggValue::Int(5), "Q2 count for {strat}");
+            assert_eq!(
+                q2.rows[0][2],
+                AggValue::Float((1920 + 1280 + 1024 + 1600 + 1440) as f64 / 5.0),
+                "Q2 avg for {strat}"
+            );
+
+            // Q3: 64-bit UserID AVG
+            let CatalogResponse::Query(q3) = cat
+                .execute_sql("SELECT AVG(UserID) FROM hits", strat)
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            let expected_avg = (100_000_000_000_000_000i64
+                + 435_090_932_899_640_449i64
+                + 200_000_000_000_000_000i64
+                + 300_000_000_000_000_000i64
+                + 500_000_000_000_000_000i64) as f64
+                / 5.0;
+            assert_eq!(q3.rows[0][0], AggValue::Float(expected_avg), "Q3 for {strat}");
+
+            // Q6: MIN/MAX on DATE
+            let CatalogResponse::Query(q6) = cat
+                .execute_sql("SELECT MIN(EventDate), MAX(EventDate) FROM hits", strat)
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q6.rows[0][0],
+                AggValue::Int(i64::from(crate::storage::parse_date_days("2013-07-01").unwrap())),
+                "Q6 min for {strat}"
+            );
+            assert_eq!(
+                q6.rows[0][1],
+                AggValue::Int(i64::from(crate::storage::parse_date_days("2013-07-25").unwrap())),
+                "Q6 max for {strat}"
+            );
+
+            // Q7: GROUP BY with ORDER BY COUNT(*) DESC
+            let CatalogResponse::Query(q7) = cat
+                .execute_sql(
+                    "SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q7.rows,
+                vec![
+                    vec![AggValue::Int(2), AggValue::Int(3)],
+                    vec![AggValue::Int(5), AggValue::Int(1)],
+                ],
+                "Q7 for {strat}"
+            );
+
+            // Q19: 64-bit UserID point lookup
+            let CatalogResponse::Query(q19) = cat
+                .execute_sql(
+                    "SELECT UserID FROM hits WHERE UserID = 435090932899640449",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q19.rows,
+                vec![vec![AggValue::Int(435_090_932_899_640_449)]],
+                "Q19 for {strat}"
+            );
+
+            // Negative signed literal + IN / NOT IN (Q40 style)
+            let CatalogResponse::Query(q_in) = cat
+                .execute_sql(
+                    "SELECT COUNT(*) FROM hits WHERE TraficSourceID IN (-1, 6)",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(q_in.rows, vec![vec![AggValue::Int(4)]], "IN for {strat}");
+
+            let CatalogResponse::Query(q_not_in) = cat
+                .execute_sql(
+                    "SELECT COUNT(*) FROM hits WHERE TraficSourceID NOT IN (-1, 6)",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q_not_in.rows,
+                vec![vec![AggValue::Int(1)]],
+                "NOT IN for {strat}"
+            );
+
+            // DATE & TIMESTAMP literal predicates
+            let CatalogResponse::Query(q_date) = cat
+                .execute_sql(
+                    "SELECT COUNT(*) FROM hits WHERE EventDate BETWEEN '2013-07-01' AND '2013-07-15'",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(q_date.rows, vec![vec![AggValue::Int(3)]], "DATE BETWEEN for {strat}");
+
+            let CatalogResponse::Query(q_ts) = cat
+                .execute_sql(
+                    "SELECT COUNT(*) FROM hits WHERE EventTime >= '2013-07-15 18:45:00'",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(q_ts.rows, vec![vec![AggValue::Int(3)]], "TIMESTAMP >= for {strat}");
+
+            // OFFSET + LIMIT on row-level projection
+            let CatalogResponse::Query(q_off_row) = cat
+                .execute_sql(
+                    "SELECT ResolutionWidth FROM hits ORDER BY ResolutionWidth DESC LIMIT 2 OFFSET 1",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q_off_row.rows,
+                vec![vec![AggValue::Int(1600)], vec![AggValue::Int(1440)]],
+                "row OFFSET for {strat}"
+            );
+
+            // OFFSET + LIMIT on grouped query
+            let CatalogResponse::Query(q_off_grp) = cat
+                .execute_sql(
+                    "SELECT TraficSourceID, COUNT(*) FROM hits GROUP BY TraficSourceID ORDER BY TraficSourceID ASC LIMIT 1 OFFSET 1",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q_off_grp.rows,
+                vec![vec![AggValue::Int(3), AggValue::Int(1)]],
+                "group OFFSET for {strat}"
+            );
+        }
+
+        let _ = fs::remove_file(&csv_path);
         let _ = fs::remove_dir_all(&data_dir);
     }
 }
