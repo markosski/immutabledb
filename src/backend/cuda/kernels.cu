@@ -194,53 +194,6 @@ extern "C" __global__ void eval_u8_to_bitmap(
     }
 }
 
-#define DEFINE_EVAL_UNSIGNED_BITMAP(NAME, CTY) \
-extern "C" __global__ void NAME( \
-    const CTY* __restrict__ col, \
-    int op, \
-    uint64_t target, \
-    uint64_t high, \
-    uint32_t* __restrict__ out_u32, \
-    size_t num_rows \
-) { \
-    size_t row = (size_t)blockIdx.x * blockDim.x + threadIdx.x; \
-    size_t warp_id = row >> 5; \
-    size_t num_warps = (num_rows + 31) >> 5; \
-    if (warp_id >= num_warps) return; \
-    bool match = (row < num_rows) && eval_int_op((uint64_t)col[row], op, target, high); \
-    uint32_t mask = __ballot_sync(0xFFFFFFFFu, match); \
-    if ((threadIdx.x & 31) == 0) { \
-        out_u32[warp_id] = mask; \
-    } \
-}
-
-#define DEFINE_EVAL_SIGNED_BITMAP(NAME, CTY) \
-extern "C" __global__ void NAME( \
-    const CTY* __restrict__ col, \
-    int op, \
-    int64_t target, \
-    int64_t high, \
-    uint32_t* __restrict__ out_u32, \
-    size_t num_rows \
-) { \
-    size_t row = (size_t)blockIdx.x * blockDim.x + threadIdx.x; \
-    size_t warp_id = row >> 5; \
-    size_t num_warps = (num_rows + 31) >> 5; \
-    if (warp_id >= num_warps) return; \
-    bool match = (row < num_rows) && eval_sint_op((int64_t)col[row], op, target, high); \
-    uint32_t mask = __ballot_sync(0xFFFFFFFFu, match); \
-    if ((threadIdx.x & 31) == 0) { \
-        out_u32[warp_id] = mask; \
-    } \
-}
-
-DEFINE_EVAL_UNSIGNED_BITMAP(eval_u16_to_bitmap, uint16_t)
-DEFINE_EVAL_UNSIGNED_BITMAP(eval_u64_to_bitmap, uint64_t)
-DEFINE_EVAL_SIGNED_BITMAP(eval_i8_to_bitmap, int8_t)
-DEFINE_EVAL_SIGNED_BITMAP(eval_i16_to_bitmap, int16_t)
-DEFINE_EVAL_SIGNED_BITMAP(eval_i32_to_bitmap, int32_t)
-DEFINE_EVAL_SIGNED_BITMAP(eval_i64_to_bitmap, int64_t)
-
 extern "C" __global__ void eval_u32_to_bitmap(
     const uint32_t* __restrict__ col,
     int op,
