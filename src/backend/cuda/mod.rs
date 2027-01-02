@@ -714,10 +714,15 @@ impl CudaBackend {
         col_name: &str,
         mask: &CudaSlice<u64>,
     ) -> Result<(u64, usize), String> {
-        let bsi = match res.columns.get(col_name) {
+        let (bsi, signed_bits) = match res.columns.get(col_name) {
             Some(CudaColumn::U8 { bsi: Some(b), .. })
             | Some(CudaColumn::U16 { bsi: Some(b), .. })
-            | Some(CudaColumn::U32 { bsi: Some(b), .. }) => b,
+            | Some(CudaColumn::U32 { bsi: Some(b), .. })
+            | Some(CudaColumn::U64 { bsi: Some(b), .. }) => (b, None),
+            Some(CudaColumn::I8 { bsi: Some(b), .. }) => (b, Some(8u32)),
+            Some(CudaColumn::I16 { bsi: Some(b), .. }) => (b, Some(16u32)),
+            Some(CudaColumn::I32 { bsi: Some(b), .. }) => (b, Some(32u32)),
+            Some(CudaColumn::I64 { bsi: Some(b), .. }) => (b, Some(64u32)),
             _ => return Err(format!("missing BSI for sum column on GPU: {col_name}")),
         };
         let mut out = self
@@ -735,10 +740,15 @@ impl CudaBackend {
             .arg(&num_words);
         unsafe { bld.launch(Self::grid_for_words(num_words)) }
             .map_err(|e| format!("bsi_sum_masked failed: {e}"))?;
-        Ok((
-            self.read_u64_scalar(&out)?,
-            res.num_words * 8 + bsi.byte_len,
-        ))
+        let raw_sum = self.read_u64_scalar(&out)?;
+        let sum = match signed_bits {
+            Some(bits) => {
+                let cnt = self.gpu_popcount(mask, num_words)?;
+                crate::bsi::BitSlicedIndex::decode_signed_sum(raw_sum, cnt, bits) as u64
+            }
+            None => raw_sum,
+        };
+        Ok((sum, res.num_words * 8 + bsi.byte_len))
     }
 
     /// Specialized single-kernel fused path for `u8_pred AND bool1 AND bool2` (COUNT or SUM u32),
@@ -765,6 +775,7 @@ impl CudaBackend {
                         u8_pred = Some(p);
                     }
                 }
+                Predicate::SignedInt { .. } => {}
             }
         }
         let (Some(u8_p), 2) = (u8_pred, bool_preds.len()) else {
@@ -2734,10 +2745,15 @@ impl CudaBackend {
         if self.gpu_popcount(mask, res.num_words)? == 0 {
             return Ok((None, res.num_words * 8));
         }
-        let bsi = match res.columns.get(col_name) {
+        let (bsi, signed_bits) = match res.columns.get(col_name) {
             Some(CudaColumn::U8 { bsi: Some(b), .. })
             | Some(CudaColumn::U16 { bsi: Some(b), .. })
-            | Some(CudaColumn::U32 { bsi: Some(b), .. }) => b,
+            | Some(CudaColumn::U32 { bsi: Some(b), .. })
+            | Some(CudaColumn::U64 { bsi: Some(b), .. }) => (b, None),
+            Some(CudaColumn::I8 { bsi: Some(b), .. }) => (b, Some(8u32)),
+            Some(CudaColumn::I16 { bsi: Some(b), .. }) => (b, Some(16u32)),
+            Some(CudaColumn::I32 { bsi: Some(b), .. }) => (b, Some(32u32)),
+            Some(CudaColumn::I64 { bsi: Some(b), .. }) => (b, Some(64u32)),
             _ => return Err(format!("missing BSI on GPU for MIN/MAX column '{col_name}'")),
         };
 
@@ -2788,7 +2804,11 @@ impl CudaBackend {
             }
         }
 
-        Ok((Some(result), res.num_words * 8 + bsi.byte_len))
+        let decoded = match signed_bits {
+            Some(bits) => crate::bsi::BitSlicedIndex::decode_signed(result, bits) as u64,
+            None => result,
+        };
+        Ok((Some(decoded), res.num_words * 8 + bsi.byte_len))
     }
 
     fn launch_jit_masked_agg_into(
