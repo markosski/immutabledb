@@ -1,12 +1,309 @@
 use crate::bitmap::{AlignedVec, Bitmap};
 use crate::bsi::BitSlicedIndex;
+use crate::query::CompareOp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"IMDBSEG1";
+
+/// Result of translating a string predicate into a per-segment dictionary code predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictCodeRange {
+    /// Every row in this segment matches.
+    All,
+    /// No row in this segment matches.
+    None,
+    /// Evaluate integer comparison on the segment's dictionary codes.
+    Pred {
+        op: CompareOp,
+        value: u64,
+        high: Option<u64>,
+    },
+}
+
+/// Lexicographically sorted per-segment dictionary for `VARCHAR` columns.
+/// Code `i` maps to `values[i]`; lexicographic order on strings equals integer
+/// order on codes, enabling `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, prefix
+/// `LIKE`, `GROUP BY`, `MIN`, `MAX`, and `ORDER BY` directly on integer codes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StringDict {
+    pub values: Vec<String>,
+}
+
+impl StringDict {
+    pub fn new(values: Vec<String>) -> Self {
+        Self { values }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, code: u32) -> Option<&str> {
+        self.values.get(code as usize).map(String::as_str)
+    }
+
+    #[inline]
+    pub fn min_str(&self) -> Option<&str> {
+        self.values.first().map(String::as_str)
+    }
+
+    #[inline]
+    pub fn max_str(&self) -> Option<&str> {
+        self.values.last().map(String::as_str)
+    }
+
+    #[inline]
+    pub fn lookup(&self, s: &str) -> Option<u32> {
+        self.values
+            .binary_search_by(|v| v.as_str().cmp(s))
+            .ok()
+            .map(|i| i as u32)
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.values.iter().map(|s| s.len() + std::mem::size_of::<String>()).sum()
+    }
+
+    /// Translate a string comparison predicate into a dictionary-code predicate for this segment.
+    pub fn resolve_op(&self, op: CompareOp, value: &str, high: Option<&str>) -> DictCodeRange {
+        if self.values.is_empty() {
+            return DictCodeRange::None;
+        }
+        let n = self.values.len();
+        match op {
+            CompareOp::Eq => match self.lookup(value) {
+                Some(code) => DictCodeRange::Pred {
+                    op: CompareOp::Eq,
+                    value: u64::from(code),
+                    high: None,
+                },
+                None => DictCodeRange::None,
+            },
+            CompareOp::Ne => match self.lookup(value) {
+                Some(code) => DictCodeRange::Pred {
+                    op: CompareOp::Ne,
+                    value: u64::from(code),
+                    high: None,
+                },
+                None => DictCodeRange::All,
+            },
+            CompareOp::Lt => {
+                // First index with values[i] >= value
+                let idx = self.values.partition_point(|v| v.as_str() < value);
+                if idx == 0 {
+                    DictCodeRange::None
+                } else if idx >= n {
+                    DictCodeRange::All
+                } else {
+                    DictCodeRange::Pred {
+                        op: CompareOp::Lt,
+                        value: idx as u64,
+                        high: None,
+                    }
+                }
+            }
+            CompareOp::LtEq => {
+                // First index with values[i] > value
+                let idx = self.values.partition_point(|v| v.as_str() <= value);
+                if idx == 0 {
+                    DictCodeRange::None
+                } else if idx >= n {
+                    DictCodeRange::All
+                } else {
+                    DictCodeRange::Pred {
+                        op: CompareOp::Lt,
+                        value: idx as u64,
+                        high: None,
+                    }
+                }
+            }
+            CompareOp::Gt => {
+                let idx = self.values.partition_point(|v| v.as_str() <= value);
+                if idx == 0 {
+                    DictCodeRange::All
+                } else if idx >= n {
+                    DictCodeRange::None
+                } else {
+                    DictCodeRange::Pred {
+                        op: CompareOp::GtEq,
+                        value: idx as u64,
+                        high: None,
+                    }
+                }
+            }
+            CompareOp::GtEq => {
+                let idx = self.values.partition_point(|v| v.as_str() < value);
+                if idx == 0 {
+                    DictCodeRange::All
+                } else if idx >= n {
+                    DictCodeRange::None
+                } else {
+                    DictCodeRange::Pred {
+                        op: CompareOp::GtEq,
+                        value: idx as u64,
+                        high: None,
+                    }
+                }
+            }
+            CompareOp::Between => {
+                let hi_str = high.unwrap_or(value);
+                if value > hi_str {
+                    return DictCodeRange::None;
+                }
+                let lo = self.values.partition_point(|v| v.as_str() < value);
+                let hi_excl = self.values.partition_point(|v| v.as_str() <= hi_str);
+                if lo >= hi_excl {
+                    DictCodeRange::None
+                } else if lo == 0 && hi_excl == n {
+                    DictCodeRange::All
+                } else if lo + 1 == hi_excl {
+                    DictCodeRange::Pred {
+                        op: CompareOp::Eq,
+                        value: lo as u64,
+                        high: None,
+                    }
+                } else {
+                    DictCodeRange::Pred {
+                        op: CompareOp::Between,
+                        value: lo as u64,
+                        high: Some((hi_excl - 1) as u64),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Translate a prefix `LIKE 'prefix%'` (or `NOT LIKE 'prefix%'`) into a dictionary-code range.
+    pub fn resolve_prefix(&self, prefix: &str, negated: bool) -> DictCodeRange {
+        if self.values.is_empty() {
+            return DictCodeRange::None;
+        }
+        if prefix.is_empty() {
+            return if negated {
+                DictCodeRange::None
+            } else {
+                DictCodeRange::All
+            };
+        }
+        let n = self.values.len();
+        let lo = self.values.partition_point(|v| v.as_str() < prefix);
+        let mut hi_excl = lo;
+        while hi_excl < n && self.values[hi_excl].starts_with(prefix) {
+            hi_excl += 1;
+        }
+        if !negated {
+            if lo >= hi_excl {
+                DictCodeRange::None
+            } else if lo == 0 && hi_excl == n {
+                DictCodeRange::All
+            } else if lo + 1 == hi_excl {
+                DictCodeRange::Pred {
+                    op: CompareOp::Eq,
+                    value: lo as u64,
+                    high: None,
+                }
+            } else {
+                DictCodeRange::Pred {
+                    op: CompareOp::Between,
+                    value: lo as u64,
+                    high: Some((hi_excl - 1) as u64),
+                }
+            }
+        } else {
+            // Negated prefix: outside [lo, hi_excl)
+            if lo >= hi_excl {
+                DictCodeRange::All
+            } else if lo == 0 && hi_excl == n {
+                DictCodeRange::None
+            } else if lo == 0 {
+                DictCodeRange::Pred {
+                    op: CompareOp::GtEq,
+                    value: hi_excl as u64,
+                    high: None,
+                }
+            } else if hi_excl == n {
+                DictCodeRange::Pred {
+                    op: CompareOp::Lt,
+                    value: lo as u64,
+                    high: None,
+                }
+            } else if lo + 1 == hi_excl {
+                DictCodeRange::Pred {
+                    op: CompareOp::Ne,
+                    value: lo as u64,
+                    high: None,
+                }
+            } else {
+                // Caller handles NOT(Between(lo, hi_excl - 1)) when negated is true and
+                // range is strictly interior. We represent this cleanly by returning
+                // Between(lo, hi_excl - 1) from a non-negated helper if needed, or
+                // callers check `resolve_prefix(prefix, false)` and negate the bitmap.
+                // To keep `DictCodeRange` self-contained, we only return positive/simple ops
+                // here — callers should use `resolve_prefix(prefix, false)` + bitmap NOT
+                // when `negated` is true and the match is an interior range.
+                DictCodeRange::Pred {
+                    op: CompareOp::Between,
+                    value: lo as u64,
+                    high: Some((hi_excl - 1) as u64),
+                }
+            }
+        }
+    }
+}
+
+/// Dense integer dictionary code array sized by segment cardinality.
+#[derive(Debug)]
+pub enum DictCodes {
+    U8(AlignedVec<u8>),
+    U16(AlignedVec<u16>),
+    U32(AlignedVec<u32>),
+}
+
+impl DictCodes {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            DictCodes::U8(v) => v.len(),
+            DictCodes::U16(v) => v.len(),
+            DictCodes::U32(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            DictCodes::U8(v) => v.byte_len(),
+            DictCodes::U16(v) => v.byte_len(),
+            DictCodes::U32(v) => v.byte_len(),
+        }
+    }
+
+    #[inline]
+    pub fn get_code(&self, row: usize) -> u32 {
+        match self {
+            DictCodes::U8(v) => u32::from(v.as_slice()[row]),
+            DictCodes::U16(v) => u32::from(v.as_slice()[row]),
+            DictCodes::U32(v) => v.as_slice()[row],
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum ColumnData {
@@ -46,6 +343,11 @@ pub enum ColumnData {
         raw: AlignedVec<i64>,
         bsi: Option<BitSlicedIndex>,
     },
+    DictString {
+        dict: Arc<StringDict>,
+        codes: DictCodes,
+        bsi: Option<BitSlicedIndex>,
+    },
 }
 
 impl ColumnData {
@@ -61,6 +363,7 @@ impl ColumnData {
             ColumnData::I16 { raw, .. } => raw.byte_len(),
             ColumnData::I32 { raw, .. } => raw.byte_len(),
             ColumnData::I64 { raw, .. } => raw.byte_len(),
+            ColumnData::DictString { codes, .. } => codes.byte_len(),
         }
     }
 
@@ -74,8 +377,13 @@ impl ColumnData {
             | ColumnData::I8 { bsi, .. }
             | ColumnData::I16 { bsi, .. }
             | ColumnData::I32 { bsi, .. }
-            | ColumnData::I64 { bsi, .. } => bsi.as_ref().map(|b| b.byte_len()).unwrap_or(0),
+            | ColumnData::I64 { bsi, .. }
+            | ColumnData::DictString { bsi, .. } => bsi.as_ref().map(|b| b.byte_len()).unwrap_or(0),
         }
+    }
+
+    pub fn total_byte_len(&self) -> usize {
+        self.raw_byte_len() + self.bsi_byte_len() + self.eq_bitmaps_byte_len()
     }
 
     pub fn eq_bitmaps_byte_len(&self) -> usize {
@@ -202,6 +510,16 @@ impl Segment {
                     bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
                     eq_count: 0,
                 },
+                ColumnData::DictString { codes, bsi, .. } => ColumnMeta {
+                    name: name.clone(),
+                    kind: match codes {
+                        DictCodes::U8(_) => ColumnKind::DictU8,
+                        DictCodes::U16(_) => ColumnKind::DictU16,
+                        DictCodes::U32(_) => ColumnKind::DictU32,
+                    },
+                    bsi_width: bsi.as_ref().map(|b| b.bit_width()).unwrap_or(0),
+                    eq_count: 0,
+                },
             };
             col_metas.push(meta);
         }
@@ -290,6 +608,24 @@ impl Segment {
                 }
                 ColumnData::I64 { raw, bsi } => {
                     w.write_all(raw.as_bytes())?;
+                    if let Some(b) = bsi {
+                        for s in b.slices() {
+                            write_u64_slice(&mut w, s.words())?;
+                        }
+                    }
+                }
+                ColumnData::DictString { dict, codes, bsi } => {
+                    w.write_all(&(dict.values.len() as u32).to_le_bytes())?;
+                    for s in &dict.values {
+                        let bytes = s.as_bytes();
+                        w.write_all(&(bytes.len() as u32).to_le_bytes())?;
+                        w.write_all(bytes)?;
+                    }
+                    match codes {
+                        DictCodes::U8(raw) => w.write_all(raw.as_bytes())?,
+                        DictCodes::U16(raw) => w.write_all(raw.as_bytes())?,
+                        DictCodes::U32(raw) => w.write_all(raw.as_bytes())?,
+                    }
                     if let Some(b) = bsi {
                         for s in b.slices() {
                             write_u64_slice(&mut w, s.words())?;
@@ -408,6 +744,25 @@ impl Segment {
                     let bsi = read_bsi_opt(&mut r, num_rows, num_words, cm.bsi_width)?;
                     ColumnData::I64 { raw, bsi }
                 }
+                ColumnKind::DictU8 | ColumnKind::DictU16 | ColumnKind::DictU32 => {
+                    let dict = Arc::new(read_string_dict(&mut r)?);
+                    let codes = match cm.kind {
+                        ColumnKind::DictU8 => {
+                            let mut raw = AlignedVec::<u8>::new_zeroed(num_rows);
+                            r.read_exact(raw.as_mut_slice())?;
+                            DictCodes::U8(raw)
+                        }
+                        ColumnKind::DictU16 => {
+                            DictCodes::U16(read_aligned::<u16, _>(&mut r, num_rows)?)
+                        }
+                        ColumnKind::DictU32 => {
+                            DictCodes::U32(read_aligned::<u32, _>(&mut r, num_rows)?)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let bsi = read_bsi_opt(&mut r, num_rows, num_words, cm.bsi_width)?;
+                    ColumnData::DictString { dict, codes, bsi }
+                }
             };
             seg.add_column(cm.name, col);
         }
@@ -427,6 +782,9 @@ enum ColumnKind {
     I16,
     I32,
     I64,
+    DictU8,
+    DictU16,
+    DictU32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -487,6 +845,24 @@ fn read_bsi_opt<R: Read>(
         slices.push(Bitmap::from_words(num_rows, words));
     }
     Ok(Some(BitSlicedIndex::from_parts(num_rows, slices)))
+}
+
+fn read_string_dict<R: Read>(r: &mut R) -> io::Result<StringDict> {
+    let mut cnt_buf = [0u8; 4];
+    r.read_exact(&mut cnt_buf)?;
+    let count = u32::from_le_bytes(cnt_buf) as usize;
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut len_buf = [0u8; 4];
+        r.read_exact(&mut len_buf)?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        let mut bytes = vec![0u8; len];
+        r.read_exact(&mut bytes)?;
+        let s = String::from_utf8(bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        values.push(s);
+    }
+    Ok(StringDict::new(values))
 }
 
 fn read_aligned<T: Copy + Default, R: Read>(r: &mut R, len: usize) -> io::Result<AlignedVec<T>> {

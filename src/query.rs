@@ -29,14 +29,27 @@ pub enum Predicate {
         value: i64,
         high: Option<i64>,
     },
+    String {
+        column: String,
+        op: CompareOp,
+        value: String,
+        high: Option<String>,
+    },
+    StringPrefix {
+        column: String,
+        prefix: String,
+        negated: bool,
+    },
 }
 
 impl Predicate {
     pub fn column(&self) -> &str {
         match self {
-            Predicate::Bool { column, .. } => column,
-            Predicate::Int { column, .. } => column,
-            Predicate::SignedInt { column, .. } => column,
+            Predicate::Bool { column, .. }
+            | Predicate::Int { column, .. }
+            | Predicate::SignedInt { column, .. }
+            | Predicate::String { column, .. }
+            | Predicate::StringPrefix { column, .. } => column,
         }
     }
 

@@ -1,5 +1,6 @@
-use crate::expr::{AggKind, ExprShape, NormalizedExpr, TemporalUnit};
-use crate::storage::ColumnType;
+use crate::expr::{AggKind, ExprShape, NormalizedCaseCond, NormalizedExpr, TemporalUnit};
+use crate::query::CompareOp;
+use crate::storage::{ColumnType, char_storage_width};
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule};
 use cudarc::nvrtc::compile_ptx;
 use std::collections::HashMap;
@@ -230,6 +231,59 @@ fn col_ptr_type(ct: ColumnType) -> &'static str {
         ColumnType::I16 => "const int16_t*",
         ColumnType::I32 | ColumnType::Date => "const int32_t*",
         ColumnType::I64 | ColumnType::Timestamp => "const int64_t*",
+        ColumnType::Char(len) => match char_storage_width(len) {
+            1 => "const uint8_t*",
+            2 => "const uint16_t*",
+            4 => "const uint32_t*",
+            _ => "const uint64_t*",
+        },
+        ColumnType::Varchar(_) => "const uint32_t*",
+    }
+}
+
+fn emit_case_cond_cuda(cond: &NormalizedCaseCond, col_types: &[ColumnType]) -> String {
+    match cond {
+        NormalizedCaseCond::Cmp {
+            left,
+            op,
+            right,
+            high,
+        } => {
+            let l = emit_expr_cuda(left, col_types);
+            let r = emit_expr_cuda(right, col_types);
+            match op {
+                CompareOp::Eq => format!("(({l}) == ({r}))"),
+                CompareOp::Ne => format!("(({l}) != ({r}))"),
+                CompareOp::Lt => format!("(({l}) < ({r}))"),
+                CompareOp::LtEq => format!("(({l}) <= ({r}))"),
+                CompareOp::Gt => format!("(({l}) > ({r}))"),
+                CompareOp::GtEq => format!("(({l}) >= ({r}))"),
+                CompareOp::Between => {
+                    let hi = high
+                        .as_ref()
+                        .map(|h| emit_expr_cuda(h, col_types))
+                        .unwrap_or_else(|| r.clone());
+                    format!("((({l}) >= ({r})) && (({l}) <= ({hi})))")
+                }
+            }
+        }
+        NormalizedCaseCond::And(cs) => {
+            let parts: Vec<String> = cs
+                .iter()
+                .map(|c| emit_case_cond_cuda(c, col_types))
+                .collect();
+            format!("({})", parts.join(" && "))
+        }
+        NormalizedCaseCond::Or(cs) => {
+            let parts: Vec<String> = cs
+                .iter()
+                .map(|c| emit_case_cond_cuda(c, col_types))
+                .collect();
+            format!("({})", parts.join(" || "))
+        }
+        NormalizedCaseCond::Not(inner) => {
+            format!("(!({}))", emit_case_cond_cuda(inner, col_types))
+        }
     }
 }
 
@@ -246,7 +300,9 @@ fn emit_expr_cuda(expr: &NormalizedExpr, col_types: &[ColumnType]) -> String {
             | ColumnType::I32
             | ColumnType::I64
             | ColumnType::Date
-            | ColumnType::Timestamp => format!("((int64_t)c{idx}[r])"),
+            | ColumnType::Timestamp
+            | ColumnType::Char(_)
+            | ColumnType::Varchar(_) => format!("((int64_t)c{idx}[r])"),
         },
         NormalizedExpr::Const(idx) => format!("k{idx}"),
         NormalizedExpr::Binary { left, op, right } => {
@@ -266,6 +322,15 @@ fn emit_expr_cuda(expr: &NormalizedExpr, col_types: &[ColumnType]) -> String {
                 TemporalUnit::Days => format!("extract_civil_part(({inner}), {code})"),
                 TemporalUnit::Seconds => format!("extract_ts_part(({inner}), {code})"),
             }
+        }
+        NormalizedExpr::Case { whens, else_expr } => {
+            let mut acc = emit_expr_cuda(else_expr, col_types);
+            for (cond, then_expr) in whens.iter().rev() {
+                let c = emit_case_cond_cuda(cond, col_types);
+                let t = emit_expr_cuda(then_expr, col_types);
+                acc = format!("(({c}) ? ({t}) : ({acc}))");
+            }
+            acc
         }
     }
 }
@@ -1037,5 +1102,27 @@ mod tests {
         let h2_src = generate_hash_grouped_agg_kernel(&hash2);
         assert!(h2_src.contains("__threadfence()"));
         assert!(h2_src.contains("overflow_flag"));
+
+        // Verify CASE WHEN codegen emits nested ternary expressions.
+        let case_shape = ExprShape {
+            col_types: vec![ColumnType::I32, ColumnType::Char(1)],
+            num_consts: 3,
+            agg_kind: AggKind::Sum,
+            body: NormalizedExpr::Case {
+                whens: vec![(
+                    NormalizedCaseCond::Cmp {
+                        left: Box::new(NormalizedExpr::Col(1)),
+                        op: CompareOp::Eq,
+                        right: Box::new(NormalizedExpr::Const(0)),
+                        high: None,
+                    },
+                    NormalizedExpr::Col(0),
+                )],
+                else_expr: Box::new(NormalizedExpr::Const(1)),
+            },
+        };
+        let case_src = generate_masked_agg_kernel(&case_shape, 0);
+        assert!(case_src.contains("const uint8_t* c1"));
+        assert!(case_src.contains("(((((int64_t)c1[r]) == (k0))) ? (((int64_t)c0[r])) : (k1))"));
     }
 }

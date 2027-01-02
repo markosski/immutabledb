@@ -8,6 +8,7 @@ pub enum ColumnZoneMap {
     Bool { has_true: bool, has_false: bool },
     Int { min: u64, max: u64 },
     SignedInt { min: i64, max: i64 },
+    DictString { min: String, max: String },
 }
 
 /// Lightweight per-segment min/max metadata kept resident in Host RAM
@@ -160,6 +161,10 @@ impl SegmentZoneMap {
                     }
                     ColumnZoneMap::SignedInt { min, max }
                 }
+                ColumnData::DictString { dict, .. } => ColumnZoneMap::DictString {
+                    min: dict.min_str().unwrap_or("").to_string(),
+                    max: dict.max_str().unwrap_or("").to_string(),
+                },
             };
             columns.insert(name.clone(), zm);
         }
@@ -322,6 +327,50 @@ impl SegmentZoneMap {
                 }
                 _ => true,
             },
+            Predicate::String {
+                column,
+                op,
+                value,
+                high,
+            } => match self.columns.get(column) {
+                Some(ColumnZoneMap::DictString { min, max }) => match op {
+                    CompareOp::Eq => value.as_str() >= min.as_str() && value.as_str() <= max.as_str(),
+                    CompareOp::Ne => !(min.as_str() == value.as_str() && max.as_str() == value.as_str()),
+                    CompareOp::Lt => min.as_str() < value.as_str(),
+                    CompareOp::LtEq => min.as_str() <= value.as_str(),
+                    CompareOp::Gt => max.as_str() > value.as_str(),
+                    CompareOp::GtEq => max.as_str() >= value.as_str(),
+                    CompareOp::Between => {
+                        let hi = high.as_deref().unwrap_or(value.as_str());
+                        if value.as_str() > hi {
+                            false
+                        } else {
+                            max.as_str() >= value.as_str() && min.as_str() <= hi
+                        }
+                    }
+                },
+                _ => true,
+            },
+            Predicate::StringPrefix {
+                column,
+                prefix,
+                negated,
+            } => match self.columns.get(column) {
+                Some(ColumnZoneMap::DictString { min, max }) => {
+                    let may_pos = if prefix.is_empty() {
+                        true
+                    } else {
+                        let max_ok = max.as_str() >= prefix.as_str();
+                        let min_ok = min.starts_with(prefix.as_str())
+                            || min.as_str() < prefix.as_str();
+                        max_ok && min_ok
+                    };
+                    let must_pos = prefix.is_empty()
+                        || (min.starts_with(prefix.as_str()) && max.starts_with(prefix.as_str()));
+                    if *negated { !must_pos } else { may_pos }
+                }
+                _ => true,
+            },
         }
     }
 
@@ -381,6 +430,46 @@ impl SegmentZoneMap {
                         *min >= *value && *max <= hi
                     }
                 },
+                _ => false,
+            },
+            Predicate::String {
+                column,
+                op,
+                value,
+                high,
+            } => match self.columns.get(column) {
+                Some(ColumnZoneMap::DictString { min, max }) => match op {
+                    CompareOp::Eq => min.as_str() == value.as_str() && max.as_str() == value.as_str(),
+                    CompareOp::Ne => value.as_str() < min.as_str() || value.as_str() > max.as_str(),
+                    CompareOp::Lt => max.as_str() < value.as_str(),
+                    CompareOp::LtEq => max.as_str() <= value.as_str(),
+                    CompareOp::Gt => min.as_str() > value.as_str(),
+                    CompareOp::GtEq => min.as_str() >= value.as_str(),
+                    CompareOp::Between => {
+                        let hi = high.as_deref().unwrap_or(value.as_str());
+                        min.as_str() >= value.as_str() && max.as_str() <= hi
+                    }
+                },
+                _ => false,
+            },
+            Predicate::StringPrefix {
+                column,
+                prefix,
+                negated,
+            } => match self.columns.get(column) {
+                Some(ColumnZoneMap::DictString { min, max }) => {
+                    let may_pos = if prefix.is_empty() {
+                        true
+                    } else {
+                        let max_ok = max.as_str() >= prefix.as_str();
+                        let min_ok = min.starts_with(prefix.as_str())
+                            || min.as_str() < prefix.as_str();
+                        max_ok && min_ok
+                    };
+                    let must_pos = prefix.is_empty()
+                        || (min.starts_with(prefix.as_str()) && max.starts_with(prefix.as_str()));
+                    if *negated { !may_pos } else { must_pos }
+                }
                 _ => false,
             },
         }

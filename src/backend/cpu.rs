@@ -7,7 +7,7 @@ use crate::expr::{
     PartialAggState, EXPR_BATCH,
 };
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
-use crate::segment::{ColumnData, Segment};
+use crate::segment::{ColumnData, DictCodeRange, DictCodes, Segment};
 use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
 use crate::zonemap::SegmentZoneMap;
 use rayon::prelude::*;
@@ -1014,6 +1014,9 @@ fn masked_sum_range_resolved(
             }
         }
         ColumnData::Bool { .. } => return Err(format!("cannot SUM bool column: {col_name}")),
+        ColumnData::DictString { .. } => {
+            return Err(format!("cannot SUM string column: {col_name}"));
+        }
     }
     Ok(total)
 }
@@ -2056,6 +2059,8 @@ impl ExecutionBackend for CpuBackend {
 
 /// Pre-resolved raw predicate referencing column slice directly (avoids per-word HashMap lookup).
 enum BoundRawPred<'a> {
+    Const { value: bool, num_rows: usize },
+    Not { inner: Box<BoundRawPred<'a>>, num_rows: usize },
     Bool { words: &'a [u64], value: bool, num_rows: usize },
     U8 { raw: &'a [u8], op: CompareOp, value: u64, high: Option<u64> },
     U16 { raw: &'a [u16], op: CompareOp, value: u64, high: Option<u64> },
@@ -2065,6 +2070,54 @@ enum BoundRawPred<'a> {
     I16 { raw: &'a [i16], op: CompareOp, value: i64, high: Option<i64> },
     I32 { raw: &'a [i32], op: CompareOp, value: i64, high: Option<i64> },
     I64 { raw: &'a [i64], op: CompareOp, value: i64, high: Option<i64> },
+}
+
+fn bind_dict_codes_range<'a>(
+    codes: &'a DictCodes,
+    range: DictCodeRange,
+    negate_between: bool,
+    num_rows: usize,
+) -> BoundRawPred<'a> {
+    match range {
+        DictCodeRange::All => BoundRawPred::Const {
+            value: true,
+            num_rows,
+        },
+        DictCodeRange::None => BoundRawPred::Const {
+            value: false,
+            num_rows,
+        },
+        DictCodeRange::Pred { op, value, high } => {
+            let inner = match codes {
+                DictCodes::U8(raw) => BoundRawPred::U8 {
+                    raw: raw.as_slice(),
+                    op,
+                    value,
+                    high,
+                },
+                DictCodes::U16(raw) => BoundRawPred::U16 {
+                    raw: raw.as_slice(),
+                    op,
+                    value,
+                    high,
+                },
+                DictCodes::U32(raw) => BoundRawPred::U32 {
+                    raw: raw.as_slice(),
+                    op,
+                    value,
+                    high,
+                },
+            };
+            if negate_between && op == CompareOp::Between {
+                BoundRawPred::Not {
+                    inner: Box::new(inner),
+                    num_rows,
+                }
+            } else {
+                inner
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2194,6 +2247,29 @@ impl<'a> BoundRawPred<'a> {
                 },
                 _ => panic!("missing signed int column: {column}"),
             },
+            Predicate::String {
+                column,
+                op,
+                value,
+                high,
+            } => match seg.column(column) {
+                Some(ColumnData::DictString { dict, codes, .. }) => {
+                    let range = dict.resolve_op(*op, value, high.as_deref());
+                    bind_dict_codes_range(codes, range, false, seg.num_rows)
+                }
+                _ => panic!("missing dictionary string column: {column}"),
+            },
+            Predicate::StringPrefix {
+                column,
+                prefix,
+                negated,
+            } => match seg.column(column) {
+                Some(ColumnData::DictString { dict, codes, .. }) => {
+                    let range = dict.resolve_prefix(prefix, *negated);
+                    bind_dict_codes_range(codes, range, *negated, seg.num_rows)
+                }
+                _ => panic!("missing dictionary string column: {column}"),
+            },
         }
     }
 
@@ -2201,6 +2277,22 @@ impl<'a> BoundRawPred<'a> {
     fn eval_word(&self, w: usize) -> u64 {
         let row_start = w * 64;
         match self {
+            BoundRawPred::Const { value, num_rows } => {
+                if !*value {
+                    0
+                } else if row_start + 64 <= *num_rows {
+                    u64::MAX
+                } else {
+                    Bitmap::tail_mask(*num_rows)
+                }
+            }
+            BoundRawPred::Not { inner, num_rows } => {
+                let mut inv = !inner.eval_word(w);
+                if row_start + 64 > *num_rows {
+                    inv &= Bitmap::tail_mask(*num_rows);
+                }
+                inv
+            }
             BoundRawPred::Bool {
                 words,
                 value,
@@ -2479,6 +2571,9 @@ fn execute_raw_fused(seg: &Segment, query: &Query) -> Result<ExecutionResult, St
                 ColumnData::Bool { .. } => {
                     return Err(format!("cannot SUM bool column: {col_name}"))
                 }
+                ColumnData::DictString { .. } => {
+                    return Err(format!("cannot SUM string column: {col_name}"))
+                }
             }
         }
     };
@@ -2601,6 +2696,9 @@ fn masked_sum_raw_with_mode(
             }
         }
         ColumnData::Bool { .. } => return Err(format!("cannot SUM bool column: {col_name}")),
+        ColumnData::DictString { .. } => {
+            return Err(format!("cannot SUM string column: {col_name}"));
+        }
     };
 
     Ok((sum, bytes))
@@ -2832,6 +2930,9 @@ impl CpuBackend {
                     }
                     ColumnData::Bool { .. } => {
                         return Err(format!("cannot SUM bool column: {col_name}"))
+                    }
+                    ColumnData::DictString { .. } => {
+                        return Err(format!("cannot SUM string column: {col_name}"))
                     }
                 }
             }
@@ -3304,6 +3405,94 @@ fn eval_pred_bsi_seq(seg: &Segment, pred: &Predicate) -> Result<(Bitmap, usize),
                 _ => Ok((eval_pred_to_bitmap_raw_seq(seg, pred), col.raw_byte_len())),
             }
         }
+        Predicate::String {
+            column,
+            op,
+            value,
+            high,
+        } => {
+            let col = seg
+                .column(column)
+                .ok_or_else(|| format!("missing column: {column}"))?;
+            let ColumnData::DictString { dict, bsi, .. } = col else {
+                return Err(format!("column '{column}' is not a dictionary string column"));
+            };
+            let range = dict.resolve_op(*op, value, high.as_deref());
+            eval_dict_range_bsi_or_raw(seg, pred, bsi.as_ref(), range, false, true, col.raw_byte_len())
+        }
+        Predicate::StringPrefix {
+            column,
+            prefix,
+            negated,
+        } => {
+            let col = seg
+                .column(column)
+                .ok_or_else(|| format!("missing column: {column}"))?;
+            let ColumnData::DictString { dict, bsi, .. } = col else {
+                return Err(format!("column '{column}' is not a dictionary string column"));
+            };
+            let range = dict.resolve_prefix(prefix, *negated);
+            eval_dict_range_bsi_or_raw(
+                seg,
+                pred,
+                bsi.as_ref(),
+                range,
+                *negated,
+                true,
+                col.raw_byte_len(),
+            )
+        }
+    }
+}
+
+fn eval_dict_range_bsi_or_raw(
+    seg: &Segment,
+    pred: &Predicate,
+    bsi: Option<&crate::bsi::BitSlicedIndex>,
+    range: DictCodeRange,
+    negate_between: bool,
+    seq: bool,
+    raw_bytes: usize,
+) -> Result<(Bitmap, usize), String> {
+    match range {
+        DictCodeRange::All => Ok((Bitmap::new_ones(seg.num_rows), 0)),
+        DictCodeRange::None => Ok((Bitmap::new_zeroed(seg.num_rows), 0)),
+        DictCodeRange::Pred { op, value, high } => {
+            if let Some(b) = bsi {
+                let mut bm = if seq {
+                    match op {
+                        CompareOp::Eq => b.eq_seq(value),
+                        CompareOp::Ne => b.ne_seq(value),
+                        CompareOp::Lt => b.lt_seq(value),
+                        CompareOp::LtEq => b.lte_seq(value),
+                        CompareOp::Gt => b.gt_seq(value),
+                        CompareOp::GtEq => b.gte_seq(value),
+                        CompareOp::Between => b.between_seq(value, high.unwrap_or(value)),
+                    }
+                } else {
+                    match op {
+                        CompareOp::Eq => b.eq(value),
+                        CompareOp::Ne => b.ne(value),
+                        CompareOp::Lt => b.lt(value),
+                        CompareOp::LtEq => b.lte(value),
+                        CompareOp::Gt => b.gt(value),
+                        CompareOp::GtEq => b.gte(value),
+                        CompareOp::Between => b.between(value, high.unwrap_or(value)),
+                    }
+                };
+                if negate_between && op == CompareOp::Between {
+                    bm = bm.not();
+                }
+                Ok((bm, b.byte_len()))
+            } else {
+                let bm = if seq {
+                    eval_pred_to_bitmap_raw_seq(seg, pred)
+                } else {
+                    eval_pred_to_bitmap_raw(seg, pred)
+                };
+                Ok((bm, raw_bytes))
+            }
+        }
     }
 }
 
@@ -3393,6 +3582,43 @@ fn eval_pred_bsi(seg: &Segment, pred: &Predicate) -> Result<(Bitmap, usize), Str
                 _ => Ok((eval_pred_to_bitmap_raw(seg, pred), col.raw_byte_len())),
             }
         }
+        Predicate::String {
+            column,
+            op,
+            value,
+            high,
+        } => {
+            let col = seg
+                .column(column)
+                .ok_or_else(|| format!("missing column: {column}"))?;
+            let ColumnData::DictString { dict, bsi, .. } = col else {
+                return Err(format!("column '{column}' is not a dictionary string column"));
+            };
+            let range = dict.resolve_op(*op, value, high.as_deref());
+            eval_dict_range_bsi_or_raw(seg, pred, bsi.as_ref(), range, false, false, col.raw_byte_len())
+        }
+        Predicate::StringPrefix {
+            column,
+            prefix,
+            negated,
+        } => {
+            let col = seg
+                .column(column)
+                .ok_or_else(|| format!("missing column: {column}"))?;
+            let ColumnData::DictString { dict, bsi, .. } = col else {
+                return Err(format!("column '{column}' is not a dictionary string column"));
+            };
+            let range = dict.resolve_prefix(prefix, *negated);
+            eval_dict_range_bsi_or_raw(
+                seg,
+                pred,
+                bsi.as_ref(),
+                range,
+                *negated,
+                false,
+                col.raw_byte_len(),
+            )
+        }
     }
 }
 
@@ -3479,6 +3705,7 @@ fn read_col_i64(col: &ColumnData, row: usize) -> i64 {
         ColumnData::I16 { raw, .. } => i64::from(raw[row]),
         ColumnData::I32 { raw, .. } => i64::from(raw[row]),
         ColumnData::I64 { raw, .. } => raw[row],
+        ColumnData::DictString { codes, .. } => i64::from(codes.get_code(row)),
     }
 }
 
@@ -3582,6 +3809,26 @@ fn read_col_batch_contig(col: &ColumnData, base: usize, out: &mut [i64; EXPR_BAT
         ColumnData::I64 { raw, .. } => {
             out.copy_from_slice(&raw[base..base + EXPR_BATCH]);
         }
+        ColumnData::DictString { codes, .. } => match codes {
+            DictCodes::U8(raw) => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
+            DictCodes::U16(raw) => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
+            DictCodes::U32(raw) => {
+                let src = &raw[base..base + EXPR_BATCH];
+                for i in 0..EXPR_BATCH {
+                    out[i] = src[i] as i64;
+                }
+            }
+        },
     }
 }
 
@@ -3642,6 +3889,26 @@ fn read_col_batch_sel(col: &ColumnData, sel: &[usize], out: &mut [i64; EXPR_BATC
                 out[i] = raw[sel[i]];
             }
         }
+        ColumnData::DictString { codes, .. } => match codes {
+            DictCodes::U8(raw) => {
+                let raw = raw.as_slice();
+                for i in 0..n {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+            DictCodes::U16(raw) => {
+                let raw = raw.as_slice();
+                for i in 0..n {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+            DictCodes::U32(raw) => {
+                let raw = raw.as_slice();
+                for i in 0..n {
+                    out[i] = raw[sel[i]] as i64;
+                }
+            }
+        },
     }
 }
 
@@ -4868,7 +5135,8 @@ fn masked_minmax_bsi_or_raw(
         Some(ColumnData::U8 { bsi: Some(b), .. })
         | Some(ColumnData::U16 { bsi: Some(b), .. })
         | Some(ColumnData::U32 { bsi: Some(b), .. })
-        | Some(ColumnData::U64 { bsi: Some(b), .. }) => {
+        | Some(ColumnData::U64 { bsi: Some(b), .. })
+        | Some(ColumnData::DictString { bsi: Some(b), .. }) => {
             let v = if is_max {
                 b.max_masked(mask)
             } else {

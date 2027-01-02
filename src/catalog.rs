@@ -642,14 +642,16 @@ pub fn load_csv_columnar_batch(
         .iter()
         .map(|c| match c.col_type {
             ColumnType::Bool => ColumnBuffer::Bool(Vec::new()),
-            ColumnType::U8 => ColumnBuffer::U8(Vec::new()),
-            ColumnType::U16 => ColumnBuffer::U16(Vec::new()),
-            ColumnType::U32 => ColumnBuffer::U32(Vec::new()),
-            ColumnType::U64 => ColumnBuffer::U64(Vec::new()),
+            ColumnType::U8 | ColumnType::Char(1) => ColumnBuffer::U8(Vec::new()),
+            ColumnType::U16 | ColumnType::Char(2) => ColumnBuffer::U16(Vec::new()),
+            ColumnType::U32 | ColumnType::Char(3..=4) => ColumnBuffer::U32(Vec::new()),
+            ColumnType::U64 | ColumnType::Char(5..=8) => ColumnBuffer::U64(Vec::new()),
             ColumnType::I8 => ColumnBuffer::I8(Vec::new()),
             ColumnType::I16 => ColumnBuffer::I16(Vec::new()),
             ColumnType::I32 | ColumnType::Date => ColumnBuffer::I32(Vec::new()),
             ColumnType::I64 | ColumnType::Timestamp => ColumnBuffer::I64(Vec::new()),
+            ColumnType::Varchar(_) => ColumnBuffer::Str(Vec::new()),
+            ColumnType::Char(_) => ColumnBuffer::U64(Vec::new()),
         })
         .collect();
 
@@ -686,14 +688,25 @@ pub fn load_csv_columnar_batch(
                     v.push(b);
                 }
                 ColumnBuffer::U8(v) => {
-                    let x: u8 = field.parse().map_err(|_| {
-                        format!(
-                            "invalid u8 '{}' at row {}, col '{}'",
-                            field,
-                            num_rows + 1,
-                            schema.columns[schema_i].name
-                        )
-                    })?;
+                    let x: u8 = if let ColumnType::Char(len) = schema.columns[schema_i].col_type {
+                        crate::storage::pack_char_be(field, len).map_err(|e| {
+                            format!(
+                                "invalid CHAR({len}) '{}' at row {}, col '{}': {e}",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })? as u8
+                    } else {
+                        field.parse().map_err(|_| {
+                            format!(
+                                "invalid u8 '{}' at row {}, col '{}'",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })?
+                    };
                     if schema_i == pk_idx {
                         min_pk = min_pk.min(x as u64);
                         max_pk = max_pk.max(x as u64);
@@ -701,14 +714,25 @@ pub fn load_csv_columnar_batch(
                     v.push(x);
                 }
                 ColumnBuffer::U16(v) => {
-                    let x: u16 = field.parse().map_err(|_| {
-                        format!(
-                            "invalid u16 '{}' at row {}, col '{}'",
-                            field,
-                            num_rows + 1,
-                            schema.columns[schema_i].name
-                        )
-                    })?;
+                    let x: u16 = if let ColumnType::Char(len) = schema.columns[schema_i].col_type {
+                        crate::storage::pack_char_be(field, len).map_err(|e| {
+                            format!(
+                                "invalid CHAR({len}) '{}' at row {}, col '{}': {e}",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })? as u16
+                    } else {
+                        field.parse().map_err(|_| {
+                            format!(
+                                "invalid u16 '{}' at row {}, col '{}'",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })?
+                    };
                     if schema_i == pk_idx {
                         min_pk = min_pk.min(x as u64);
                         max_pk = max_pk.max(x as u64);
@@ -716,14 +740,25 @@ pub fn load_csv_columnar_batch(
                     v.push(x);
                 }
                 ColumnBuffer::U32(v) => {
-                    let x: u32 = field.parse().map_err(|_| {
-                        format!(
-                            "invalid u32 '{}' at row {}, col '{}'",
-                            field,
-                            num_rows + 1,
-                            schema.columns[schema_i].name
-                        )
-                    })?;
+                    let x: u32 = if let ColumnType::Char(len) = schema.columns[schema_i].col_type {
+                        crate::storage::pack_char_be(field, len).map_err(|e| {
+                            format!(
+                                "invalid CHAR({len}) '{}' at row {}, col '{}': {e}",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })? as u32
+                    } else {
+                        field.parse().map_err(|_| {
+                            format!(
+                                "invalid u32 '{}' at row {}, col '{}'",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })?
+                    };
                     if schema_i == pk_idx {
                         min_pk = min_pk.min(x as u64);
                         max_pk = max_pk.max(x as u64);
@@ -731,14 +766,25 @@ pub fn load_csv_columnar_batch(
                     v.push(x);
                 }
                 ColumnBuffer::U64(v) => {
-                    let x: u64 = field.parse().map_err(|_| {
-                        format!(
-                            "invalid u64 '{}' at row {}, col '{}'",
-                            field,
-                            num_rows + 1,
-                            schema.columns[schema_i].name
-                        )
-                    })?;
+                    let x: u64 = if let ColumnType::Char(len) = schema.columns[schema_i].col_type {
+                        crate::storage::pack_char_be(field, len).map_err(|e| {
+                            format!(
+                                "invalid CHAR({len}) '{}' at row {}, col '{}': {e}",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })?
+                    } else {
+                        field.parse().map_err(|_| {
+                            format!(
+                                "invalid u64 '{}' at row {}, col '{}'",
+                                field,
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            )
+                        })?
+                    };
                     if schema_i == pk_idx {
                         min_pk = min_pk.min(x);
                         max_pk = max_pk.max(x);
@@ -830,6 +876,20 @@ pub fn load_csv_columnar_batch(
                         max_pk = max_pk.max(k);
                     }
                     v.push(x);
+                }
+                ColumnBuffer::Str(v) => {
+                    if let ColumnType::Varchar(max_len) = schema.columns[schema_i].col_type {
+                        if field.len() > max_len as usize {
+                            return Err(format!(
+                                "string '{}' ({} bytes) exceeds VARCHAR({max_len}) at row {}, col '{}'",
+                                field,
+                                field.len(),
+                                num_rows + 1,
+                                schema.columns[schema_i].name
+                            ));
+                        }
+                    }
+                    v.push(field.to_string());
                 }
             }
         }
@@ -1861,5 +1921,222 @@ mod tests {
 
         let _ = fs::remove_file(&csv_path);
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn phase4_char_dict_varchar_case_and_topk_end_to_end() {
+        use crate::expr::AggValue;
+
+        let tmp = std::env::temp_dir().join("immutabledb_phase4_e2e");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let data_dir = tmp.join("db");
+        let csv_path = tmp.join("hits_strings.csv");
+
+        // 12 rows split across 3 segments (target_segment_rows = 4) with DIFFERENT
+        // per-segment dictionaries so cross-segment dictionary remapping is exercised!
+        let csv = "\
+id,flag,color,lang,model,score
+1,A,bk,en,iPhone 14,100
+2,N,wh,en,Pixel 8,250
+3,A,bk,fr,Galaxy S24,180
+4,R,rd,de,iPhone 15,310
+5,A,gr,es,Galaxy S24,90
+6,N,bk,en,iPhone 14,420
+7,R,wh,en,Xiaomi 14,150
+8,A,bk,fr,Pixel 8,380
+9,N,rd,de,iPhone 15,220
+10,A,wh,en,Galaxy A55,500
+11,R,bk,es,iPhone 14,275
+12,A,gr,en,Pixel 7,195
+";
+        fs::write(&csv_path, csv).unwrap();
+
+        let cfg = EngineConfig {
+            target_segment_rows: 4,
+            enable_cuda: false,
+            ..EngineConfig::default()
+        };
+        let mut cat = Catalog::open(data_dir.clone(), cfg.clone()).unwrap();
+
+        // Unbounded TEXT must be rejected explicitly.
+        let text_err = cat
+            .execute_sql(
+                "CREATE TABLE bad (id INT PRIMARY KEY, body TEXT)",
+                Strategy::BsiWithCache,
+            )
+            .unwrap_err();
+        assert!(text_err.contains("TEXT"));
+
+        cat.execute_sql(
+            "CREATE TABLE hits_str (\
+                id INT PRIMARY KEY, \
+                flag CHAR(1), \
+                color CHAR(2), \
+                lang CHAR(4), \
+                model VARCHAR(64), \
+                score INT\
+            )",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        cat.execute_sql(
+            &format!(
+                "COPY hits_str FROM '{}' (FORMAT CSV, HEADER true)",
+                csv_path.display()
+            ),
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        cat.execute_sql("OPTIMIZE hits_str", Strategy::BsiWithCache)
+            .unwrap();
+
+        // Verify durable reload of .seg files containing DictString & CHAR(N) columns!
+        drop(cat);
+        let mut cat = Catalog::open(data_dir.clone(), cfg).unwrap();
+
+        // 1. CHAR(N) equality, IN, prefix LIKE, and MIN/MAX
+        let CatalogResponse::Query(r_char) = cat
+            .execute_sql(
+                "SELECT flag, COUNT(*), SUM(score), MIN(color), MAX(color) \
+                 FROM hits_str WHERE flag IN ('A', 'R') GROUP BY flag ORDER BY flag ASC",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        // A: rows 1(100,bk), 3(180,bk), 5(90,gr), 8(380,bk), 10(500,wh), 12(195,gr) -> cnt=6, sum=1445, min=bk, max=wh
+        // R: rows 4(310,rd), 7(150,wh), 11(275,bk) -> cnt=3, sum=735, min=bk, max=wh
+        assert_eq!(r_char.rows.len(), 2);
+        assert_eq!(
+            r_char.rows[0],
+            vec![
+                AggValue::Str("A".into()),
+                AggValue::Int(6),
+                AggValue::Int(1445),
+                AggValue::Str("bk".into()),
+                AggValue::Str("wh".into()),
+            ]
+        );
+        assert_eq!(
+            r_char.rows[1],
+            vec![
+                AggValue::Str("R".into()),
+                AggValue::Int(3),
+                AggValue::Int(735),
+                AggValue::Str("bk".into()),
+                AggValue::Str("wh".into()),
+            ]
+        );
+
+        // 2. Dictionary-encoded VARCHAR: GROUP BY across 3 segments with distinct dictionaries
+        let CatalogResponse::Query(r_dict_gb) = cat
+            .execute_sql(
+                "SELECT model, COUNT(*) AS cnt, SUM(score) AS total \
+                 FROM hits_str GROUP BY model ORDER BY cnt DESC, model ASC LIMIT 4",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        // iPhone 14: 3 (100+420+275=795)
+        // Galaxy S24: 2 (180+90=270), Pixel 8: 2 (250+380=630), iPhone 15: 2 (310+220=530)
+        assert_eq!(r_dict_gb.rows[0], vec![AggValue::Str("iPhone 14".into()), AggValue::Int(3), AggValue::Int(795)]);
+        assert_eq!(r_dict_gb.rows[1], vec![AggValue::Str("Galaxy S24".into()), AggValue::Int(2), AggValue::Int(270)]);
+        assert_eq!(r_dict_gb.rows[2], vec![AggValue::Str("Pixel 8".into()), AggValue::Int(2), AggValue::Int(630)]);
+        assert_eq!(r_dict_gb.rows[3], vec![AggValue::Str("iPhone 15".into()), AggValue::Int(2), AggValue::Int(530)]);
+
+        // 3. VARCHAR prefix LIKE 'iPhone%', NOT LIKE 'iPhone%', and MIN/MAX(model)
+        let CatalogResponse::Query(r_like) = cat
+            .execute_sql(
+                "SELECT COUNT(*), MIN(model), MAX(model) FROM hits_str WHERE model LIKE 'iPhone%'",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            r_like.rows[0],
+            vec![
+                AggValue::Int(5),
+                AggValue::Str("iPhone 14".into()),
+                AggValue::Str("iPhone 15".into()),
+            ]
+        );
+
+        let CatalogResponse::Query(r_not_like) = cat
+            .execute_sql(
+                "SELECT COUNT(*) FROM hits_str WHERE model NOT LIKE 'iPhone%'",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(r_not_like.rows[0], vec![AggValue::Int(7)]);
+
+        // Arbitrary substring LIKE '%Phone%' must be rejected
+        let sub_err = cat
+            .execute_sql(
+                "SELECT COUNT(*) FROM hits_str WHERE model LIKE '%Phone%'",
+                Strategy::BsiWithCache,
+            )
+            .unwrap_err();
+        assert!(sub_err.contains("prefix LIKE"));
+
+        // 4. CASE WHEN (searched + simple on CHAR(1)) in SUM and GROUP BY
+        let CatalogResponse::Query(r_case) = cat
+            .execute_sql(
+                "SELECT \
+                    CASE WHEN score >= 300 THEN 1 ELSE 0 END AS high_tier, \
+                    COUNT(*), \
+                    SUM(CASE flag WHEN 'A' THEN score ELSE 0 END) AS a_score \
+                 FROM hits_str \
+                 GROUP BY CASE WHEN score >= 300 THEN 1 ELSE 0 END \
+                 ORDER BY high_tier ASC",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        // score < 300 (tier 0): ids 1(A,100), 2(N,250), 3(A,180), 5(A,90), 7(R,150), 9(N,220), 11(R,275), 12(A,195) -> cnt=8, a_score=565
+        // score >= 300 (tier 1): ids 4(R,310), 6(N,420), 8(A,380), 10(A,500) -> cnt=4, a_score=880
+        assert_eq!(
+            r_case.rows,
+            vec![
+                vec![AggValue::Int(0), AggValue::Int(8), AggValue::Int(565)],
+                vec![AggValue::Int(1), AggValue::Int(4), AggValue::Int(880)],
+            ]
+        );
+
+        // 5. Bounded Top-K ORDER BY ... LIMIT N OFFSET M across 3 segments
+        let CatalogResponse::Query(r_topk) = cat
+            .execute_sql(
+                "SELECT id, flag, model, score \
+                 FROM hits_str \
+                 ORDER BY score DESC, id ASC \
+                 LIMIT 3 OFFSET 1",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        // Sorted by score DESC: 10(500), 6(420), 8(380), 4(310), 11(275)...
+        // OFFSET 1 LIMIT 3 -> 6(420), 8(380), 4(310)
+        assert_eq!(
+            r_topk.rows,
+            vec![
+                vec![AggValue::Int(6), AggValue::Str("N".into()), AggValue::Str("iPhone 14".into()), AggValue::Int(420)],
+                vec![AggValue::Int(8), AggValue::Str("A".into()), AggValue::Str("Pixel 8".into()), AggValue::Int(380)],
+                vec![AggValue::Int(4), AggValue::Str("R".into()), AggValue::Str("iPhone 15".into()), AggValue::Int(310)],
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

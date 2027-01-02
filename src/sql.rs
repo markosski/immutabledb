@@ -1,16 +1,19 @@
 use crate::backend::AggPlanItem;
 use crate::engine::VramPriority;
 use crate::expr::{
-    AggKind, AggValue, ArithOp, BoundGroupKey, DatePart, Expr, ExprShape, GroupKeyExpr,
+    AggKind, AggValue, ArithOp, BoundGroupKey, CaseCond, DatePart, Expr, ExprShape, GroupKeyExpr,
     TemporalUnit,
 };
 use crate::query::{CompareOp, Filter, Predicate};
-use crate::storage::{ColumnSpec, ColumnType, Row, ScalarValue, TableSchema, days_from_civil};
+use crate::storage::{
+    ColumnSpec, ColumnType, DEFAULT_VARCHAR_LEN, MAX_VARCHAR_LEN, Row, ScalarValue, TableSchema,
+    char_storage_width, days_from_civil, pack_char_be, pack_char_prefix_range,
+};
 use sqlparser::ast::{
-    self, BinaryOperator, ColumnOption, CopyOption, CopySource, CopyTarget, DataType,
-    DateTimeField, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
-    OrderByExpr, SelectItem, SetExpr, Statement, TableConstraint, TableFactor, UnaryOperator,
-    Value,
+    self, BinaryOperator, CharacterLength, ColumnOption, CopyOption, CopySource, CopyTarget,
+    DataType, DateTimeField, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, OrderByExpr, SelectItem, SetExpr, Statement, TableConstraint, TableFactor,
+    UnaryOperator, Value,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -103,6 +106,17 @@ pub enum ParamPredicate {
         value: FilterValue,
         high: Option<FilterValue>,
     },
+    String {
+        column: String,
+        op: CompareOp,
+        value: String,
+        high: Option<String>,
+    },
+    StringPrefix {
+        column: String,
+        prefix: String,
+        negated: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +163,26 @@ impl ParamFilter {
                     Some(h) => Some(h.resolve_i64(params)?),
                     None => None,
                 },
+            })),
+            ParamFilter::Pred(ParamPredicate::String {
+                column,
+                op,
+                value,
+                high,
+            }) => Ok(Filter::Pred(Predicate::String {
+                column: column.clone(),
+                op: *op,
+                value: value.clone(),
+                high: high.clone(),
+            })),
+            ParamFilter::Pred(ParamPredicate::StringPrefix {
+                column,
+                prefix,
+                negated,
+            }) => Ok(Filter::Pred(Predicate::StringPrefix {
+                column: column.clone(),
+                prefix: prefix.clone(),
+                negated: *negated,
             })),
             ParamFilter::And(children) => Ok(Filter::And(
                 children
@@ -864,7 +898,203 @@ fn convert_arith_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<Expr, Stri
                 expr: Box::new(convert_arith_expr(inner_sql, schema)?),
             })
         }
+        SqlExpr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if conditions.len() != results.len() || conditions.is_empty() {
+                return Err("CASE expression requires at least one WHEN ... THEN ... branch".into());
+            }
+            let mut whens = Vec::with_capacity(conditions.len());
+            if let Some(op_expr) = operand {
+                let lhs_col_type = extract_ident(op_expr)
+                    .ok()
+                    .and_then(|c| col_type_of(schema, &c).ok());
+                let lhs = convert_arith_expr(op_expr, schema)?;
+                for (cond_val, res_expr) in conditions.iter().zip(results.iter()) {
+                    let rhs = convert_case_rhs_for_type(cond_val, lhs_col_type, schema)?;
+                    let c = CaseCond::Cmp {
+                        left: Box::new(lhs.clone()),
+                        op: CompareOp::Eq,
+                        right: Box::new(rhs),
+                        high: None,
+                    };
+                    whens.push((c, convert_arith_expr(res_expr, schema)?));
+                }
+            } else {
+                for (cond_expr, res_expr) in conditions.iter().zip(results.iter()) {
+                    let c = convert_case_cond(cond_expr, schema)?;
+                    whens.push((c, convert_arith_expr(res_expr, schema)?));
+                }
+            }
+            let else_expr = match else_result {
+                Some(e) => Box::new(convert_arith_expr(e, schema)?),
+                None => Box::new(Expr::Literal(0)),
+            };
+            Ok(Expr::Case { whens, else_expr })
+        }
         other => Err(format!("unsupported expression: {other}")),
+    }
+}
+
+fn convert_case_rhs_for_type(
+    expr: &SqlExpr,
+    lhs_col_type: Option<ColumnType>,
+    schema: &TableSchema,
+) -> Result<Expr, String> {
+    match lhs_col_type {
+        Some(ColumnType::Bool) => {
+            if let Ok(b) = extract_bool(expr) {
+                return Ok(Expr::Literal(if b { 1 } else { 0 }));
+            }
+        }
+        Some(ColumnType::Char(len)) => {
+            if let Ok(s) = extract_string_lit(expr) {
+                let packed = pack_char_be(&s, len)?;
+                return Ok(Expr::Literal(packed as i64));
+            }
+        }
+        Some(ColumnType::Date) => {
+            if let Ok(d) = extract_date_lit(expr) {
+                return Ok(Expr::Literal(i64::from(d)));
+            }
+        }
+        Some(ColumnType::Timestamp) => {
+            if let Ok(ts) = extract_timestamp_lit(expr) {
+                return Ok(Expr::Literal(ts));
+            }
+        }
+        Some(ColumnType::Varchar(_)) => {
+            return Err(
+                "VARCHAR columns are not supported inside CASE WHEN conditions (use CHAR(N) or WHERE)"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    convert_arith_expr(expr, schema)
+}
+
+fn convert_case_cond(expr: &SqlExpr, schema: &TableSchema) -> Result<CaseCond, String> {
+    match expr {
+        SqlExpr::Nested(inner) => convert_case_cond(inner, schema),
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => Ok(CaseCond::Not(Box::new(convert_case_cond(expr, schema)?))),
+        SqlExpr::Identifier(id) => {
+            if col_type_of(schema, &id.value)? == ColumnType::Bool {
+                Ok(CaseCond::Cmp {
+                    left: Box::new(Expr::Column(id.value.clone())),
+                    op: CompareOp::Eq,
+                    right: Box::new(Expr::Literal(1)),
+                    high: None,
+                })
+            } else {
+                Err(format!(
+                    "bare non-boolean column '{}' in CASE WHEN",
+                    id.value
+                ))
+            }
+        }
+        SqlExpr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => {
+            let lhs_ct = extract_ident(expr)
+                .ok()
+                .and_then(|c| col_type_of(schema, &c).ok());
+            let left = convert_arith_expr(expr, schema)?;
+            let lo = convert_case_rhs_for_type(low, lhs_ct, schema)?;
+            let hi = convert_case_rhs_for_type(high, lhs_ct, schema)?;
+            let cmp = CaseCond::Cmp {
+                left: Box::new(left),
+                op: CompareOp::Between,
+                right: Box::new(lo),
+                high: Some(Box::new(hi)),
+            };
+            Ok(if *negated {
+                CaseCond::Not(Box::new(cmp))
+            } else {
+                cmp
+            })
+        }
+        SqlExpr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            if list.is_empty() {
+                return Err("empty IN list in CASE WHEN".into());
+            }
+            let lhs_ct = extract_ident(expr)
+                .ok()
+                .and_then(|c| col_type_of(schema, &c).ok());
+            let left = convert_arith_expr(expr, schema)?;
+            let mut eqs = Vec::with_capacity(list.len());
+            for item in list {
+                let rhs = convert_case_rhs_for_type(item, lhs_ct, schema)?;
+                eqs.push(CaseCond::Cmp {
+                    left: Box::new(left.clone()),
+                    op: CompareOp::Eq,
+                    right: Box::new(rhs),
+                    high: None,
+                });
+            }
+            let combined = if eqs.len() == 1 {
+                eqs.pop().expect("non-empty IN list")
+            } else {
+                CaseCond::Or(eqs)
+            };
+            Ok(if *negated {
+                CaseCond::Not(Box::new(combined))
+            } else {
+                combined
+            })
+        }
+        SqlExpr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::And => Ok(CaseCond::And(vec![
+                convert_case_cond(left, schema)?,
+                convert_case_cond(right, schema)?,
+            ])),
+            BinaryOperator::Or => Ok(CaseCond::Or(vec![
+                convert_case_cond(left, schema)?,
+                convert_case_cond(right, schema)?,
+            ])),
+            BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq => {
+                let cmp = match op {
+                    BinaryOperator::Eq => CompareOp::Eq,
+                    BinaryOperator::NotEq => CompareOp::Ne,
+                    BinaryOperator::Lt => CompareOp::Lt,
+                    BinaryOperator::LtEq => CompareOp::LtEq,
+                    BinaryOperator::Gt => CompareOp::Gt,
+                    BinaryOperator::GtEq => CompareOp::GtEq,
+                    _ => unreachable!(),
+                };
+                let lhs_ct = extract_ident(left)
+                    .ok()
+                    .and_then(|c| col_type_of(schema, &c).ok());
+                let l = convert_arith_expr(left, schema)?;
+                let r = convert_case_rhs_for_type(right, lhs_ct, schema)?;
+                Ok(CaseCond::Cmp {
+                    left: Box::new(l),
+                    op: cmp,
+                    right: Box::new(r),
+                    high: None,
+                })
+            }
+            _ => Err(format!("unsupported CASE WHEN operator: {op}")),
+        },
+        other => Err(format!("unsupported CASE WHEN condition: {other}")),
     }
 }
 
@@ -950,7 +1180,22 @@ fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilt
             let col = extract_ident(expr)?;
             let col_type = col_type_of(schema, &col)?;
             if col_type == ColumnType::Bool {
-                return Err(format!("column '{col}' is boolean, expected integer/date/timestamp"));
+                return Err(format!("column '{col}' is boolean, expected integer/date/timestamp/string"));
+            }
+            if matches!(col_type, ColumnType::Varchar(_)) {
+                let lo = extract_string_lit(low)?;
+                let hi = extract_string_lit(high)?;
+                let pred = ParamFilter::Pred(ParamPredicate::String {
+                    column: col,
+                    op: CompareOp::Between,
+                    value: lo,
+                    high: Some(hi),
+                });
+                return Ok(if *negated {
+                    ParamFilter::Not(Box::new(pred))
+                } else {
+                    pred
+                });
             }
             let lo = extract_filter_value(low, col_type)?;
             let hi = extract_filter_value(high, col_type)?;
@@ -1018,6 +1263,13 @@ fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilt
                     ParamFilter::Pred(ParamPredicate::Bool {
                         column: col.clone(),
                         value: extract_bool(item)?,
+                    })
+                } else if matches!(col_type, ColumnType::Varchar(_)) {
+                    ParamFilter::Pred(ParamPredicate::String {
+                        column: col.clone(),
+                        op: CompareOp::Eq,
+                        value: extract_string_lit(item)?,
+                        high: None,
                     })
                 } else {
                     let val = extract_filter_value(item, col_type)?;
@@ -1137,6 +1389,24 @@ fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilt
                         value: val,
                     }));
                 }
+                if matches!(col_type, ColumnType::Varchar(_)) {
+                    let cmp = match op {
+                        BinaryOperator::Eq => CompareOp::Eq,
+                        BinaryOperator::NotEq => CompareOp::Ne,
+                        BinaryOperator::Lt => CompareOp::Lt,
+                        BinaryOperator::LtEq => CompareOp::LtEq,
+                        BinaryOperator::Gt => CompareOp::Gt,
+                        BinaryOperator::GtEq => CompareOp::GtEq,
+                        _ => unreachable!(),
+                    };
+                    let val = extract_string_lit(right)?;
+                    return Ok(ParamFilter::Pred(ParamPredicate::String {
+                        column: col,
+                        op: cmp,
+                        value: val,
+                        high: None,
+                    }));
+                }
                 let cmp = match op {
                     BinaryOperator::Eq => CompareOp::Eq,
                     BinaryOperator::NotEq => CompareOp::Ne,
@@ -1165,6 +1435,89 @@ fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilt
             }
             _ => Err(format!("unsupported WHERE operator: {op}")),
         },
+        SqlExpr::Like {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => {
+            let col = extract_ident(expr)?;
+            let col_type = col_type_of(schema, &col)?;
+            let pat = extract_string_lit(pattern)?;
+            if pat.contains('_') {
+                return Err(
+                    "single-char wildcard '_' in LIKE is not supported; only prefix LIKE 'abc%' or exact LIKE 'abc' is supported"
+                        .into(),
+                );
+            }
+            let (is_prefix, prefix) = if let Some(stripped) = pat.strip_suffix('%') {
+                if stripped.contains('%') {
+                    return Err(format!(
+                        "arbitrary substring LIKE '{pat}' is not supported; only prefix LIKE 'abc%' is supported"
+                    ));
+                }
+                (true, stripped.to_string())
+            } else if pat.contains('%') {
+                return Err(format!(
+                    "arbitrary substring LIKE '{pat}' is not supported; only prefix LIKE 'abc%' is supported"
+                ));
+            } else {
+                (false, pat)
+            };
+            match col_type {
+                ColumnType::Varchar(_) => {
+                    if is_prefix {
+                        Ok(ParamFilter::Pred(ParamPredicate::StringPrefix {
+                            column: col,
+                            prefix,
+                            negated: *negated,
+                        }))
+                    } else {
+                        Ok(ParamFilter::Pred(ParamPredicate::String {
+                            column: col,
+                            op: if *negated {
+                                CompareOp::Ne
+                            } else {
+                                CompareOp::Eq
+                            },
+                            value: prefix,
+                            high: None,
+                        }))
+                    }
+                }
+                ColumnType::Char(len) => {
+                    if is_prefix {
+                        let (lo, hi) = pack_char_prefix_range(&prefix, len)?;
+                        let pred = ParamFilter::Pred(ParamPredicate::Int {
+                            column: col,
+                            op: CompareOp::Between,
+                            value: FilterValue::LiteralU64(lo),
+                            high: Some(FilterValue::LiteralU64(hi)),
+                        });
+                        Ok(if *negated {
+                            ParamFilter::Not(Box::new(pred))
+                        } else {
+                            pred
+                        })
+                    } else {
+                        let packed = pack_char_be(&prefix, len)?;
+                        Ok(ParamFilter::Pred(ParamPredicate::Int {
+                            column: col,
+                            op: if *negated {
+                                CompareOp::Ne
+                            } else {
+                                CompareOp::Eq
+                            },
+                            value: FilterValue::LiteralU64(packed),
+                            high: None,
+                        }))
+                    }
+                }
+                _ => Err(format!(
+                    "LIKE is only supported on CHAR(N) and VARCHAR(N) columns, got '{col}'"
+                )),
+            }
+        }
         SqlExpr::Identifier(id) => {
             if col_type_of(schema, &id.value)? == ColumnType::Bool {
                 Ok(ParamFilter::Pred(ParamPredicate::Bool {
@@ -1360,6 +1713,36 @@ fn parse_scalar_expr(expr: &SqlExpr, col_type: ColumnType) -> Result<ScalarValue
         ColumnType::I64 => Ok(ScalarValue::I64(extract_i64_lit(expr)?)),
         ColumnType::Date => Ok(ScalarValue::I32(extract_date_lit(expr)?)),
         ColumnType::Timestamp => Ok(ScalarValue::I64(extract_timestamp_lit(expr)?)),
+        ColumnType::Char(len) => {
+            let s = extract_string_lit(expr)?;
+            let packed = pack_char_be(&s, len)?;
+            match char_storage_width(len) {
+                1 => Ok(ScalarValue::U8(packed as u8)),
+                2 => Ok(ScalarValue::U16(packed as u16)),
+                4 => Ok(ScalarValue::U32(packed as u32)),
+                _ => Ok(ScalarValue::U64(packed)),
+            }
+        }
+        ColumnType::Varchar(max_len) => {
+            let s = extract_string_lit(expr)?;
+            if s.len() > max_len as usize {
+                return Err(format!(
+                    "string '{}' ({} bytes) exceeds VARCHAR({max_len}) limit",
+                    s,
+                    s.len()
+                ));
+            }
+            Ok(ScalarValue::Str(s))
+        }
+    }
+}
+
+fn extract_string_lit(expr: &SqlExpr) -> Result<String, String> {
+    match expr {
+        SqlExpr::Value(Value::SingleQuotedString(s))
+        | SqlExpr::Value(Value::DoubleQuotedString(s)) => Ok(s.clone()),
+        SqlExpr::Nested(inner) => extract_string_lit(inner),
+        other => Err(format!("expected string literal, got '{other}'")),
     }
 }
 
@@ -1461,6 +1844,10 @@ fn extract_filter_value(expr: &SqlExpr, col_type: ColumnType) -> Result<FilterVa
     match col_type {
         ColumnType::Date => Ok(FilterValue::LiteralI64(i64::from(extract_date_lit(expr)?))),
         ColumnType::Timestamp => Ok(FilterValue::LiteralI64(extract_timestamp_lit(expr)?)),
+        ColumnType::Char(len) => {
+            let s = extract_string_lit(expr)?;
+            Ok(FilterValue::LiteralU64(pack_char_be(&s, len)?))
+        }
         ct if ct.is_signed() => Ok(FilterValue::LiteralI64(extract_i64_lit(expr)?)),
         _ => Ok(FilterValue::LiteralU64(extract_u64_lit(expr)?)),
     }
@@ -1658,6 +2045,8 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
                     ColumnType::I64 => ColumnSpec::i64(col_name, false),
                     ColumnType::Date => ColumnSpec::date(col_name, true),
                     ColumnType::Timestamp => ColumnSpec::timestamp(col_name, false),
+                    ColumnType::Char(len) => ColumnSpec::char(col_name, len, true),
+                    ColumnType::Varchar(max_len) => ColumnSpec::varchar(col_name, max_len, true),
                 };
                 cols.push(spec);
             }
@@ -1671,15 +2060,15 @@ pub fn parse_catalog_sql(sql: &str) -> Result<CatalogStatement, String> {
                 }
             }
 
-            // Default primary key to first integer column if none explicitly marked.
+            // Default primary key to first integer/temporal/CHAR column if none explicitly marked.
             let pk_name = match pk {
                 Some(p) => p,
                 None => cols
                     .iter()
-                    .find(|c| c.col_type != ColumnType::Bool)
+                    .find(|c| !matches!(c.col_type, ColumnType::Bool | ColumnType::Varchar(_)))
                     .map(|c| c.name.clone())
                     .ok_or_else(|| {
-                        "CREATE TABLE requires at least one integer column for PRIMARY KEY"
+                        "CREATE TABLE requires at least one integer/temporal/CHAR column for PRIMARY KEY"
                             .to_string()
                     })?,
             };
@@ -1886,6 +2275,38 @@ fn map_sql_data_type(dt: &DataType) -> Result<ColumnType, String> {
         DataType::UnsignedBigInt(_) | DataType::UInt64 => Ok(ColumnType::U64),
         DataType::Date => Ok(ColumnType::Date),
         DataType::Timestamp(_, _) | DataType::Datetime(_) => Ok(ColumnType::Timestamp),
+        DataType::Char(len) | DataType::Character(len) => {
+            let n = extract_char_len(len.as_ref()).unwrap_or(1);
+            if n == 0 {
+                return Err("CHAR length must be at least 1".into());
+            }
+            if n <= 8 {
+                Ok(ColumnType::Char(n as u8))
+            } else if n <= u64::from(MAX_VARCHAR_LEN) {
+                Ok(ColumnType::Varchar(n as u16))
+            } else {
+                Err(format!(
+                    "CHAR({n}) exceeds maximum bounded string length ({MAX_VARCHAR_LEN}); unbounded TEXT is not supported"
+                ))
+            }
+        }
+        DataType::Varchar(len)
+        | DataType::CharVarying(len)
+        | DataType::CharacterVarying(len) => {
+            let n = extract_char_len(len.as_ref()).unwrap_or(u64::from(DEFAULT_VARCHAR_LEN));
+            if n == 0 {
+                return Err("VARCHAR length must be at least 1".into());
+            }
+            if n > u64::from(MAX_VARCHAR_LEN) {
+                return Err(format!(
+                    "VARCHAR({n}) exceeds maximum bounded string length ({MAX_VARCHAR_LEN}); unbounded TEXT is not supported"
+                ));
+            }
+            Ok(ColumnType::Varchar(n as u16))
+        }
+        DataType::Text => Err(format!(
+            "unbounded TEXT columns are not supported; use CHAR(N) or bounded VARCHAR(N) (max {MAX_VARCHAR_LEN})"
+        )),
         DataType::Custom(obj, _) => {
             let name = object_name_last(obj)?.to_ascii_uppercase();
             match name.as_str() {
@@ -1900,14 +2321,26 @@ fn map_sql_data_type(dt: &DataType) -> Result<ColumnType, String> {
                 "UBIGINT" | "UINT64" | "U64" => Ok(ColumnType::U64),
                 "DATE" => Ok(ColumnType::Date),
                 "TIMESTAMP" | "DATETIME" => Ok(ColumnType::Timestamp),
+                "CHAR" | "CHARACTER" => Ok(ColumnType::Char(1)),
+                "VARCHAR" => Ok(ColumnType::Varchar(DEFAULT_VARCHAR_LEN)),
+                "TEXT" | "STRING" => Err(format!(
+                    "unbounded {name} columns are not supported; use CHAR(N) or bounded VARCHAR(N) (max {MAX_VARCHAR_LEN})"
+                )),
                 _ => Err(format!(
-                    "unsupported column type '{name}' (supported: BOOLEAN, [U]TINYINT, [U]SMALLINT, [U]INT, [U]BIGINT, DATE, TIMESTAMP)"
+                    "unsupported column type '{name}' (supported: BOOLEAN, [U]TINYINT, [U]SMALLINT, [U]INT, [U]BIGINT, DATE, TIMESTAMP, CHAR(N), VARCHAR(N))"
                 )),
             }
         }
         other => Err(format!(
-            "unsupported column type '{other}' (supported: BOOLEAN, [U]TINYINT, [U]SMALLINT, [U]INT, [U]BIGINT, DATE, TIMESTAMP)"
+            "unsupported column type '{other}' (supported: BOOLEAN, [U]TINYINT, [U]SMALLINT, [U]INT, [U]BIGINT, DATE, TIMESTAMP, CHAR(N), VARCHAR(N))"
         )),
+    }
+}
+
+fn extract_char_len(len: Option<&CharacterLength>) -> Option<u64> {
+    match len {
+        Some(CharacterLength::IntegerLength { length, .. }) => Some(*length),
+        _ => None,
     }
 }
 

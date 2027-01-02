@@ -1,5 +1,6 @@
 use crate::bitmap::Bitmap;
-use crate::segment::{ColumnData, Segment};
+use crate::query::CompareOp;
+use crate::segment::{ColumnData, DictCodes, Segment};
 use crate::storage::{ColumnType, TableSchema, civil_from_days};
 use crate::zonemap::{ColumnZoneMap, SegmentZoneMap};
 use rayon::prelude::*;
@@ -94,6 +95,143 @@ impl ArithOp {
     }
 }
 
+/// Boolean condition inside `CASE WHEN <cond> THEN <expr> ... ELSE <expr> END`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CaseCond {
+    Cmp {
+        left: Box<Expr>,
+        op: CompareOp,
+        right: Box<Expr>,
+        high: Option<Box<Expr>>,
+    },
+    And(Vec<CaseCond>),
+    Or(Vec<CaseCond>),
+    Not(Box<CaseCond>),
+}
+
+impl CaseCond {
+    pub fn referenced_columns(&self, out: &mut Vec<String>) {
+        match self {
+            CaseCond::Cmp {
+                left, right, high, ..
+            } => {
+                left.referenced_columns(out);
+                right.referenced_columns(out);
+                if let Some(h) = high {
+                    h.referenced_columns(out);
+                }
+            }
+            CaseCond::And(cs) | CaseCond::Or(cs) => {
+                for c in cs {
+                    c.referenced_columns(out);
+                }
+            }
+            CaseCond::Not(inner) => inner.referenced_columns(out),
+        }
+    }
+
+    fn normalize(
+        &self,
+        schema: &TableSchema,
+        params: &[i64],
+        col_names: &mut Vec<String>,
+        col_types: &mut Vec<ColumnType>,
+        col_index: &mut HashMap<String, usize>,
+        consts: &mut Vec<i64>,
+    ) -> Result<NormalizedCaseCond, String> {
+        match self {
+            CaseCond::Cmp {
+                left,
+                op,
+                right,
+                high,
+            } => Ok(NormalizedCaseCond::Cmp {
+                left: Box::new(left.normalize(
+                    schema, params, col_names, col_types, col_index, consts,
+                )?),
+                op: *op,
+                right: Box::new(right.normalize(
+                    schema, params, col_names, col_types, col_index, consts,
+                )?),
+                high: match high {
+                    Some(h) => Some(Box::new(h.normalize(
+                        schema, params, col_names, col_types, col_index, consts,
+                    )?)),
+                    None => None,
+                },
+            }),
+            CaseCond::And(cs) => Ok(NormalizedCaseCond::And(
+                cs.iter()
+                    .map(|c| c.normalize(schema, params, col_names, col_types, col_index, consts))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            CaseCond::Or(cs) => Ok(NormalizedCaseCond::Or(
+                cs.iter()
+                    .map(|c| c.normalize(schema, params, col_names, col_types, col_index, consts))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            CaseCond::Not(inner) => Ok(NormalizedCaseCond::Not(Box::new(
+                inner.normalize(schema, params, col_names, col_types, col_index, consts)?,
+            ))),
+        }
+    }
+
+    fn normalize_with_dummy_params(
+        &self,
+        schema: &TableSchema,
+        col_names: &mut Vec<String>,
+        col_types: &mut Vec<ColumnType>,
+        col_index: &mut HashMap<String, usize>,
+        consts: &mut Vec<i64>,
+    ) -> Result<NormalizedCaseCond, String> {
+        match self {
+            CaseCond::Cmp {
+                left,
+                op,
+                right,
+                high,
+            } => Ok(NormalizedCaseCond::Cmp {
+                left: Box::new(left.normalize_with_dummy_params(
+                    schema, col_names, col_types, col_index, consts,
+                )?),
+                op: *op,
+                right: Box::new(right.normalize_with_dummy_params(
+                    schema, col_names, col_types, col_index, consts,
+                )?),
+                high: match high {
+                    Some(h) => Some(Box::new(h.normalize_with_dummy_params(
+                        schema, col_names, col_types, col_index, consts,
+                    )?)),
+                    None => None,
+                },
+            }),
+            CaseCond::And(cs) => Ok(NormalizedCaseCond::And(
+                cs.iter()
+                    .map(|c| {
+                        c.normalize_with_dummy_params(
+                            schema, col_names, col_types, col_index, consts,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            CaseCond::Or(cs) => Ok(NormalizedCaseCond::Or(
+                cs.iter()
+                    .map(|c| {
+                        c.normalize_with_dummy_params(
+                            schema, col_names, col_types, col_index, consts,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            CaseCond::Not(inner) => Ok(NormalizedCaseCond::Not(Box::new(
+                inner.normalize_with_dummy_params(
+                    schema, col_names, col_types, col_index, consts,
+                )?,
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Expr {
     Column(String),
@@ -109,6 +247,10 @@ pub enum Expr {
         part: DatePart,
         unit: TemporalUnit,
         expr: Box<Expr>,
+    },
+    Case {
+        whens: Vec<(CaseCond, Expr)>,
+        else_expr: Box<Expr>,
     },
 }
 
@@ -135,6 +277,13 @@ impl Expr {
                 right.referenced_columns(out);
             }
             Expr::Extract { expr, .. } => expr.referenced_columns(out),
+            Expr::Case { whens, else_expr } => {
+                for (cond, then_expr) in whens {
+                    cond.referenced_columns(out);
+                    then_expr.referenced_columns(out);
+                }
+                else_expr.referenced_columns(out);
+            }
         }
     }
 
@@ -156,6 +305,7 @@ impl Expr {
                     let hi = if *has_true { 1 } else { 0 };
                     Some((lo, hi))
                 }
+                ColumnZoneMap::DictString { .. } => None,
             },
             Expr::Literal(v) => Some((*v, *v)),
             Expr::Param(_) => None,
@@ -185,6 +335,15 @@ impl Expr {
                     ArithOp::Sub => Some((l_lo.checked_sub(r_hi)?, l_hi.checked_sub(r_lo)?)),
                     ArithOp::Mul | ArithOp::Div => None,
                 }
+            }
+            Expr::Case { whens, else_expr } => {
+                let (mut lo, mut hi) = else_expr.zone_map_bounds(zm)?;
+                for (_, then_expr) in whens {
+                    let (t_lo, t_hi) = then_expr.zone_map_bounds(zm)?;
+                    lo = lo.min(t_lo);
+                    hi = hi.max(t_hi);
+                }
+                Some((lo, hi))
             }
         }
     }
@@ -309,6 +468,27 @@ impl Expr {
                     schema, params, col_names, col_types, col_index, consts,
                 )?),
             }),
+            Expr::Case { whens, else_expr } => {
+                let norm_whens = whens
+                    .iter()
+                    .map(|(cond, then_e)| {
+                        let nc = cond.normalize(
+                            schema, params, col_names, col_types, col_index, consts,
+                        )?;
+                        let nt = then_e.normalize(
+                            schema, params, col_names, col_types, col_index, consts,
+                        )?;
+                        Ok((nc, nt))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let norm_else = Box::new(else_expr.normalize(
+                    schema, params, col_names, col_types, col_index, consts,
+                )?);
+                Ok(NormalizedExpr::Case {
+                    whens: norm_whens,
+                    else_expr: norm_else,
+                })
+            }
         }
     }
 
@@ -363,6 +543,27 @@ impl Expr {
                     schema, col_names, col_types, col_index, consts,
                 )?),
             }),
+            Expr::Case { whens, else_expr } => {
+                let norm_whens = whens
+                    .iter()
+                    .map(|(cond, then_e)| {
+                        let nc = cond.normalize_with_dummy_params(
+                            schema, col_names, col_types, col_index, consts,
+                        )?;
+                        let nt = then_e.normalize_with_dummy_params(
+                            schema, col_names, col_types, col_index, consts,
+                        )?;
+                        Ok((nc, nt))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let norm_else = Box::new(else_expr.normalize_with_dummy_params(
+                    schema, col_names, col_types, col_index, consts,
+                )?);
+                Ok(NormalizedExpr::Case {
+                    whens: norm_whens,
+                    else_expr: norm_else,
+                })
+            }
         }
     }
 }
@@ -447,6 +648,19 @@ pub enum AggKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NormalizedCaseCond {
+    Cmp {
+        left: Box<NormalizedExpr>,
+        op: CompareOp,
+        right: Box<NormalizedExpr>,
+        high: Option<Box<NormalizedExpr>>,
+    },
+    And(Vec<NormalizedCaseCond>),
+    Or(Vec<NormalizedCaseCond>),
+    Not(Box<NormalizedCaseCond>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NormalizedExpr {
     Col(usize),
     Const(usize),
@@ -459,6 +673,10 @@ pub enum NormalizedExpr {
         part: DatePart,
         unit: TemporalUnit,
         expr: Box<NormalizedExpr>,
+    },
+    Case {
+        whens: Vec<(NormalizedCaseCond, NormalizedExpr)>,
+        else_expr: Box<NormalizedExpr>,
     },
 }
 
@@ -484,6 +702,7 @@ pub enum AggValue {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Str(String),
     Null,
 }
 
@@ -493,6 +712,7 @@ impl fmt::Display for AggValue {
             AggValue::Int(v) => write!(f, "{v}"),
             AggValue::Float(v) => write!(f, "{v:.4}"),
             AggValue::Bool(b) => write!(f, "{b}"),
+            AggValue::Str(s) => write!(f, "{s}"),
             AggValue::Null => write!(f, "NULL"),
         }
     }
@@ -500,12 +720,14 @@ impl fmt::Display for AggValue {
 
 /// Associative partial-aggregate state that merges cleanly across VRAM (CUDA)
 /// and Host-RAM/Disk (CPU) segments (ADR-0008).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartialAggState {
     Count(u64),
     Sum { sum: i64, count: u64 },
     Min(Option<i64>),
     Max(Option<i64>),
+    MinStr(Option<String>),
+    MaxStr(Option<String>),
     Avg { sum: i128, count: u64 },
 }
 
@@ -546,6 +768,28 @@ impl PartialAggState {
                     (None, None) => None,
                 };
             }
+            (PartialAggState::MinStr(a), PartialAggState::MinStr(b)) => {
+                match (a.as_mut(), b) {
+                    (Some(x), Some(y)) => {
+                        if y < *x {
+                            *x = y;
+                        }
+                    }
+                    (None, Some(y)) => *a = Some(y),
+                    _ => {}
+                }
+            }
+            (PartialAggState::MaxStr(a), PartialAggState::MaxStr(b)) => {
+                match (a.as_mut(), b) {
+                    (Some(x), Some(y)) => {
+                        if y > *x {
+                            *x = y;
+                        }
+                    }
+                    (None, Some(y)) => *a = Some(y),
+                    _ => {}
+                }
+            }
             (
                 PartialAggState::Avg { sum: sa, count: ca },
                 PartialAggState::Avg { sum: sb, count: cb },
@@ -558,27 +802,73 @@ impl PartialAggState {
     }
 
     pub fn finalize(&self) -> AggValue {
-        match *self {
-            PartialAggState::Count(c) => AggValue::Int(c as i64),
+        match self {
+            PartialAggState::Count(c) => AggValue::Int(*c as i64),
             PartialAggState::Sum { sum, count } => {
-                if count == 0 {
+                if *count == 0 {
                     AggValue::Null
                 } else {
-                    AggValue::Int(sum)
+                    AggValue::Int(*sum)
                 }
             }
-            PartialAggState::Min(v) | PartialAggState::Max(v) => match v {
+            PartialAggState::Min(v) | PartialAggState::Max(v) => match *v {
                 Some(x) => AggValue::Int(x),
                 None => AggValue::Null,
             },
+            PartialAggState::MinStr(v) | PartialAggState::MaxStr(v) => match v {
+                Some(s) => AggValue::Str(s.clone()),
+                None => AggValue::Null,
+            },
             PartialAggState::Avg { sum, count } => {
-                if count == 0 {
+                if *count == 0 {
                     AggValue::Null
                 } else {
-                    AggValue::Float(sum as f64 / count as f64)
+                    AggValue::Float(*sum as f64 / *count as f64)
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn eval_norm_case_cond_row(
+    cond: &NormalizedCaseCond,
+    cols: &[&ColumnData],
+    consts: &[i64],
+    row: usize,
+) -> bool {
+    match cond {
+        NormalizedCaseCond::Cmp {
+            left,
+            op,
+            right,
+            high,
+        } => {
+            let l = eval_norm_row(left, cols, consts, row);
+            let r = eval_norm_row(right, cols, consts, row);
+            match op {
+                CompareOp::Eq => l == r,
+                CompareOp::Ne => l != r,
+                CompareOp::Lt => l < r,
+                CompareOp::LtEq => l <= r,
+                CompareOp::Gt => l > r,
+                CompareOp::GtEq => l >= r,
+                CompareOp::Between => {
+                    let hi = high
+                        .as_ref()
+                        .map(|h| eval_norm_row(h, cols, consts, row))
+                        .unwrap_or(r);
+                    l >= r && l <= hi
+                }
+            }
+        }
+        NormalizedCaseCond::And(cs) => cs
+            .iter()
+            .all(|c| eval_norm_case_cond_row(c, cols, consts, row)),
+        NormalizedCaseCond::Or(cs) => cs
+            .iter()
+            .any(|c| eval_norm_case_cond_row(c, cols, consts, row)),
+        NormalizedCaseCond::Not(inner) => !eval_norm_case_cond_row(inner, cols, consts, row),
     }
 }
 
@@ -601,6 +891,7 @@ pub(crate) fn eval_norm_row(
             ColumnData::I16 { raw, .. } => raw.as_slice()[row] as i64,
             ColumnData::I32 { raw, .. } => raw.as_slice()[row] as i64,
             ColumnData::I64 { raw, .. } => raw.as_slice()[row],
+            ColumnData::DictString { codes, .. } => i64::from(codes.get_code(row)),
         },
         NormalizedExpr::Const(idx) => consts[*idx],
         NormalizedExpr::Binary { left, op, right } => {
@@ -622,6 +913,14 @@ pub(crate) fn eval_norm_row(
         NormalizedExpr::Extract { part, unit, expr } => {
             let v = eval_norm_row(expr, cols, consts, row);
             extract_temporal_part(v, *unit, *part)
+        }
+        NormalizedExpr::Case { whens, else_expr } => {
+            for (cond, then_expr) in whens {
+                if eval_norm_case_cond_row(cond, cols, consts, row) {
+                    return eval_norm_row(then_expr, cols, consts, row);
+                }
+            }
+            eval_norm_row(else_expr, cols, consts, row)
         }
     }
 }
@@ -694,6 +993,26 @@ pub(crate) fn eval_norm_batch_contig(
                 let src = &raw[base..base + EXPR_BATCH];
                 out.copy_from_slice(src);
             }
+            ColumnData::DictString { codes, .. } => match codes {
+                DictCodes::U8(raw) => {
+                    let src = &raw[base..base + EXPR_BATCH];
+                    for i in 0..EXPR_BATCH {
+                        out[i] = src[i] as i64;
+                    }
+                }
+                DictCodes::U16(raw) => {
+                    let src = &raw[base..base + EXPR_BATCH];
+                    for i in 0..EXPR_BATCH {
+                        out[i] = src[i] as i64;
+                    }
+                }
+                DictCodes::U32(raw) => {
+                    let src = &raw[base..base + EXPR_BATCH];
+                    for i in 0..EXPR_BATCH {
+                        out[i] = src[i] as i64;
+                    }
+                }
+            },
         },
         NormalizedExpr::Const(idx) => {
             out.fill(consts[*idx]);
@@ -730,6 +1049,22 @@ pub(crate) fn eval_norm_batch_contig(
             eval_norm_batch_contig(expr, cols, consts, base, out);
             for slot in out.iter_mut() {
                 *slot = extract_temporal_part(*slot, *unit, *part);
+            }
+        }
+        NormalizedExpr::Case { whens, else_expr } => {
+            for i in 0..EXPR_BATCH {
+                let row = base + i;
+                let mut matched = false;
+                for (cond, then_expr) in whens {
+                    if eval_norm_case_cond_row(cond, cols, consts, row) {
+                        out[i] = eval_norm_row(then_expr, cols, consts, row);
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    out[i] = eval_norm_row(else_expr, cols, consts, row);
+                }
             }
         }
     }
@@ -800,6 +1135,26 @@ pub(crate) fn eval_norm_batch_sel(
                     out[i] = raw[sel[i]];
                 }
             }
+            ColumnData::DictString { codes, .. } => match codes {
+                DictCodes::U8(raw) => {
+                    let raw = raw.as_slice();
+                    for i in 0..len {
+                        out[i] = raw[sel[i]] as i64;
+                    }
+                }
+                DictCodes::U16(raw) => {
+                    let raw = raw.as_slice();
+                    for i in 0..len {
+                        out[i] = raw[sel[i]] as i64;
+                    }
+                }
+                DictCodes::U32(raw) => {
+                    let raw = raw.as_slice();
+                    for i in 0..len {
+                        out[i] = raw[sel[i]] as i64;
+                    }
+                }
+            },
         },
         NormalizedExpr::Const(idx) => {
             out[..len].fill(consts[*idx]);
@@ -836,6 +1191,22 @@ pub(crate) fn eval_norm_batch_sel(
             eval_norm_batch_sel(expr, cols, consts, sel, out);
             for slot in &mut out[..len] {
                 *slot = extract_temporal_part(*slot, *unit, *part);
+            }
+        }
+        NormalizedExpr::Case { whens, else_expr } => {
+            for i in 0..len {
+                let row = sel[i];
+                let mut matched = false;
+                for (cond, then_expr) in whens {
+                    if eval_norm_case_cond_row(cond, cols, consts, row) {
+                        out[i] = eval_norm_row(then_expr, cols, consts, row);
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    out[i] = eval_norm_row(else_expr, cols, consts, row);
+                }
             }
         }
     }
@@ -882,6 +1253,9 @@ fn reduce_batch_into(local: &mut PartialAggState, vals: &[i64]) {
                 }
             }
             *cur = Some(cur.map_or(mx, |x| x.max(mx)));
+        }
+        PartialAggState::MinStr(_) | PartialAggState::MaxStr(_) => {
+            unreachable!("string min/max is resolved at segment merge")
         }
     }
 }

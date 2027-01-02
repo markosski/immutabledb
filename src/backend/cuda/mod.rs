@@ -3,9 +3,12 @@ pub mod jit;
 use crate::backend::{AggPlanItem, ExecutionBackend, ExecutionResult, SegmentAggOutput, Strategy};
 use crate::bitmap::Bitmap;
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
-use crate::expr::{AggKind, BoundExpr, BoundGroupKey, ExprShape, NormalizedExpr, PartialAggState};
+use crate::expr::{
+    AggKind, BoundExpr, BoundGroupKey, ExprShape, NormalizedCaseCond, NormalizedExpr,
+    PartialAggState,
+};
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
-use crate::segment::{ColumnData, Segment};
+use crate::segment::{ColumnData, DictCodeRange, DictCodes, Segment, StringDict};
 use crate::storage::ColumnType;
 use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
 use crate::zonemap::SegmentZoneMap;
@@ -66,6 +69,12 @@ pub struct CudaBsi {
     pub byte_len: usize,
 }
 
+pub enum CudaDictCodes {
+    U8(CudaSlice<u8>),
+    U16(CudaSlice<u16>),
+    U32(CudaSlice<u32>),
+}
+
 pub enum CudaColumn {
     Bool {
         bitmap: Arc<CudaSlice<u64>>,
@@ -112,6 +121,42 @@ pub enum CudaColumn {
         raw_bytes: usize,
         bsi: Option<CudaBsi>,
     },
+    DictString {
+        dict: Arc<StringDict>,
+        codes: CudaDictCodes,
+        raw_bytes: usize,
+        bsi: Option<CudaBsi>,
+    },
+}
+
+impl CudaColumn {
+    pub fn vram_bytes(&self) -> usize {
+        match self {
+            CudaColumn::Bool { byte_len, .. } => *byte_len,
+            CudaColumn::U8 {
+                raw_bytes,
+                bsi,
+                eq_bitmaps,
+                ..
+            } => {
+                let eq_bytes = eq_bitmaps
+                    .as_ref()
+                    .map(|v| v.iter().map(|b| b.len() * 8).sum::<usize>())
+                    .unwrap_or(0);
+                *raw_bytes + bsi.as_ref().map(|b| b.byte_len).unwrap_or(0) + eq_bytes
+            }
+            CudaColumn::U16 { raw_bytes, bsi, .. }
+            | CudaColumn::U32 { raw_bytes, bsi, .. }
+            | CudaColumn::U64 { raw_bytes, bsi, .. }
+            | CudaColumn::I8 { raw_bytes, bsi, .. }
+            | CudaColumn::I16 { raw_bytes, bsi, .. }
+            | CudaColumn::I32 { raw_bytes, bsi, .. }
+            | CudaColumn::I64 { raw_bytes, bsi, .. }
+            | CudaColumn::DictString { raw_bytes, bsi, .. } => {
+                *raw_bytes + bsi.as_ref().map(|b| b.byte_len).unwrap_or(0)
+            }
+        }
+    }
 }
 
 pub struct CudaResidentSegment {
@@ -120,6 +165,41 @@ pub struct CudaResidentSegment {
     pub num_words: usize,
     pub columns: BTreeMap<String, CudaColumn>,
     pub vram_bytes: usize,
+}
+
+impl CudaResidentSegment {
+    pub fn empty(id: u64, num_rows: usize) -> Self {
+        Self {
+            id,
+            num_rows,
+            num_words: Bitmap::word_count_for(num_rows),
+            columns: BTreeMap::new(),
+            vram_bytes: 0,
+        }
+    }
+
+    pub fn has_column(&self, name: &str) -> bool {
+        self.columns.contains_key(name)
+    }
+
+    pub fn insert_column(&mut self, name: String, col: CudaColumn) -> usize {
+        let added = col.vram_bytes();
+        if let Some(old) = self.columns.insert(name, col) {
+            self.vram_bytes = self.vram_bytes.saturating_sub(old.vram_bytes());
+        }
+        self.vram_bytes = self.vram_bytes.saturating_add(added);
+        added
+    }
+
+    pub fn remove_column(&mut self, name: &str) -> usize {
+        if let Some(old) = self.columns.remove(name) {
+            let freed = old.vram_bytes();
+            self.vram_bytes = self.vram_bytes.saturating_sub(freed);
+            freed
+        } else {
+            0
+        }
+    }
 }
 
 pub struct CudaBackend {
@@ -492,6 +572,93 @@ impl CudaBackend {
                     _ => Err(format!("missing signed int column on GPU: {column}")),
                 }
             }
+            Predicate::String {
+                column,
+                op,
+                value,
+                high,
+            } => {
+                let Some(CudaColumn::DictString {
+                    dict,
+                    codes,
+                    raw_bytes,
+                    ..
+                }) = res.columns.get(column)
+                else {
+                    return Err(format!("missing dictionary string column on GPU: {column}"));
+                };
+                let range = dict.resolve_op(*op, value, high.as_deref());
+                self.gpu_eval_dict_range_raw(codes, *raw_bytes, range, false, res.num_rows, res.num_words)
+            }
+            Predicate::StringPrefix {
+                column,
+                prefix,
+                negated,
+            } => {
+                let Some(CudaColumn::DictString {
+                    dict,
+                    codes,
+                    raw_bytes,
+                    ..
+                }) = res.columns.get(column)
+                else {
+                    return Err(format!("missing dictionary string column on GPU: {column}"));
+                };
+                let range = dict.resolve_prefix(prefix, *negated);
+                self.gpu_eval_dict_range_raw(codes, *raw_bytes, range, *negated, res.num_rows, res.num_words)
+            }
+        }
+    }
+
+    fn gpu_eval_dict_range_raw(
+        &self,
+        codes: &CudaDictCodes,
+        raw_bytes: usize,
+        range: DictCodeRange,
+        negate_between: bool,
+        num_rows: usize,
+        num_words: usize,
+    ) -> Result<(CudaSlice<u64>, usize), String> {
+        match range {
+            DictCodeRange::None => Ok((self.alloc_zero_bitmap(num_words)?, 0)),
+            DictCodeRange::All => {
+                let z = self.alloc_zero_bitmap(num_words)?;
+                Ok((self.gpu_not(&z, num_rows, num_words)?, 0))
+            }
+            DictCodeRange::Pred { op, value, high } => {
+                let mut out = self.alloc_zero_bitmap(num_words)?;
+                let op_i = Self::op_code(op);
+                let hi = high.unwrap_or(value);
+                let (out_ptr, _guard) = out.device_ptr_mut(&self.stream);
+                match codes {
+                    CudaDictCodes::U8(raw) => {
+                        let f = self.func("eval_u8_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw).arg(&op_i).arg(&value).arg(&hi).arg(&out_ptr).arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_u8_to_bitmap (dict) failed: {e}"))?;
+                    }
+                    CudaDictCodes::U16(raw) => {
+                        let f = self.func("eval_u16_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw).arg(&op_i).arg(&value).arg(&hi).arg(&out_ptr).arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_u16_to_bitmap (dict) failed: {e}"))?;
+                    }
+                    CudaDictCodes::U32(raw) => {
+                        let f = self.func("eval_u32_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw).arg(&op_i).arg(&value).arg(&hi).arg(&out_ptr).arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_u32_to_bitmap (dict) failed: {e}"))?;
+                    }
+                }
+                drop(_guard);
+                if negate_between && op == CompareOp::Between {
+                    out = self.gpu_not(&out, num_rows, num_words)?;
+                }
+                Ok((out, raw_bytes))
+            }
         }
     }
 
@@ -679,6 +846,82 @@ impl CudaBackend {
                 )),
                 _ => Err(format!("missing signed BSI on GPU for column: {column}")),
             },
+            Predicate::String {
+                column,
+                op,
+                value,
+                high,
+            } => {
+                let Some(CudaColumn::DictString {
+                    dict,
+                    codes,
+                    raw_bytes,
+                    bsi,
+                }) = res.columns.get(column)
+                else {
+                    return Err(format!("missing dictionary string column on GPU: {column}"));
+                };
+                let range = dict.resolve_op(*op, value, high.as_deref());
+                match (range, bsi) {
+                    (DictCodeRange::None, _) => Ok((self.alloc_zero_bitmap(res.num_words)?, 0)),
+                    (DictCodeRange::All, _) => {
+                        let z = self.alloc_zero_bitmap(res.num_words)?;
+                        Ok((self.gpu_not(&z, res.num_rows, res.num_words)?, 0))
+                    }
+                    (DictCodeRange::Pred { op, value, high }, Some(b)) => {
+                        let bm =
+                            self.gpu_bsi_eval(b, op, value, high, res.num_rows, res.num_words)?;
+                        Ok((bm, b.byte_len))
+                    }
+                    (r, None) => self.gpu_eval_dict_range_raw(
+                        codes,
+                        *raw_bytes,
+                        r,
+                        false,
+                        res.num_rows,
+                        res.num_words,
+                    ),
+                }
+            }
+            Predicate::StringPrefix {
+                column,
+                prefix,
+                negated,
+            } => {
+                let Some(CudaColumn::DictString {
+                    dict,
+                    codes,
+                    raw_bytes,
+                    bsi,
+                }) = res.columns.get(column)
+                else {
+                    return Err(format!("missing dictionary string column on GPU: {column}"));
+                };
+                let range = dict.resolve_prefix(prefix, *negated);
+                match (range, bsi) {
+                    (DictCodeRange::None, _) => Ok((self.alloc_zero_bitmap(res.num_words)?, 0)),
+                    (DictCodeRange::All, _) => {
+                        let z = self.alloc_zero_bitmap(res.num_words)?;
+                        Ok((self.gpu_not(&z, res.num_rows, res.num_words)?, 0))
+                    }
+                    (DictCodeRange::Pred { op, value, high }, Some(b)) => {
+                        let mut bm =
+                            self.gpu_bsi_eval(b, op, value, high, res.num_rows, res.num_words)?;
+                        if *negated && op == CompareOp::Between {
+                            bm = self.gpu_not(&bm, res.num_rows, res.num_words)?;
+                        }
+                        Ok((bm, b.byte_len))
+                    }
+                    (r, None) => self.gpu_eval_dict_range_raw(
+                        codes,
+                        *raw_bytes,
+                        r,
+                        *negated,
+                        res.num_rows,
+                        res.num_words,
+                    ),
+                }
+            }
         }
     }
 
@@ -820,7 +1063,8 @@ impl CudaBackend {
             Some(CudaColumn::U8 { bsi: Some(b), .. })
             | Some(CudaColumn::U16 { bsi: Some(b), .. })
             | Some(CudaColumn::U32 { bsi: Some(b), .. })
-            | Some(CudaColumn::U64 { bsi: Some(b), .. }) => (b, None),
+            | Some(CudaColumn::U64 { bsi: Some(b), .. })
+            | Some(CudaColumn::DictString { bsi: Some(b), .. }) => (b, None),
             Some(CudaColumn::I8 { bsi: Some(b), .. }) => (b, Some(8u32)),
             Some(CudaColumn::I16 { bsi: Some(b), .. }) => (b, Some(16u32)),
             Some(CudaColumn::I32 { bsi: Some(b), .. }) => (b, Some(32u32)),
@@ -877,7 +1121,9 @@ impl CudaBackend {
                         u8_pred = Some(p);
                     }
                 }
-                Predicate::SignedInt { .. } => {}
+                Predicate::SignedInt { .. }
+                | Predicate::String { .. }
+                | Predicate::StringPrefix { .. } => {}
             }
         }
         let (Some(u8_p), 2) = (u8_pred, bool_preds.len()) else {
@@ -1459,6 +1705,41 @@ impl CudaBackend {
                         bsi: dev_bsi,
                     }
                 }
+                ColumnData::DictString { dict, codes, bsi } => {
+                    let dev_codes = match codes {
+                        DictCodes::U8(raw) => CudaDictCodes::U8(
+                            self.stream
+                                .clone_htod(raw.as_slice())
+                                .map_err(|e| (format!("htod dict u8 {name} failed"), e))?,
+                        ),
+                        DictCodes::U16(raw) => CudaDictCodes::U16(
+                            self.stream
+                                .clone_htod(raw.as_slice())
+                                .map_err(|e| (format!("htod dict u16 {name} failed"), e))?,
+                        ),
+                        DictCodes::U32(raw) => CudaDictCodes::U32(
+                            self.stream
+                                .clone_htod(raw.as_slice())
+                                .map_err(|e| (format!("htod dict u32 {name} failed"), e))?,
+                        ),
+                    };
+                    let raw_bytes = codes.byte_len();
+                    vram_bytes += raw_bytes;
+                    let dev_bsi = match bsi {
+                        Some(b) => {
+                            let cb = upload_bsi(b)?;
+                            vram_bytes += cb.byte_len;
+                            Some(cb)
+                        }
+                        None => None,
+                    };
+                    CudaColumn::DictString {
+                        dict: Arc::clone(dict),
+                        codes: dev_codes,
+                        raw_bytes,
+                        bsi: dev_bsi,
+                    }
+                }
             };
             columns.insert(name.clone(), gpu_col);
         }
@@ -1474,6 +1755,165 @@ impl CudaBackend {
             columns,
             vram_bytes,
         })
+    }
+
+    /// Upload a single column from `segment` into GPU VRAM for per-column tiered residency.
+    pub fn upload_column(
+        &self,
+        segment: &Segment,
+        col_name: &str,
+    ) -> Result<(CudaColumn, usize), String> {
+        let col = segment
+            .column(col_name)
+            .ok_or_else(|| format!("segment {} missing column '{col_name}'", segment.id))?;
+        let num_words = Bitmap::word_count_for(segment.num_rows);
+
+        let upload_bsi = |bsi: &crate::bsi::BitSlicedIndex| -> Result<CudaBsi, String> {
+            let mut flat = Vec::with_capacity(bsi.bit_width() * num_words);
+            for s in bsi.slices() {
+                flat.extend_from_slice(s.words());
+            }
+            let byte_len = flat.len() * std::mem::size_of::<u64>();
+            let slices_flat = self
+                .stream
+                .clone_htod(&flat)
+                .map_err(|e| format!("htod BSI failed for '{col_name}': {e}"))?;
+            Ok(CudaBsi {
+                bit_width: bsi.bit_width(),
+                slices_flat,
+                byte_len,
+            })
+        };
+
+        let gpu_col = match col {
+            ColumnData::Bool { bitmap } => {
+                let dev_bm = self
+                    .stream
+                    .clone_htod(bitmap.words())
+                    .map_err(|e| format!("htod bool {col_name} failed: {e}"))?;
+                CudaColumn::Bool {
+                    bitmap: Arc::new(dev_bm),
+                    byte_len: bitmap.byte_len(),
+                }
+            }
+            ColumnData::U8 {
+                raw,
+                bsi,
+                eq_bitmaps,
+            } => {
+                let dev_raw = self
+                    .stream
+                    .clone_htod(raw.as_slice())
+                    .map_err(|e| format!("htod u8 {col_name} failed: {e}"))?;
+                let dev_bsi = bsi.as_ref().map(upload_bsi).transpose()?;
+                let dev_eq = match eq_bitmaps {
+                    Some(bms) => {
+                        let mut out = Vec::with_capacity(bms.len());
+                        for bm in bms {
+                            let d = self
+                                .stream
+                                .clone_htod(bm.words())
+                                .map_err(|e| format!("htod eq bitmap failed: {e}"))?;
+                            out.push(Arc::new(d));
+                        }
+                        Some(out)
+                    }
+                    None => None,
+                };
+                CudaColumn::U8 {
+                    raw: dev_raw,
+                    raw_bytes: raw.byte_len(),
+                    bsi: dev_bsi,
+                    eq_bitmaps: dev_eq,
+                }
+            }
+            ColumnData::U16 { raw, bsi } => CudaColumn::U16 {
+                raw: self
+                    .stream
+                    .clone_htod(raw.as_slice())
+                    .map_err(|e| format!("htod u16 {col_name} failed: {e}"))?,
+                raw_bytes: raw.byte_len(),
+                bsi: bsi.as_ref().map(upload_bsi).transpose()?,
+            },
+            ColumnData::U32 { raw, bsi } => CudaColumn::U32 {
+                raw: self
+                    .stream
+                    .clone_htod(raw.as_slice())
+                    .map_err(|e| format!("htod u32 {col_name} failed: {e}"))?,
+                raw_bytes: raw.byte_len(),
+                bsi: bsi.as_ref().map(upload_bsi).transpose()?,
+            },
+            ColumnData::U64 { raw, bsi } => CudaColumn::U64 {
+                raw: self
+                    .stream
+                    .clone_htod(raw.as_slice())
+                    .map_err(|e| format!("htod u64 {col_name} failed: {e}"))?,
+                raw_bytes: raw.byte_len(),
+                bsi: bsi.as_ref().map(upload_bsi).transpose()?,
+            },
+            ColumnData::I8 { raw, bsi } => CudaColumn::I8 {
+                raw: self
+                    .stream
+                    .clone_htod(raw.as_slice())
+                    .map_err(|e| format!("htod i8 {col_name} failed: {e}"))?,
+                raw_bytes: raw.byte_len(),
+                bsi: bsi.as_ref().map(upload_bsi).transpose()?,
+            },
+            ColumnData::I16 { raw, bsi } => CudaColumn::I16 {
+                raw: self
+                    .stream
+                    .clone_htod(raw.as_slice())
+                    .map_err(|e| format!("htod i16 {col_name} failed: {e}"))?,
+                raw_bytes: raw.byte_len(),
+                bsi: bsi.as_ref().map(upload_bsi).transpose()?,
+            },
+            ColumnData::I32 { raw, bsi } => CudaColumn::I32 {
+                raw: self
+                    .stream
+                    .clone_htod(raw.as_slice())
+                    .map_err(|e| format!("htod i32 {col_name} failed: {e}"))?,
+                raw_bytes: raw.byte_len(),
+                bsi: bsi.as_ref().map(upload_bsi).transpose()?,
+            },
+            ColumnData::I64 { raw, bsi } => CudaColumn::I64 {
+                raw: self
+                    .stream
+                    .clone_htod(raw.as_slice())
+                    .map_err(|e| format!("htod i64 {col_name} failed: {e}"))?,
+                raw_bytes: raw.byte_len(),
+                bsi: bsi.as_ref().map(upload_bsi).transpose()?,
+            },
+            ColumnData::DictString { dict, codes, bsi } => {
+                let dev_codes = match codes {
+                    DictCodes::U8(raw) => CudaDictCodes::U8(
+                        self.stream
+                            .clone_htod(raw.as_slice())
+                            .map_err(|e| format!("htod dict u8 {col_name} failed: {e}"))?,
+                    ),
+                    DictCodes::U16(raw) => CudaDictCodes::U16(
+                        self.stream
+                            .clone_htod(raw.as_slice())
+                            .map_err(|e| format!("htod dict u16 {col_name} failed: {e}"))?,
+                    ),
+                    DictCodes::U32(raw) => CudaDictCodes::U32(
+                        self.stream
+                            .clone_htod(raw.as_slice())
+                            .map_err(|e| format!("htod dict u32 {col_name} failed: {e}"))?,
+                    ),
+                };
+                CudaColumn::DictString {
+                    dict: Arc::clone(dict),
+                    codes: dev_codes,
+                    raw_bytes: codes.byte_len(),
+                    bsi: bsi.as_ref().map(upload_bsi).transpose()?,
+                }
+            }
+        };
+        let bytes = gpu_col.vram_bytes();
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("CUDA synchronize after upload_column '{col_name}' failed: {e}"))?;
+        Ok((gpu_col, bytes))
     }
 }
 
@@ -2102,6 +2542,46 @@ fn cuda_col_type(col: &CudaColumn) -> ColumnType {
         CudaColumn::I16 { .. } => ColumnType::I16,
         CudaColumn::I32 { .. } => ColumnType::I32,
         CudaColumn::I64 { .. } => ColumnType::I64,
+        CudaColumn::DictString { codes, .. } => match codes {
+            CudaDictCodes::U8(_) => ColumnType::U8,
+            CudaDictCodes::U16(_) => ColumnType::U16,
+            CudaDictCodes::U32(_) => ColumnType::U32,
+        },
+    }
+}
+
+fn remap_case_cond(
+    cond: &NormalizedCaseCond,
+    col_map: &[usize],
+    const_offset: usize,
+) -> NormalizedCaseCond {
+    match cond {
+        NormalizedCaseCond::Cmp {
+            left,
+            op,
+            right,
+            high,
+        } => NormalizedCaseCond::Cmp {
+            left: Box::new(remap_normalized_expr(left, col_map, const_offset)),
+            op: *op,
+            right: Box::new(remap_normalized_expr(right, col_map, const_offset)),
+            high: high
+                .as_ref()
+                .map(|h| Box::new(remap_normalized_expr(h, col_map, const_offset))),
+        },
+        NormalizedCaseCond::And(cs) => NormalizedCaseCond::And(
+            cs.iter()
+                .map(|c| remap_case_cond(c, col_map, const_offset))
+                .collect(),
+        ),
+        NormalizedCaseCond::Or(cs) => NormalizedCaseCond::Or(
+            cs.iter()
+                .map(|c| remap_case_cond(c, col_map, const_offset))
+                .collect(),
+        ),
+        NormalizedCaseCond::Not(inner) => {
+            NormalizedCaseCond::Not(Box::new(remap_case_cond(inner, col_map, const_offset)))
+        }
     }
 }
 
@@ -2122,6 +2602,18 @@ fn remap_normalized_expr(
             part: *part,
             unit: *unit,
             expr: Box::new(remap_normalized_expr(expr, col_map, const_offset)),
+        },
+        NormalizedExpr::Case { whens, else_expr } => NormalizedExpr::Case {
+            whens: whens
+                .iter()
+                .map(|(c, e)| {
+                    (
+                        remap_case_cond(c, col_map, const_offset),
+                        remap_normalized_expr(e, col_map, const_offset),
+                    )
+                })
+                .collect(),
+            else_expr: Box::new(remap_normalized_expr(else_expr, col_map, const_offset)),
         },
     }
 }
@@ -2930,7 +3422,8 @@ impl CudaBackend {
             Some(CudaColumn::U8 { bsi: Some(b), .. })
             | Some(CudaColumn::U16 { bsi: Some(b), .. })
             | Some(CudaColumn::U32 { bsi: Some(b), .. })
-            | Some(CudaColumn::U64 { bsi: Some(b), .. }) => (b, None),
+            | Some(CudaColumn::U64 { bsi: Some(b), .. })
+            | Some(CudaColumn::DictString { bsi: Some(b), .. }) => (b, None),
             Some(CudaColumn::I8 { bsi: Some(b), .. }) => (b, Some(8u32)),
             Some(CudaColumn::I16 { bsi: Some(b), .. }) => (b, Some(16u32)),
             Some(CudaColumn::I32 { bsi: Some(b), .. }) => (b, Some(32u32)),
@@ -3061,6 +3554,22 @@ impl CudaBackend {
                 Some(CudaColumn::I64 { raw, raw_bytes, .. }) => {
                     bytes_accessed += *raw_bytes;
                     bld.arg(raw);
+                }
+                Some(CudaColumn::DictString {
+                    codes, raw_bytes, ..
+                }) => {
+                    bytes_accessed += *raw_bytes;
+                    match codes {
+                        CudaDictCodes::U8(raw) => {
+                            bld.arg(raw);
+                        }
+                        CudaDictCodes::U16(raw) => {
+                            bld.arg(raw);
+                        }
+                        CudaDictCodes::U32(raw) => {
+                            bld.arg(raw);
+                        }
+                    }
                 }
                 None => return Err(format!("missing column '{name}' on GPU for Tier 2 JIT")),
             }
@@ -3197,6 +3706,22 @@ impl CudaBackend {
                 Some(CudaColumn::I64 { raw, raw_bytes, .. }) => {
                     bytes_accessed += *raw_bytes;
                     bld.arg(raw);
+                }
+                Some(CudaColumn::DictString {
+                    codes, raw_bytes, ..
+                }) => {
+                    bytes_accessed += *raw_bytes;
+                    match codes {
+                        CudaDictCodes::U8(raw) => {
+                            bld.arg(raw);
+                        }
+                        CudaDictCodes::U16(raw) => {
+                            bld.arg(raw);
+                        }
+                        CudaDictCodes::U32(raw) => {
+                            bld.arg(raw);
+                        }
+                    }
                 }
                 None => return Err(format!("missing column '{name}' on GPU")),
             }
@@ -3384,6 +3909,22 @@ impl CudaBackend {
                     Some(CudaColumn::I64 { raw, raw_bytes, .. }) => {
                         bytes_accessed += *raw_bytes;
                         bld.arg(raw);
+                    }
+                    Some(CudaColumn::DictString {
+                        codes, raw_bytes, ..
+                    }) => {
+                        bytes_accessed += *raw_bytes;
+                        match codes {
+                            CudaDictCodes::U8(raw) => {
+                                bld.arg(raw);
+                            }
+                            CudaDictCodes::U16(raw) => {
+                                bld.arg(raw);
+                            }
+                            CudaDictCodes::U32(raw) => {
+                                bld.arg(raw);
+                            }
+                        }
                     }
                     None => return Err(format!("missing column '{name}' on GPU")),
                 }

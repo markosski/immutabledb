@@ -1,11 +1,18 @@
 use crate::bitmap::{AlignedVec, Bitmap};
 use crate::bsi::BitSlicedIndex;
-use crate::segment::{ColumnData, Segment};
+use crate::segment::{ColumnData, DictCodes, Segment, StringDict};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Default maximum byte length for `VARCHAR` columns when no `(N)` is specified.
+pub const DEFAULT_VARCHAR_LEN: u16 = 256;
+/// Hard upper bound on `VARCHAR(N)` length so dictionary columns stay bounded (no unbounded `TEXT`).
+pub const MAX_VARCHAR_LEN: u16 = 1024;
+/// Hard upper bound on distinct values per segment for dictionary-encoded `VARCHAR`.
+pub const MAX_DICT_CARDINALITY_PER_SEGMENT: usize = 250_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColumnType {
@@ -22,6 +29,10 @@ pub enum ColumnType {
     Date,
     /// Timestamp stored internally as signed `i64` Unix seconds since `1970-01-01 00:00:00`.
     Timestamp,
+    /// Fixed-length small string (`1 <= len <= 8` bytes), packed big-endian into `u8`/`u16`/`u32`/`u64`.
+    Char(u8),
+    /// Bounded dictionary-encoded string (`1 <= max_len <= MAX_VARCHAR_LEN`).
+    Varchar(u16),
 }
 
 impl ColumnType {
@@ -38,6 +49,79 @@ impl ColumnType {
                 | ColumnType::Timestamp
         )
     }
+
+    /// Returns `true` for `CHAR(N)` or `VARCHAR(N)` string columns.
+    #[inline]
+    pub fn is_string(self) -> bool {
+        matches!(self, ColumnType::Char(_) | ColumnType::Varchar(_))
+    }
+}
+
+/// Fixed-width storage byte size (`1`, `2`, `4`, or `8`) for `CHAR(1..=8)`.
+#[inline]
+pub fn char_storage_width(len: u8) -> usize {
+    match len {
+        0 | 1 => 1,
+        2 => 2,
+        3 | 4 => 4,
+        _ => 8,
+    }
+}
+
+/// Pack a short string (`s.len() <= len <= 8`) into a big-endian unsigned integer
+/// right-padded with `0u8` bytes up to `char_storage_width(len)` bytes.
+/// Integer order on the returned `u64` matches lexicographic byte order.
+pub fn pack_char_be(s: &str, len: u8) -> Result<u64, String> {
+    let bytes = s.as_bytes();
+    if bytes.len() > len as usize {
+        return Err(format!(
+            "string '{s}' ({} bytes) exceeds CHAR({len}) limit",
+            bytes.len()
+        ));
+    }
+    let width = char_storage_width(len);
+    let mut val = 0u64;
+    for i in 0..width {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        val = (val << 8) | u64::from(b);
+    }
+    Ok(val)
+}
+
+/// Compute the inclusive `[lo, hi]` packed `u64` range matching `LIKE 'prefix%'` on `CHAR(len)`.
+pub fn pack_char_prefix_range(prefix: &str, len: u8) -> Result<(u64, u64), String> {
+    let bytes = prefix.as_bytes();
+    if bytes.len() > len as usize {
+        return Err(format!(
+            "prefix '{prefix}' ({} bytes) exceeds CHAR({len}) limit",
+            bytes.len()
+        ));
+    }
+    let width = char_storage_width(len);
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    for i in 0..width {
+        let b_lo = bytes.get(i).copied().unwrap_or(0);
+        let b_hi = bytes.get(i).copied().unwrap_or(0xFF);
+        lo = (lo << 8) | u64::from(b_lo);
+        hi = (hi << 8) | u64::from(b_hi);
+    }
+    Ok((lo, hi))
+}
+
+/// Unpack a big-endian `CHAR(len)` value back into a UTF-8 `String`, trimming trailing NUL padding.
+pub fn unpack_char_be(val: u64, len: u8) -> String {
+    let width = char_storage_width(len);
+    let mut buf = [0u8; 8];
+    for i in 0..width {
+        let shift = (width - 1 - i) * 8;
+        buf[i] = ((val >> shift) & 0xFF) as u8;
+    }
+    let mut end = (len as usize).min(width);
+    while end > 0 && buf[end - 1] == 0 {
+        end -= 1;
+    }
+    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
 /// Convert a Gregorian `(year, month, day)` to signed days since `1970-01-01`
@@ -255,6 +339,26 @@ impl ColumnSpec {
             build_eq_bitmaps: false,
         }
     }
+
+    pub fn char(name: impl Into<String>, len: u8, build_bsi: bool) -> Self {
+        let clamped = len.clamp(1, 8);
+        Self {
+            name: name.into(),
+            col_type: ColumnType::Char(clamped),
+            build_bsi,
+            build_eq_bitmaps: false,
+        }
+    }
+
+    pub fn varchar(name: impl Into<String>, max_len: u16, build_bsi: bool) -> Self {
+        let clamped = max_len.clamp(1, MAX_VARCHAR_LEN);
+        Self {
+            name: name.into(),
+            col_type: ColumnType::Varchar(clamped),
+            build_bsi,
+            build_eq_bitmaps: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,9 +374,9 @@ impl TableSchema {
             .iter()
             .find(|c| c.name == primary_key)
             .ok_or_else(|| format!("primary key column '{primary_key}' not found in schema"))?;
-        if pk_col.col_type == ColumnType::Bool {
+        if matches!(pk_col.col_type, ColumnType::Bool | ColumnType::Varchar(_)) {
             return Err(format!(
-                "primary key column '{primary_key}' must be an integer type"
+                "primary key column '{primary_key}' must be an integer, temporal, or CHAR(1..=8) type"
             ));
         }
         Ok(Self {
@@ -310,7 +414,7 @@ impl TableSchema {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
 pub enum ScalarValue {
     Bool(bool),
     U8(u8),
@@ -321,6 +425,7 @@ pub enum ScalarValue {
     I16(i16),
     I32(i32),
     I64(i64),
+    Str(String),
 }
 
 impl ScalarValue {
@@ -329,33 +434,38 @@ impl ScalarValue {
     /// sort strictly before non-negative keys in `u64` order.
     #[inline]
     pub fn as_u64(&self) -> Option<u64> {
-        match *self {
-            ScalarValue::U8(v) => Some(v as u64),
-            ScalarValue::U16(v) => Some(v as u64),
-            ScalarValue::U32(v) => Some(v as u64),
-            ScalarValue::U64(v) => Some(v),
-            ScalarValue::I8(v) => Some((i64::from(v) as u64) ^ (1u64 << 63)),
-            ScalarValue::I16(v) => Some((i64::from(v) as u64) ^ (1u64 << 63)),
-            ScalarValue::I32(v) => Some((i64::from(v) as u64) ^ (1u64 << 63)),
-            ScalarValue::I64(v) => Some((v as u64) ^ (1u64 << 63)),
-            ScalarValue::Bool(_) => None,
+        match self {
+            ScalarValue::U8(v) => Some(*v as u64),
+            ScalarValue::U16(v) => Some(*v as u64),
+            ScalarValue::U32(v) => Some(*v as u64),
+            ScalarValue::U64(v) => Some(*v),
+            ScalarValue::I8(v) => Some((i64::from(*v) as u64) ^ (1u64 << 63)),
+            ScalarValue::I16(v) => Some((i64::from(*v) as u64) ^ (1u64 << 63)),
+            ScalarValue::I32(v) => Some((i64::from(*v) as u64) ^ (1u64 << 63)),
+            ScalarValue::I64(v) => Some((*v as u64) ^ (1u64 << 63)),
+            ScalarValue::Bool(_) | ScalarValue::Str(_) => None,
         }
     }
 
     #[inline]
     pub fn matches_column_type(&self, ct: ColumnType) -> bool {
-        matches!(
-            (ct, self),
+        match (ct, self) {
             (ColumnType::Bool, ScalarValue::Bool(_))
-                | (ColumnType::U8, ScalarValue::U8(_))
-                | (ColumnType::U16, ScalarValue::U16(_))
-                | (ColumnType::U32, ScalarValue::U32(_))
-                | (ColumnType::U64, ScalarValue::U64(_))
-                | (ColumnType::I8, ScalarValue::I8(_))
-                | (ColumnType::I16, ScalarValue::I16(_))
-                | (ColumnType::I32 | ColumnType::Date, ScalarValue::I32(_))
-                | (ColumnType::I64 | ColumnType::Timestamp, ScalarValue::I64(_))
-        )
+            | (ColumnType::U8, ScalarValue::U8(_))
+            | (ColumnType::U16, ScalarValue::U16(_))
+            | (ColumnType::U32, ScalarValue::U32(_))
+            | (ColumnType::U64, ScalarValue::U64(_))
+            | (ColumnType::I8, ScalarValue::I8(_))
+            | (ColumnType::I16, ScalarValue::I16(_))
+            | (ColumnType::I32 | ColumnType::Date, ScalarValue::I32(_))
+            | (ColumnType::I64 | ColumnType::Timestamp, ScalarValue::I64(_))
+            | (ColumnType::Varchar(_), ScalarValue::Str(_)) => true,
+            (ColumnType::Char(len), ScalarValue::U8(_)) => char_storage_width(len) == 1,
+            (ColumnType::Char(len), ScalarValue::U16(_)) => char_storage_width(len) == 2,
+            (ColumnType::Char(len), ScalarValue::U32(_)) => char_storage_width(len) == 4,
+            (ColumnType::Char(len), ScalarValue::U64(_)) => char_storage_width(len) == 8,
+            _ => false,
+        }
     }
 }
 
@@ -409,6 +519,7 @@ pub enum ColumnBuffer {
     I16(Vec<i16>),
     I32(Vec<i32>),
     I64(Vec<i64>),
+    Str(Vec<String>),
 }
 
 impl ColumnBuffer {
@@ -423,6 +534,7 @@ impl ColumnBuffer {
             ColumnBuffer::I16(v) => v.len(),
             ColumnBuffer::I32(v) => v.len(),
             ColumnBuffer::I64(v) => v.len(),
+            ColumnBuffer::Str(v) => v.len(),
         }
     }
 
@@ -441,6 +553,7 @@ impl ColumnBuffer {
             ColumnBuffer::I16(v) => ScalarValue::I16(v[row]),
             ColumnBuffer::I32(v) => ScalarValue::I32(v[row]),
             ColumnBuffer::I64(v) => ScalarValue::I64(v[row]),
+            ColumnBuffer::Str(v) => ScalarValue::Str(v[row].clone()),
         }
     }
 
@@ -455,8 +568,103 @@ impl ColumnBuffer {
             ColumnBuffer::I16(v) => ColumnBuffer::I16(v[start..end].to_vec()),
             ColumnBuffer::I32(v) => ColumnBuffer::I32(v[start..end].to_vec()),
             ColumnBuffer::I64(v) => ColumnBuffer::I64(v[start..end].to_vec()),
+            ColumnBuffer::Str(v) => ColumnBuffer::Str(v[start..end].to_vec()),
         }
     }
+}
+
+/// Build a lexicographically sorted per-segment dictionary-encoded `ColumnData::DictString`.
+fn compile_dict_string_slice<'a>(
+    col_name: &str,
+    max_len: u16,
+    build_bsi: bool,
+    vals: impl ExactSizeIterator<Item = &'a str> + Clone,
+) -> Result<ColumnData, String> {
+    let n = vals.len();
+    let mut uniq_set: HashMap<&'a str, ()> = HashMap::new();
+    for s in vals.clone() {
+        if s.len() > max_len as usize {
+            return Err(format!(
+                "column '{col_name}': string length {} exceeds VARCHAR({max_len}) limit",
+                s.len()
+            ));
+        }
+        uniq_set.entry(s).or_insert(());
+        if uniq_set.len() > MAX_DICT_CARDINALITY_PER_SEGMENT {
+            return Err(format!(
+                "column '{col_name}': segment distinct count exceeds MAX_DICT_CARDINALITY_PER_SEGMENT ({MAX_DICT_CARDINALITY_PER_SEGMENT}); unbounded TEXT columns are not supported"
+            ));
+        }
+    }
+    let mut sorted: Vec<String> = uniq_set.into_keys().map(ToOwned::to_owned).collect();
+    sorted.sort_unstable();
+    let card = sorted.len();
+    let mut lookup: HashMap<&str, u32> = HashMap::with_capacity(card);
+    for (idx, s) in sorted.iter().enumerate() {
+        lookup.insert(s.as_str(), idx as u32);
+    }
+
+    let (codes, bsi) = if card <= 256 {
+        let mut raw = AlignedVec::<u8>::new_zeroed(n);
+        let dst = raw.as_mut_slice();
+        for (r, s) in vals.enumerate() {
+            dst[r] = lookup[s] as u8;
+        }
+        let max_code = card.saturating_sub(1) as u8;
+        let bsi = if build_bsi {
+            let bw = if max_code == 0 {
+                1
+            } else {
+                (8 - max_code.leading_zeros()) as usize
+            };
+            Some(BitSlicedIndex::from_u8(raw.as_slice(), bw))
+        } else {
+            None
+        };
+        (DictCodes::U8(raw), bsi)
+    } else if card <= 65_536 {
+        let mut raw = AlignedVec::<u16>::new_zeroed(n);
+        let dst = raw.as_mut_slice();
+        for (r, s) in vals.enumerate() {
+            dst[r] = lookup[s] as u16;
+        }
+        let max_code = card.saturating_sub(1) as u16;
+        let bsi = if build_bsi {
+            let bw = if max_code == 0 {
+                1
+            } else {
+                (16 - max_code.leading_zeros()) as usize
+            };
+            Some(BitSlicedIndex::from_u16(raw.as_slice(), bw))
+        } else {
+            None
+        };
+        (DictCodes::U16(raw), bsi)
+    } else {
+        let mut raw = AlignedVec::<u32>::new_zeroed(n);
+        let dst = raw.as_mut_slice();
+        for (r, s) in vals.enumerate() {
+            dst[r] = lookup[s];
+        }
+        let max_code = card.saturating_sub(1) as u32;
+        let bsi = if build_bsi {
+            let bw = if max_code == 0 {
+                1
+            } else {
+                (32 - max_code.leading_zeros()) as usize
+            };
+            Some(BitSlicedIndex::from_u32(raw.as_slice(), bw))
+        } else {
+            None
+        };
+        (DictCodes::U32(raw), bsi)
+    };
+
+    Ok(ColumnData::DictString {
+        dict: Arc::new(StringDict::new(sorted)),
+        codes,
+        bsi,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
@@ -489,7 +697,7 @@ pub fn compile_columnar_slice(
                 }
                 ColumnData::Bool { bitmap: bm }
             }
-            (ColumnType::U8, ColumnBuffer::U8(vals)) => {
+            (ColumnType::U8 | ColumnType::Char(1), ColumnBuffer::U8(vals)) => {
                 let slice = &vals[start..end];
                 let mut raw = AlignedVec::<u8>::new_zeroed(n);
                 raw.as_mut_slice().copy_from_slice(slice);
@@ -520,7 +728,7 @@ pub fn compile_columnar_slice(
                     eq_bitmaps,
                 }
             }
-            (ColumnType::U16, ColumnBuffer::U16(vals)) => {
+            (ColumnType::U16 | ColumnType::Char(2), ColumnBuffer::U16(vals)) => {
                 let slice = &vals[start..end];
                 let mut raw = AlignedVec::<u16>::new_zeroed(n);
                 raw.as_mut_slice().copy_from_slice(slice);
@@ -537,7 +745,7 @@ pub fn compile_columnar_slice(
                 };
                 ColumnData::U16 { raw, bsi }
             }
-            (ColumnType::U32, ColumnBuffer::U32(vals)) => {
+            (ColumnType::U32 | ColumnType::Char(3..=4), ColumnBuffer::U32(vals)) => {
                 let slice = &vals[start..end];
                 let mut raw = AlignedVec::<u32>::new_zeroed(n);
                 raw.as_mut_slice().copy_from_slice(slice);
@@ -554,7 +762,7 @@ pub fn compile_columnar_slice(
                 };
                 ColumnData::U32 { raw, bsi }
             }
-            (ColumnType::U64, ColumnBuffer::U64(vals)) => {
+            (ColumnType::U64 | ColumnType::Char(5..=8), ColumnBuffer::U64(vals)) => {
                 let slice = &vals[start..end];
                 let mut raw = AlignedVec::<u64>::new_zeroed(n);
                 raw.as_mut_slice().copy_from_slice(slice);
@@ -615,6 +823,14 @@ pub fn compile_columnar_slice(
                 };
                 ColumnData::I64 { raw, bsi }
             }
+            (ColumnType::Varchar(max_len), ColumnBuffer::Str(vals)) => {
+                compile_dict_string_slice(
+                    &spec.name,
+                    *max_len,
+                    spec.build_bsi,
+                    vals[start..end].iter().map(String::as_str),
+                )?
+            }
             _ => return Err(format!("column buffer type mismatch for '{}'", spec.name)),
         };
         seg.add_column(spec.name.clone(), col_data);
@@ -655,10 +871,10 @@ impl StagingLog {
         key: u64,
         updates: Vec<(usize, ScalarValue)>,
     ) -> Result<(), String> {
-        for &(col_idx, val) in &updates {
+        for (col_idx, val) in &updates {
             let spec = schema
                 .columns
-                .get(col_idx)
+                .get(*col_idx)
                 .ok_or_else(|| format!("column index {col_idx} out of bounds"))?;
             if !val.matches_column_type(spec.col_type) {
                 return Err(format!(
@@ -743,7 +959,7 @@ pub fn compile_segment(id: u64, schema: &TableSchema, rows: &[Row]) -> Result<Se
                 }
                 ColumnData::Bool { bitmap: bm }
             }
-            ColumnType::U8 => {
+            ColumnType::U8 | ColumnType::Char(1) => {
                 let mut raw = AlignedVec::<u8>::new_zeroed(n);
                 let mut max_v = 0u8;
                 let dst = raw.as_mut_slice();
@@ -783,7 +999,7 @@ pub fn compile_segment(id: u64, schema: &TableSchema, rows: &[Row]) -> Result<Se
                     eq_bitmaps,
                 }
             }
-            ColumnType::U16 => {
+            ColumnType::U16 | ColumnType::Char(2) => {
                 let mut raw = AlignedVec::<u16>::new_zeroed(n);
                 let mut max_v = 0u16;
                 let dst = raw.as_mut_slice();
@@ -809,7 +1025,7 @@ pub fn compile_segment(id: u64, schema: &TableSchema, rows: &[Row]) -> Result<Se
                 };
                 ColumnData::U16 { raw, bsi }
             }
-            ColumnType::U32 => {
+            ColumnType::U32 | ColumnType::Char(3..=4) => {
                 let mut raw = AlignedVec::<u32>::new_zeroed(n);
                 let mut max_v = 0u32;
                 let dst = raw.as_mut_slice();
@@ -835,7 +1051,7 @@ pub fn compile_segment(id: u64, schema: &TableSchema, rows: &[Row]) -> Result<Se
                 };
                 ColumnData::U32 { raw, bsi }
             }
-            ColumnType::U64 => {
+            ColumnType::U64 | ColumnType::Char(5..=8) => {
                 let mut raw = AlignedVec::<u64>::new_zeroed(n);
                 let mut max_v = 0u64;
                 let dst = raw.as_mut_slice();
@@ -932,6 +1148,28 @@ pub fn compile_segment(id: u64, schema: &TableSchema, rows: &[Row]) -> Result<Se
                 };
                 ColumnData::I64 { raw, bsi }
             }
+            ColumnType::Varchar(max_len) => {
+                let mut refs: Vec<&str> = Vec::with_capacity(n);
+                for row in rows {
+                    if let ScalarValue::Str(s) = &row.values[col_idx] {
+                        refs.push(s.as_str());
+                    } else {
+                        return Err(format!("invalid string value in column {}", spec.name));
+                    }
+                }
+                compile_dict_string_slice(
+                    &spec.name,
+                    max_len,
+                    spec.build_bsi,
+                    refs.into_iter(),
+                )?
+            }
+            ColumnType::Char(_) => {
+                return Err(format!(
+                    "unsupported CHAR width in column '{}'",
+                    spec.name
+                ));
+            }
         };
         seg.add_column(spec.name.clone(), col_data);
     }
@@ -964,6 +1202,10 @@ fn segment_scalar(col: &ColumnData, row: usize) -> ScalarValue {
         ColumnData::I16 { raw, .. } => ScalarValue::I16(raw[row]),
         ColumnData::I32 { raw, .. } => ScalarValue::I32(raw[row]),
         ColumnData::I64 { raw, .. } => ScalarValue::I64(raw[row]),
+        ColumnData::DictString { dict, codes, .. } => {
+            let code = codes.get_code(row);
+            ScalarValue::Str(dict.get(code).unwrap_or("").to_string())
+        }
     }
 }
 
@@ -1024,8 +1266,8 @@ impl ReconcileSource<'_> {
                 }
                 StagedMutation::Patch { updates, .. } => {
                     if let Some(existing) = row {
-                        for &(col_idx, val) in updates {
-                            existing.values[col_idx] = val;
+                        for (col_idx, val) in updates {
+                            existing.values[*col_idx] = val.clone();
                         }
                     }
                 }

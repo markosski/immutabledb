@@ -13,14 +13,14 @@ use crate::sql::{
     parse_sql, ExecutionTier, ParsedSql, PreparedQuery, ProjectionItem, SelectPlan, SqlQueryResult,
 };
 use crate::storage::{
-    ColumnarBatch, Row, ScalarValue, StagedMutation, StagingLog, TableSchema,
-    compile_columnar_slice, reconcile_batches,
+    ColumnType, ColumnarBatch, Row, ScalarValue, StagedMutation, StagingLog, TableSchema,
+    compile_columnar_slice, reconcile_batches, unpack_char_be,
 };
 use crate::zonemap::{ColumnZoneMap, SegmentZoneMap};
 use arc_swap::ArcSwap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -243,6 +243,10 @@ pub struct EngineConfig {
     pub cold_dir: Option<PathBuf>,
     /// Table VRAM residency priority (`Hot`, `Normal`, or `Cold`).
     pub vram_priority: VramPriority,
+    /// When `true`, `OPTIMIZE` keeps segments in Host RAM and uploads only the
+    /// individual `(segment_id, column_name)` buffers touched by queries on demand,
+    /// avoiding VRAM waste on wide tables.
+    pub lazy_column_vram: bool,
     #[cfg(test)]
     pub simulate_vram_in_tests: bool,
 }
@@ -259,6 +263,7 @@ impl Default for EngineConfig {
             cuda_device: 0,
             cold_dir: None,
             vram_priority: VramPriority::Normal,
+            lazy_column_vram: false,
             #[cfg(test)]
             simulate_vram_in_tests: false,
         }
@@ -336,7 +341,10 @@ pub struct ImmutableDb {
     checkpoint_lsn: Mutex<Option<u64>>,
     vram_priority: AtomicU8,
     vram_budget: Arc<VramBudget>,
-    vram_allocations: Mutex<HashMap<u64, usize>>,
+    /// Per-column VRAM residency tracker keyed by `(segment_id, column_name) -> vram_bytes`.
+    column_vram_allocations: Mutex<HashMap<(u64, String), usize>>,
+    /// Per-column access heat for column-level VRAM eviction decisions.
+    column_heat: Mutex<HashMap<(u64, String), u64>>,
     cpu: Mutex<CpuBackend>,
     #[cfg(feature = "cuda")]
     cuda: Option<Mutex<CudaBackend>>,
@@ -346,7 +354,7 @@ pub struct ImmutableDb {
 
 impl Drop for ImmutableDb {
     fn drop(&mut self) {
-        if let Ok(mut allocs) = self.vram_allocations.lock() {
+        if let Ok(mut allocs) = self.column_vram_allocations.lock() {
             let total: usize = allocs.drain().map(|(_, b)| b).sum();
             if total > 0 {
                 self.vram_budget.release(total);
@@ -391,7 +399,8 @@ impl ImmutableDb {
             checkpoint_lsn: Mutex::new(None),
             vram_priority: AtomicU8::new(priority),
             vram_budget,
-            vram_allocations: Mutex::new(HashMap::new()),
+            column_vram_allocations: Mutex::new(HashMap::new()),
+            column_heat: Mutex::new(HashMap::new()),
             cpu: Mutex::new(cpu),
             #[cfg(feature = "cuda")]
             cuda,
@@ -552,13 +561,196 @@ impl ImmutableDb {
     }
 
     pub fn vram_used_bytes(&self) -> usize {
-        self.manifest
-            .load()
-            .segments
-            .iter()
-            .filter(|e| e.tier == ResidencyTier::Vram)
-            .map(|e| e.vram_bytes)
+        self.column_vram_allocations
+            .lock()
+            .expect("column_vram_allocations lock poisoned")
+            .values()
             .sum()
+    }
+
+    /// Names of columns currently resident in VRAM for `segment_id` (sorted).
+    pub fn vram_resident_columns(&self, segment_id: u64) -> Vec<String> {
+        let mut cols: Vec<String> = self
+            .column_vram_allocations
+            .lock()
+            .expect("column_vram_allocations lock poisoned")
+            .keys()
+            .filter(|(sid, _)| *sid == segment_id)
+            .map(|(_, name)| name.clone())
+            .collect();
+        cols.sort();
+        cols
+    }
+
+    /// Evict a single `(segment_id, column)` from VRAM back to Host RAM, releasing its VRAM budget.
+    pub fn evict_vram_column(&self, segment_id: u64, column: &str) -> usize {
+        let freed = self
+            .column_vram_allocations
+            .lock()
+            .expect("column_vram_allocations lock poisoned")
+            .remove(&(segment_id, column.to_string()))
+            .unwrap_or(0);
+        if freed > 0 {
+            self.vram_budget.release(freed);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let mut residents = self.cuda_residents.lock().unwrap();
+            if let Some(res_arc) = residents.get_mut(&segment_id) {
+                if let Some(res) = Arc::get_mut(res_arc) {
+                    res.remove_column(column);
+                    if res.columns.is_empty() {
+                        residents.remove(&segment_id);
+                    }
+                }
+            }
+        }
+        freed
+    }
+
+    /// Ensure the specified `columns` of `segment_id` are resident in VRAM, uploading only
+    /// missing columns on demand and evicting coldest unused columns if needed to stay within
+    /// `VramBudget`. Returns total bytes newly uploaded (or tracked in simulated test mode).
+    pub fn ensure_columns_in_vram(
+        &self,
+        segment_id: u64,
+        columns: &[String],
+    ) -> Result<usize, String> {
+        if self.vram_priority() == VramPriority::Cold || !self.vram_upload_enabled() {
+            return Ok(0);
+        }
+        if columns.is_empty() {
+            return Ok(0);
+        }
+        let manifest = self.manifest.load();
+        let Some(entry) = manifest.segments.iter().find(|e| e.id == segment_id) else {
+            return Err(format!("segment {segment_id} not found"));
+        };
+
+        // Bump per-column heat and determine which columns are missing from VRAM.
+        let missing: Vec<String> = {
+            let allocs = self
+                .column_vram_allocations
+                .lock()
+                .expect("column_vram_allocations lock poisoned");
+            let mut heat = self
+                .column_heat
+                .lock()
+                .expect("column_heat lock poisoned");
+            let mut m = Vec::new();
+            for col in columns {
+                let key = (segment_id, col.clone());
+                *heat.entry(key.clone()).or_insert(0) += 1;
+                if !allocs.contains_key(&key) {
+                    m.push(col.clone());
+                }
+            }
+            m
+        };
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        let seg = entry.load_host_segment()?;
+        let protected: HashSet<(u64, String)> = columns
+            .iter()
+            .map(|c| (segment_id, c.clone()))
+            .collect();
+        #[allow(unused_mut)]
+        let mut uploaded_bytes = 0usize;
+
+        for col_name in &missing {
+            let Some(col_data) = seg.column(col_name) else {
+                continue;
+            };
+            let need = col_data.total_byte_len();
+            if need > self.vram_budget.limit() {
+                continue;
+            }
+            // Evict coldest unprotected columns until `need` fits in `vram_budget`.
+            if !self.vram_budget.try_reserve(need) {
+                self.evict_coldest_columns(need, &protected);
+                if !self.vram_budget.try_reserve(need) {
+                    continue;
+                }
+            }
+
+            #[cfg(feature = "cuda")]
+            if let Some(cuda_lock) = &self.cuda {
+                let cuda = cuda_lock.lock().unwrap();
+                match cuda.upload_column(&seg, col_name) {
+                    Ok((gpu_col, actual_bytes)) => {
+                        self.vram_budget.adjust_reservation(need, actual_bytes);
+                        let mut residents = self.cuda_residents.lock().unwrap();
+                        let res_arc = residents
+                            .entry(segment_id)
+                            .or_insert_with(|| Arc::new(CudaResidentSegment::empty(segment_id, seg.num_rows)));
+                        if let Some(res) = Arc::get_mut(res_arc) {
+                            res.insert_column(col_name.clone(), gpu_col);
+                        }
+                        self.column_vram_allocations
+                            .lock()
+                            .expect("column_vram_allocations lock poisoned")
+                            .insert((segment_id, col_name.clone()), actual_bytes);
+                        uploaded_bytes += actual_bytes;
+                    }
+                    Err(_) => {
+                        self.vram_budget.release(need);
+                    }
+                }
+                continue;
+            }
+
+            #[cfg(all(test, not(feature = "cuda")))]
+            if self.config.simulate_vram_in_tests {
+                self.column_vram_allocations
+                    .lock()
+                    .expect("column_vram_allocations lock poisoned")
+                    .insert((segment_id, col_name.clone()), need);
+                uploaded_bytes += need;
+                continue;
+            }
+
+            self.vram_budget.release(need);
+        }
+
+        Ok(uploaded_bytes)
+    }
+
+    fn evict_coldest_columns(
+        &self,
+        target_bytes: usize,
+        protected: &HashSet<(u64, String)>,
+    ) -> usize {
+        let candidates: Vec<((u64, String), u64, usize)> = {
+            let allocs = self
+                .column_vram_allocations
+                .lock()
+                .expect("column_vram_allocations lock poisoned");
+            let heat = self
+                .column_heat
+                .lock()
+                .expect("column_heat lock poisoned");
+            let mut list: Vec<_> = allocs
+                .iter()
+                .filter(|(k, _)| !protected.contains(*k))
+                .map(|(k, &bytes)| {
+                    let h = heat.get(k).copied().unwrap_or(0);
+                    (k.clone(), h, bytes)
+                })
+                .collect();
+            list.sort_by_key(|((sid, col), h, _)| (*h, *sid, col.clone()));
+            list
+        };
+
+        let mut freed = 0usize;
+        for ((sid, col), _, _) in candidates {
+            freed = freed.saturating_add(self.evict_vram_column(sid, &col));
+            if freed >= target_bytes {
+                break;
+            }
+        }
+        freed
     }
 
     pub fn vram_segment_count(&self) -> usize {
@@ -642,11 +834,11 @@ impl ImmutableDb {
     /// Stage a partial-column `UPDATE` (orthogonal to live queries until `OPTIMIZE`).
     pub fn patch(&self, primary_key: u64, updates: Vec<(usize, ScalarValue)>) -> Result<(), String> {
         // Validate types before persisting to WAL.
-        for &(col_idx, val) in &updates {
+        for (col_idx, val) in &updates {
             let spec = self
                 .schema
                 .columns
-                .get(col_idx)
+                .get(*col_idx)
                 .ok_or_else(|| format!("column index {col_idx} out of bounds"))?;
             if !val.matches_column_type(spec.col_type) {
                 return Err(format!(
@@ -1158,6 +1350,7 @@ impl ImmutableDb {
         candidates.sort_by_key(|e| (std::cmp::Reverse(e.heat()), e.id));
 
         let mut promoted_map: HashMap<u64, usize> = HashMap::new();
+        #[allow(unused_mut)]
         let mut uploaded_bytes = 0usize;
 
         for cand in candidates {
@@ -1415,7 +1608,7 @@ impl ImmutableDb {
         est_bytes: usize,
         pending_release_bytes: usize,
     ) -> Result<(ResidencyTier, usize), String> {
-        if self.vram_priority() == VramPriority::Cold {
+        if self.vram_priority() == VramPriority::Cold || self.config.lazy_column_vram {
             return Ok((ResidencyTier::HostRam, 0));
         }
 
@@ -1432,14 +1625,19 @@ impl ImmutableDb {
                             let actual_vram = resident.vram_bytes;
                             self.vram_budget
                                 .adjust_reservation(est_bytes, actual_vram);
+                            {
+                                let mut allocs = self
+                                    .column_vram_allocations
+                                    .lock()
+                                    .expect("column_vram_allocations lock poisoned");
+                                for (col_name, col) in &resident.columns {
+                                    allocs.insert((seg.id, col_name.clone()), col.vram_bytes());
+                                }
+                            }
                             self.cuda_residents
                                 .lock()
                                 .unwrap()
                                 .insert(seg.id, Arc::new(resident));
-                            self.vram_allocations
-                                .lock()
-                                .unwrap()
-                                .insert(seg.id, actual_vram);
                             return Ok((ResidencyTier::Vram, actual_vram));
                         }
                         Ok(None) => {
@@ -1461,10 +1659,13 @@ impl ImmutableDb {
                     .vram_budget
                     .try_reserve_with_credit(est_bytes, pending_release_bytes)
             {
-                self.vram_allocations
+                let mut allocs = self
+                    .column_vram_allocations
                     .lock()
-                    .unwrap()
-                    .insert(seg.id, est_bytes);
+                    .expect("column_vram_allocations lock poisoned");
+                for (col_name, col) in &seg.columns {
+                    allocs.insert((seg.id, col_name.clone()), col.total_byte_len());
+                }
                 return Ok((ResidencyTier::Vram, est_bytes));
             }
         }
@@ -1538,8 +1739,30 @@ impl ImmutableDb {
     }
 
     fn reclaim_vram_only(&self, segment_id: u64) {
-        if let Some(bytes) = self.vram_allocations.lock().unwrap().remove(&segment_id) {
-            self.vram_budget.release(bytes);
+        let mut freed = 0usize;
+        {
+            let mut allocs = self
+                .column_vram_allocations
+                .lock()
+                .expect("column_vram_allocations lock poisoned");
+            allocs.retain(|(sid, _), bytes| {
+                if *sid == segment_id {
+                    freed = freed.saturating_add(*bytes);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        {
+            let mut heat = self
+                .column_heat
+                .lock()
+                .expect("column_heat lock poisoned");
+            heat.retain(|(sid, _), _| *sid != segment_id);
+        }
+        if freed > 0 {
+            self.vram_budget.release(freed);
         }
         #[cfg(feature = "cuda")]
         {
@@ -1682,6 +1905,47 @@ impl ImmutableDb {
         let bound_group_by = plan.bind_group_by(&self.schema, params)?;
         let bound_aggs = plan.bind_aggs(&self.schema, params)?;
 
+        // Determine per-group-key and per-agg string types for cross-segment dictionary remapping
+        // and final CHAR(N) / VARCHAR formatting.
+        let group_str_types: Vec<Option<ColumnType>> = bound_group_by
+            .iter()
+            .map(|g| {
+                let col_name = g.as_simple_column()?;
+                let ct = self
+                    .schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == col_name)?
+                    .col_type;
+                if ct.is_string() { Some(ct) } else { None }
+            })
+            .collect();
+        let agg_str_types: Vec<Option<ColumnType>> = bound_aggs
+            .iter()
+            .map(|a| {
+                if !matches!(a.kind, AggKind::Min | AggKind::Max) {
+                    return None;
+                }
+                let col_name = a.expr.as_ref()?.as_simple_column()?;
+                let ct = self
+                    .schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == col_name)?
+                    .col_type;
+                if ct.is_string() { Some(ct) } else { None }
+            })
+            .collect();
+        let has_dict_strings = group_str_types
+            .iter()
+            .any(|t| matches!(t, Some(ColumnType::Varchar(_))))
+            || agg_str_types
+                .iter()
+                .any(|t| matches!(t, Some(ColumnType::Varchar(_))));
+
+        let required_cols =
+            collect_query_columns(bound_filter.as_ref(), &bound_group_by, &bound_aggs);
+
         let manifest = self.manifest.load();
         let total_segments = manifest.segments.len();
 
@@ -1698,61 +1962,151 @@ impl ImmutableDb {
                 }
             }
             entry.heat.fetch_add(1, Ordering::Relaxed);
-            match entry.tier {
-                ResidencyTier::Vram if self.cuda_active() => gpu_entries.push(Arc::clone(entry)),
-                ResidencyTier::Disk => {
-                    disk_segments += 1;
-                    cpu_entries.push(Arc::clone(entry));
+            if self.config.lazy_column_vram
+                && self.vram_upload_enabled()
+                && self.vram_priority() != VramPriority::Cold
+            {
+                let _ = self.ensure_columns_in_vram(entry.id, &required_cols);
+            }
+            let use_gpu = if self.cuda_active() {
+                if entry.tier == ResidencyTier::Vram {
+                    true
+                } else if self.config.lazy_column_vram {
+                    let allocs = self
+                        .column_vram_allocations
+                        .lock()
+                        .expect("column_vram_allocations lock poisoned");
+                    !required_cols.is_empty()
+                        && required_cols
+                            .iter()
+                            .all(|c| allocs.contains_key(&(entry.id, c.clone())))
+                } else {
+                    false
                 }
-                _ => cpu_entries.push(Arc::clone(entry)),
+            } else {
+                false
+            };
+
+            if use_gpu {
+                gpu_entries.push(Arc::clone(entry));
+            } else if entry.tier == ResidencyTier::Disk {
+                disk_segments += 1;
+                cpu_entries.push(Arc::clone(entry));
+            } else {
+                cpu_entries.push(Arc::clone(entry));
             }
         }
 
         let gpu_count = gpu_entries.len();
         let cpu_count = cpu_entries.len();
 
-        let (gpu_out, cpu_out) = std::thread::scope(|s| {
-            let gpu_handle = if !gpu_entries.is_empty() {
-                Some(s.spawn(|| {
-                    self.execute_gpu_aggs_batch(
-                        &gpu_entries,
+        let mut string_interner = QueryStringInterner::default();
+        let mut merged = if has_dict_strings {
+            // Execute per-segment so each segment's independent StringDict codes are
+            // remapped into `string_interner` (and MIN/MAX into MinStr/MaxStr) before merge.
+            let mut acc = empty_agg_output();
+            for entry in &gpu_entries {
+                let seg = entry.load_host_segment()?;
+                let seg_out = self.execute_gpu_aggs_batch(
+                    std::slice::from_ref(entry),
+                    bound_filter.as_ref(),
+                    &bound_group_by,
+                    &bound_aggs,
+                    strategy,
+                )?;
+                let remapped = remap_segment_dict_strings(
+                    seg_out,
+                    &seg,
+                    &bound_group_by,
+                    &group_str_types,
+                    &bound_aggs,
+                    &agg_str_types,
+                    &mut string_interner,
+                );
+                merge_agg_outputs(&mut acc, remapped);
+            }
+            // Run CPU segments in parallel, then remap & merge deterministically.
+            let cpu_per_seg: Vec<(Arc<Segment>, SegmentAggOutput)> = cpu_entries
+                .par_iter()
+                .map(|entry| -> Result<_, String> {
+                    let seg = entry.load_host_segment()?;
+                    let mut cpu = CpuBackend::new(self.config.cache_policy);
+                    let res = CpuResidentSegment {
+                        segment: Arc::clone(&seg),
+                    };
+                    let out = cpu.execute_aggs(
+                        &res,
+                        bound_filter.as_ref(),
+                        &bound_group_by,
+                        &bound_aggs,
+                        strategy,
+                    )?;
+                    Ok((seg, out))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for (seg, seg_out) in cpu_per_seg {
+                let remapped = remap_segment_dict_strings(
+                    seg_out,
+                    &seg,
+                    &bound_group_by,
+                    &group_str_types,
+                    &bound_aggs,
+                    &agg_str_types,
+                    &mut string_interner,
+                );
+                merge_agg_outputs(&mut acc, remapped);
+            }
+            acc
+        } else {
+            let (gpu_out, cpu_out) = std::thread::scope(|s| {
+                let gpu_handle = if !gpu_entries.is_empty() {
+                    Some(s.spawn(|| {
+                        self.execute_gpu_aggs_batch(
+                            &gpu_entries,
+                            bound_filter.as_ref(),
+                            &bound_group_by,
+                            &bound_aggs,
+                            strategy,
+                        )
+                    }))
+                } else {
+                    None
+                };
+
+                let cpu_res = if !cpu_entries.is_empty() {
+                    self.execute_cpu_aggs_batch(
+                        &cpu_entries,
                         bound_filter.as_ref(),
                         &bound_group_by,
                         &bound_aggs,
                         strategy,
                     )
-                }))
-            } else {
-                None
-            };
+                } else {
+                    Ok(empty_agg_output())
+                };
 
-            let cpu_res = if !cpu_entries.is_empty() {
-                self.execute_cpu_aggs_batch(
-                    &cpu_entries,
-                    bound_filter.as_ref(),
-                    &bound_group_by,
-                    &bound_aggs,
-                    strategy,
-                )
-            } else {
-                Ok(empty_agg_output())
-            };
+                let gpu_res = match gpu_handle {
+                    Some(h) => h.join().unwrap_or_else(|_| Err("GPU worker thread panicked".into())),
+                    None => Ok(empty_agg_output()),
+                };
+                (gpu_res, cpu_res)
+            });
 
-            let gpu_res = match gpu_handle {
-                Some(h) => h.join().unwrap_or_else(|_| Err("GPU worker thread panicked".into())),
-                None => Ok(empty_agg_output()),
-            };
-            (gpu_res, cpu_res)
-        });
-
-        let mut merged = gpu_out?;
-        merge_agg_outputs(&mut merged, cpu_out?);
+            let mut acc = gpu_out?;
+            merge_agg_outputs(&mut acc, cpu_out?);
+            acc
+        };
 
         // For ungrouped SQL aggregates, always emit 1 row even when 0 segments/rows matched.
         if plan.group_by.is_empty() && merged.groups.is_empty() {
             let empty_states = bound_aggs
                 .iter()
-                .map(|a| PartialAggState::empty(a.kind))
+                .enumerate()
+                .map(|(i, a)| match (a.kind, agg_str_types[i]) {
+                    (AggKind::Min, Some(ColumnType::Varchar(_))) => PartialAggState::MinStr(None),
+                    (AggKind::Max, Some(ColumnType::Varchar(_))) => PartialAggState::MaxStr(None),
+                    _ => PartialAggState::empty(a.kind),
+                })
                 .collect();
             merged.groups.insert(Vec::new(), empty_states);
         }
@@ -1776,9 +2130,26 @@ impl ImmutableDb {
                     .iter()
                     .map(|p| match p {
                         ProjectionItem::GroupCol { group_idx, .. } => {
-                            AggValue::Int(gkey[*group_idx])
+                            let raw_v = gkey[*group_idx];
+                            match group_str_types[*group_idx] {
+                                Some(ColumnType::Char(len)) => {
+                                    AggValue::Str(unpack_char_be(raw_v as u64, len))
+                                }
+                                Some(ColumnType::Varchar(_)) => {
+                                    AggValue::Str(string_interner.resolve(raw_v).to_string())
+                                }
+                                _ => AggValue::Int(raw_v),
+                            }
                         }
-                        ProjectionItem::Agg { agg_idx, .. } => states[*agg_idx].finalize(),
+                        ProjectionItem::Agg { agg_idx, .. } => {
+                            let val = states[*agg_idx].finalize();
+                            match (agg_str_types[*agg_idx], val) {
+                                (Some(ColumnType::Char(len)), AggValue::Int(v)) => {
+                                    AggValue::Str(unpack_char_be(v as u64, len))
+                                }
+                                (_, other) => other,
+                            }
+                        }
                         ProjectionItem::Column { .. } | ProjectionItem::Expr { .. } => {
                             unreachable!("row projections are handled by execute_row_scan_plan")
                         }
@@ -1864,15 +2235,23 @@ impl ImmutableDb {
             .collect();
 
         // Pre-bind any arithmetic projection expressions once.
-        enum PreparedProj {
-            Col(String),
-            Expr(BoundExpr),
-        }
         let prepared_projs: Vec<PreparedProj> = plan
             .projections
             .iter()
             .map(|p| match p {
-                ProjectionItem::Column { column, .. } => Ok(PreparedProj::Col(column.clone())),
+                ProjectionItem::Column { column, .. } => {
+                    let ct = self
+                        .schema
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *column)
+                        .map(|c| c.col_type)
+                        .ok_or_else(|| format!("unknown column '{column}'"))?;
+                    Ok(PreparedProj::Col {
+                        name: column.clone(),
+                        col_type: ct,
+                    })
+                }
                 ProjectionItem::Expr { expr, .. } => {
                     Ok(PreparedProj::Expr(expr.bind(AggKind::Sum, &self.schema, params)?))
                 }
@@ -1906,18 +2285,166 @@ impl ImmutableDb {
         }
 
         let has_order = !plan.order_by.is_empty();
-        let can_early_stop = !has_order;
-        let top_k_compact_threshold = fetch_limit.saturating_mul(4).max(4096);
 
         let mut pruned_segments = 0usize;
         let mut cpu_segments = 0usize;
         let mut disk_segments = 0usize;
         let mut cache_hits = 0u64;
         let mut cache_misses = 0u64;
-        let mut rows: Vec<Vec<AggValue>> = Vec::with_capacity(fetch_limit.min(16_384));
 
-        let sort_rows = |rows: &mut Vec<Vec<AggValue>>| {
-            rows.sort_by(|a, b| {
+        let eval_proj_val = |col_or_expr: &BoundSegProj<'_>, row_idx: usize| -> AggValue {
+            match col_or_expr {
+                BoundSegProj::Col { col, col_type } => match (col, *col_type) {
+                    (crate::segment::ColumnData::Bool { bitmap }, _) => {
+                        AggValue::Bool(bitmap.get(row_idx))
+                    }
+                    (crate::segment::ColumnData::U8 { raw, .. }, ColumnType::Char(len)) => {
+                        AggValue::Str(unpack_char_be(u64::from(raw.as_slice()[row_idx]), len))
+                    }
+                    (crate::segment::ColumnData::U16 { raw, .. }, ColumnType::Char(len)) => {
+                        AggValue::Str(unpack_char_be(u64::from(raw.as_slice()[row_idx]), len))
+                    }
+                    (crate::segment::ColumnData::U32 { raw, .. }, ColumnType::Char(len)) => {
+                        AggValue::Str(unpack_char_be(u64::from(raw.as_slice()[row_idx]), len))
+                    }
+                    (crate::segment::ColumnData::U64 { raw, .. }, ColumnType::Char(len)) => {
+                        AggValue::Str(unpack_char_be(raw.as_slice()[row_idx], len))
+                    }
+                    (crate::segment::ColumnData::U8 { raw, .. }, _) => {
+                        AggValue::Int(raw.as_slice()[row_idx] as i64)
+                    }
+                    (crate::segment::ColumnData::U16 { raw, .. }, _) => {
+                        AggValue::Int(raw.as_slice()[row_idx] as i64)
+                    }
+                    (crate::segment::ColumnData::U32 { raw, .. }, _) => {
+                        AggValue::Int(raw.as_slice()[row_idx] as i64)
+                    }
+                    (crate::segment::ColumnData::U64 { raw, .. }, _) => {
+                        AggValue::Int(raw.as_slice()[row_idx] as i64)
+                    }
+                    (crate::segment::ColumnData::I8 { raw, .. }, _) => {
+                        AggValue::Int(i64::from(raw.as_slice()[row_idx]))
+                    }
+                    (crate::segment::ColumnData::I16 { raw, .. }, _) => {
+                        AggValue::Int(i64::from(raw.as_slice()[row_idx]))
+                    }
+                    (crate::segment::ColumnData::I32 { raw, .. }, _) => {
+                        AggValue::Int(i64::from(raw.as_slice()[row_idx]))
+                    }
+                    (crate::segment::ColumnData::I64 { raw, .. }, _) => {
+                        AggValue::Int(raw.as_slice()[row_idx])
+                    }
+                    (crate::segment::ColumnData::DictString { dict, codes, .. }, _) => {
+                        let code = codes.get_code(row_idx);
+                        AggValue::Str(dict.get(code).unwrap_or("").to_string())
+                    }
+                },
+                BoundSegProj::Expr { bound, cols } => AggValue::Int(eval_norm_row(
+                    &bound.shape.body,
+                    cols,
+                    &bound.consts,
+                    row_idx,
+                )),
+            }
+        };
+
+        let mut rows: Vec<Vec<AggValue>> = if has_order {
+            // Bounded Top-K ORDER BY ... LIMIT N via parallel per-segment binary heaps:
+            // each segment maintains an O(K) max-heap of its best K rows, evaluating only
+            // ORDER BY keys before materializing the full row.
+            let mut active_entries: Vec<Arc<SegmentEntry>> = Vec::new();
+            for entry in &manifest.segments {
+                if let Some(f) = &bound_filter {
+                    if !entry.zone_map.may_match_filter(f) {
+                        pruned_segments += 1;
+                        continue;
+                    }
+                }
+                entry.heat.fetch_add(1, Ordering::Relaxed);
+                if entry.tier == ResidencyTier::Disk {
+                    disk_segments += 1;
+                }
+                cpu_segments += 1;
+                active_entries.push(Arc::clone(entry));
+            }
+
+            let order_asc: Vec<bool> = plan.order_by.iter().map(|ob| ob.asc).collect();
+            let order_indices: Vec<usize> = plan.order_by.iter().map(|ob| ob.col_idx).collect();
+
+            let seg_results: Vec<(Vec<Vec<AggValue>>, u64, u64)> = active_entries
+                .par_iter()
+                .map(|entry| -> Result<_, String> {
+                    let seg = entry.load_host_segment()?;
+                    let (mask, h, mi) = match &bound_filter {
+                        Some(f) => {
+                            let mut cpu = self.cpu.lock().unwrap();
+                            let (m, h, mi) = cpu.eval_filter(&seg, f, strategy)?;
+                            (Some(m), h, mi)
+                        }
+                        None => (None, 0, 0),
+                    };
+                    let seg_projs = bind_seg_projs(&prepared_projs, &seg)?;
+                    let mut heap: BinaryHeap<TopKRow> =
+                        BinaryHeap::with_capacity(fetch_limit.min(4096) + 1);
+
+                    let mut consider = |row_idx: usize| {
+                        let keys: Vec<AggValue> = order_indices
+                            .iter()
+                            .map(|&ci| eval_proj_val(&seg_projs[ci], row_idx))
+                            .collect();
+                        if heap.len() == fetch_limit {
+                            if let Some(worst) = heap.peek() {
+                                if cmp_topk_keys(&keys, &worst.keys, &order_asc)
+                                    != std::cmp::Ordering::Less
+                                {
+                                    return;
+                                }
+                            }
+                            heap.pop();
+                        }
+                        let full_row: Vec<AggValue> = seg_projs
+                            .iter()
+                            .map(|p| eval_proj_val(p, row_idx))
+                            .collect();
+                        heap.push(TopKRow {
+                            keys,
+                            asc: order_asc.clone(),
+                            row: full_row,
+                        });
+                    };
+
+                    match mask {
+                        Some(bm) => {
+                            for (w_idx, &word) in bm.words().iter().enumerate() {
+                                let mut w = word;
+                                let base = w_idx << 6;
+                                while w != 0 {
+                                    let tz = w.trailing_zeros() as usize;
+                                    consider(base + tz);
+                                    w &= w - 1;
+                                }
+                            }
+                        }
+                        None => {
+                            for row_idx in 0..seg.num_rows {
+                                consider(row_idx);
+                            }
+                        }
+                    }
+
+                    let mut out: Vec<TopKRow> = heap.into_vec();
+                    out.sort_unstable();
+                    Ok((out.into_iter().map(|t| t.row).collect(), h, mi))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut merged_rows = Vec::with_capacity(fetch_limit.min(16_384));
+            for (mut seg_rows, h, mi) in seg_results {
+                cache_hits += h;
+                cache_misses += mi;
+                merged_rows.append(&mut seg_rows);
+            }
+            merged_rows.sort_by(|a, b| {
                 for ob in &plan.order_by {
                     let ord = cmp_agg_value(&a[ob.col_idx], &b[ob.col_idx]);
                     if ord != std::cmp::Ordering::Equal {
@@ -1926,151 +2453,70 @@ impl ImmutableDb {
                 }
                 std::cmp::Ordering::Equal
             });
+            merged_rows
+        } else {
+            let mut out_rows: Vec<Vec<AggValue>> = Vec::with_capacity(fetch_limit.min(16_384));
+            for entry in &manifest.segments {
+                if out_rows.len() >= fetch_limit {
+                    break;
+                }
+                if let Some(f) = &bound_filter {
+                    if !entry.zone_map.may_match_filter(f) {
+                        pruned_segments += 1;
+                        continue;
+                    }
+                }
+
+                entry.heat.fetch_add(1, Ordering::Relaxed);
+                if entry.tier == ResidencyTier::Disk {
+                    disk_segments += 1;
+                }
+                cpu_segments += 1;
+
+                let seg = entry.load_host_segment()?;
+                let mask = match &bound_filter {
+                    Some(f) => {
+                        let mut cpu = self.cpu.lock().unwrap();
+                        let (m, h, mi) = cpu.eval_filter(&seg, f, strategy)?;
+                        cache_hits += h;
+                        cache_misses += mi;
+                        Some(m)
+                    }
+                    None => None,
+                };
+
+                let seg_projs = bind_seg_projs(&prepared_projs, &seg)?;
+                let mut push_row = |row_idx: usize| -> bool {
+                    out_rows.push(seg_projs.iter().map(|p| eval_proj_val(p, row_idx)).collect());
+                    out_rows.len() >= fetch_limit
+                };
+
+                match mask {
+                    Some(bm) => {
+                        'words: for (w_idx, &word) in bm.words().iter().enumerate() {
+                            let mut w = word;
+                            let base = w_idx << 6;
+                            while w != 0 {
+                                let tz = w.trailing_zeros() as usize;
+                                if push_row(base + tz) {
+                                    break 'words;
+                                }
+                                w &= w - 1;
+                            }
+                        }
+                    }
+                    None => {
+                        for row_idx in 0..seg.num_rows {
+                            if push_row(row_idx) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            out_rows
         };
 
-        for entry in &manifest.segments {
-            if can_early_stop && rows.len() >= fetch_limit {
-                break;
-            }
-            if let Some(f) = &bound_filter {
-                if !entry.zone_map.may_match_filter(f) {
-                    pruned_segments += 1;
-                    continue;
-                }
-            }
-
-            entry.heat.fetch_add(1, Ordering::Relaxed);
-            if entry.tier == ResidencyTier::Disk {
-                disk_segments += 1;
-            }
-            cpu_segments += 1;
-
-            let seg = entry.load_host_segment()?;
-            let mask = match &bound_filter {
-                Some(f) => {
-                    let mut cpu = self.cpu.lock().unwrap();
-                    let (m, h, mi) = cpu.eval_filter(&seg, f, strategy)?;
-                    cache_hits += h;
-                    cache_misses += mi;
-                    Some(m)
-                }
-                None => None,
-            };
-
-            enum BoundSegProj<'a> {
-                Col(&'a crate::segment::ColumnData),
-                Expr {
-                    bound: &'a BoundExpr,
-                    cols: Vec<&'a crate::segment::ColumnData>,
-                },
-            }
-
-            let seg_projs: Vec<BoundSegProj<'_>> = prepared_projs
-                .iter()
-                .map(|p| match p {
-                    PreparedProj::Col(name) => {
-                        let col = seg
-                            .column(name)
-                            .ok_or_else(|| format!("column '{name}' not found in segment"))?;
-                        Ok(BoundSegProj::Col(col))
-                    }
-                    PreparedProj::Expr(bound) => {
-                        let cols = bound
-                            .col_names
-                            .iter()
-                            .map(|name| {
-                                seg.column(name)
-                                    .ok_or_else(|| format!("column '{name}' not found in segment"))
-                            })
-                            .collect::<Result<Vec<_>, String>>()?;
-                        Ok(BoundSegProj::Expr { bound, cols })
-                    }
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-
-            let materialize_row = |row_idx: usize| -> Vec<AggValue> {
-                seg_projs
-                    .iter()
-                    .map(|p| match p {
-                        BoundSegProj::Col(col) => match col {
-                            crate::segment::ColumnData::Bool { bitmap } => {
-                                AggValue::Bool(bitmap.get(row_idx))
-                            }
-                            crate::segment::ColumnData::U8 { raw, .. } => {
-                                AggValue::Int(raw.as_slice()[row_idx] as i64)
-                            }
-                            crate::segment::ColumnData::U16 { raw, .. } => {
-                                AggValue::Int(raw.as_slice()[row_idx] as i64)
-                            }
-                            crate::segment::ColumnData::U32 { raw, .. } => {
-                                AggValue::Int(raw.as_slice()[row_idx] as i64)
-                            }
-                            crate::segment::ColumnData::U64 { raw, .. } => {
-                                AggValue::Int(raw.as_slice()[row_idx] as i64)
-                            }
-                            crate::segment::ColumnData::I8 { raw, .. } => {
-                                AggValue::Int(i64::from(raw.as_slice()[row_idx]))
-                            }
-                            crate::segment::ColumnData::I16 { raw, .. } => {
-                                AggValue::Int(i64::from(raw.as_slice()[row_idx]))
-                            }
-                            crate::segment::ColumnData::I32 { raw, .. } => {
-                                AggValue::Int(i64::from(raw.as_slice()[row_idx]))
-                            }
-                            crate::segment::ColumnData::I64 { raw, .. } => {
-                                AggValue::Int(raw.as_slice()[row_idx])
-                            }
-                        },
-                        BoundSegProj::Expr { bound, cols } => AggValue::Int(eval_norm_row(
-                            &bound.shape.body,
-                            cols,
-                            &bound.consts,
-                            row_idx,
-                        )),
-                    })
-                    .collect()
-            };
-
-            let mut push_row = |row_idx: usize| -> bool {
-                rows.push(materialize_row(row_idx));
-                if can_early_stop && rows.len() >= fetch_limit {
-                    return true;
-                }
-                if has_order && rows.len() >= top_k_compact_threshold {
-                    sort_rows(&mut rows);
-                    rows.truncate(fetch_limit);
-                }
-                false
-            };
-
-            match mask {
-                Some(bm) => {
-                    'words: for (w_idx, &word) in bm.words().iter().enumerate() {
-                        let mut w = word;
-                        let base = w_idx << 6;
-                        while w != 0 {
-                            let tz = w.trailing_zeros() as usize;
-                            let row_idx = base + tz;
-                            if push_row(row_idx) {
-                                break 'words;
-                            }
-                            w &= w - 1;
-                        }
-                    }
-                }
-                None => {
-                    for row_idx in 0..seg.num_rows {
-                        if push_row(row_idx) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if has_order {
-            sort_rows(&mut rows);
-        }
         if offset > 0 {
             if offset >= rows.len() {
                 rows.clear();
@@ -2336,6 +2782,7 @@ fn cmp_agg_value(a: &AggValue, b: &AggValue) -> std::cmp::Ordering {
     match (a, b) {
         (AggValue::Int(x), AggValue::Int(y)) => x.cmp(y),
         (AggValue::Bool(x), AggValue::Bool(y)) => x.cmp(y),
+        (AggValue::Str(x), AggValue::Str(y)) => x.cmp(y),
         (AggValue::Float(x), AggValue::Float(y)) => {
             x.partial_cmp(y).unwrap_or(Ordering::Equal)
         }
@@ -2356,7 +2803,228 @@ fn cmp_agg_value(a: &AggValue, b: &AggValue) -> std::cmp::Ordering {
         (AggValue::Null, AggValue::Null) => Ordering::Equal,
         (AggValue::Null, _) => Ordering::Greater,
         (_, AggValue::Null) => Ordering::Less,
+        (AggValue::Str(x), other) => x.cmp(&other.to_string()),
+        (other, AggValue::Str(y)) => other.to_string().cmp(y),
     }
+}
+
+enum PreparedProj {
+    Col { name: String, col_type: ColumnType },
+    Expr(BoundExpr),
+}
+
+enum BoundSegProj<'a> {
+    Col {
+        col: &'a crate::segment::ColumnData,
+        col_type: ColumnType,
+    },
+    Expr {
+        bound: &'a BoundExpr,
+        cols: Vec<&'a crate::segment::ColumnData>,
+    },
+}
+
+fn bind_seg_projs<'a>(
+    prepared_projs: &'a [PreparedProj],
+    seg: &'a Segment,
+) -> Result<Vec<BoundSegProj<'a>>, String> {
+    prepared_projs
+        .iter()
+        .map(|p| match p {
+            PreparedProj::Col { name, col_type } => {
+                let col = seg
+                    .column(name)
+                    .ok_or_else(|| format!("column '{name}' not found in segment"))?;
+                Ok(BoundSegProj::Col {
+                    col,
+                    col_type: *col_type,
+                })
+            }
+            PreparedProj::Expr(bound) => {
+                let cols = bound
+                    .col_names
+                    .iter()
+                    .map(|name| {
+                        seg.column(name)
+                            .ok_or_else(|| format!("column '{name}' not found in segment"))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(BoundSegProj::Expr { bound, cols })
+            }
+        })
+        .collect()
+}
+
+fn cmp_topk_keys(a: &[AggValue], b: &[AggValue], asc: &[bool]) -> std::cmp::Ordering {
+    for ((ka, kb), &is_asc) in a.iter().zip(b.iter()).zip(asc.iter()) {
+        let ord = cmp_agg_value(ka, kb);
+        if ord != std::cmp::Ordering::Equal {
+            return if is_asc { ord } else { ord.reverse() };
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+struct TopKRow {
+    keys: Vec<AggValue>,
+    asc: Vec<bool>,
+    row: Vec<AggValue>,
+}
+
+impl PartialEq for TopKRow {
+    fn eq(&self, other: &Self) -> bool {
+        cmp_topk_keys(&self.keys, &other.keys, &self.asc) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for TopKRow {}
+
+impl PartialOrd for TopKRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopKRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Max-heap keeps the WORST (largest in sort order) item at the top so we can pop it.
+        cmp_topk_keys(&self.keys, &other.keys, &self.asc)
+    }
+}
+
+#[derive(Default)]
+struct QueryStringInterner {
+    to_id: HashMap<String, i64>,
+    strings: Vec<String>,
+}
+
+impl QueryStringInterner {
+    fn intern(&mut self, s: &str) -> i64 {
+        if let Some(&id) = self.to_id.get(s) {
+            return id;
+        }
+        let id = self.strings.len() as i64;
+        self.strings.push(s.to_string());
+        self.to_id.insert(s.to_string(), id);
+        id
+    }
+
+    fn resolve(&self, id: i64) -> &str {
+        self.strings
+            .get(id as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+fn remap_segment_dict_strings(
+    mut out: SegmentAggOutput,
+    seg: &Segment,
+    group_by: &[crate::expr::BoundGroupKey],
+    group_str_types: &[Option<ColumnType>],
+    aggs: &[AggPlanItem],
+    agg_str_types: &[Option<ColumnType>],
+    interner: &mut QueryStringInterner,
+) -> SegmentAggOutput {
+    let group_dicts: Vec<Option<&crate::segment::StringDict>> = group_by
+        .iter()
+        .zip(group_str_types.iter())
+        .map(|(g, ct)| {
+            if !matches!(ct, Some(ColumnType::Varchar(_))) {
+                return None;
+            }
+            let col_name = g.as_simple_column()?;
+            match seg.column(col_name)? {
+                crate::segment::ColumnData::DictString { dict, .. } => Some(dict.as_ref()),
+                _ => None,
+            }
+        })
+        .collect();
+
+    let agg_dicts: Vec<Option<&crate::segment::StringDict>> = aggs
+        .iter()
+        .zip(agg_str_types.iter())
+        .map(|(a, ct)| {
+            if !matches!(ct, Some(ColumnType::Varchar(_))) {
+                return None;
+            }
+            let col_name = a.expr.as_ref()?.as_simple_column()?;
+            match seg.column(col_name)? {
+                crate::segment::ColumnData::DictString { dict, .. } => Some(dict.as_ref()),
+                _ => None,
+            }
+        })
+        .collect();
+
+    let old_groups = std::mem::take(&mut out.groups);
+    let mut new_groups = HashMap::with_capacity(old_groups.len());
+    for (mut gkey, mut states) in old_groups {
+        for (i, d_opt) in group_dicts.iter().enumerate() {
+            if let Some(dict) = d_opt {
+                let s = dict.get(gkey[i] as u32).unwrap_or("");
+                gkey[i] = interner.intern(s);
+            }
+        }
+        for (i, d_opt) in agg_dicts.iter().enumerate() {
+            if let Some(dict) = d_opt {
+                states[i] = match states[i] {
+                    PartialAggState::Min(Some(code)) => {
+                        PartialAggState::MinStr(dict.get(code as u32).map(ToOwned::to_owned))
+                    }
+                    PartialAggState::Min(None) => PartialAggState::MinStr(None),
+                    PartialAggState::Max(Some(code)) => {
+                        PartialAggState::MaxStr(dict.get(code as u32).map(ToOwned::to_owned))
+                    }
+                    PartialAggState::Max(None) => PartialAggState::MaxStr(None),
+                    ref other => other.clone(),
+                };
+            }
+        }
+        new_groups.insert(gkey, states);
+    }
+    out.groups = new_groups;
+    out
+}
+
+fn collect_filter_columns(filter: &Filter, out: &mut Vec<String>) {
+    match filter {
+        Filter::Pred(p) => {
+            let name = p.column();
+            if !out.iter().any(|c| c == name) {
+                out.push(name.to_string());
+            }
+        }
+        Filter::And(cs) | Filter::Or(cs) => {
+            for c in cs {
+                collect_filter_columns(c, out);
+            }
+        }
+        Filter::Not(inner) => collect_filter_columns(inner, out),
+    }
+}
+
+fn collect_query_columns(
+    filter: Option<&Filter>,
+    group_by: &[crate::expr::BoundGroupKey],
+    aggs: &[AggPlanItem],
+) -> Vec<String> {
+    let mut cols = Vec::new();
+    if let Some(f) = filter {
+        collect_filter_columns(f, &mut cols);
+    }
+    for g in group_by {
+        for c in &g.col_names {
+            if !cols.contains(c) {
+                cols.push(c.clone());
+            }
+        }
+    }
+    for a in aggs {
+        if let Some(e) = &a.expr {
+            e.referenced_columns(&mut cols);
+        }
+    }
+    cols
 }
 
 #[cfg(test)]
@@ -2742,5 +3410,82 @@ mod tests {
             panic!("expected query response");
         };
         assert_eq!(r_explicit.rows.len(), 1_200);
+    }
+
+    #[test]
+    fn per_column_vram_residency_uploads_on_demand_and_evicts_coldest_columns() {
+        let schema = TableSchema::new(
+            "id",
+            vec![
+                ColumnSpec::u32("id", false),
+                ColumnSpec::u32("col_a", false),
+                ColumnSpec::u32("col_b", false),
+                ColumnSpec::u32("col_c", false),
+            ],
+        )
+        .unwrap();
+
+        // 1024 rows * 4 bytes/col = 4096 bytes per column (16384 bytes for full segment).
+        // Set VRAM budget to 9000 bytes: fits 2 columns (8192 B), CANNOT fit 3 columns (12288 B).
+        let config = EngineConfig {
+            target_segment_rows: 1_024,
+            vram_budget_bytes: 9_000,
+            enable_cuda: false,
+            lazy_column_vram: true,
+            simulate_vram_in_tests: true,
+            ..Default::default()
+        };
+        let budget = Arc::new(VramBudget::new(config.vram_budget_bytes));
+        let db = ImmutableDb::new_with_budget(schema, config, Arc::clone(&budget)).unwrap();
+        for i in 0..1_024u32 {
+            db.insert(Row::new(vec![
+                ScalarValue::U32(i),
+                ScalarValue::U32(i % 10),
+                ScalarValue::U32(i * 2),
+                ScalarValue::U32(i * 3),
+            ]))
+            .unwrap();
+        }
+        db.optimize().unwrap();
+
+        let seg_id = db.manifest().segments[0].id;
+        // With lazy_column_vram, OPTIMIZE uploads 0 columns upfront.
+        assert_eq!(db.vram_used_bytes(), 0);
+        assert!(db.vram_resident_columns(seg_id).is_empty());
+
+        // Query touching only col_a and col_b -> uploads ONLY those 2 columns (8192 B).
+        db.execute_sql(
+            "SELECT SUM(col_b) FROM t WHERE col_a >= 5",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        assert_eq!(
+            db.vram_resident_columns(seg_id),
+            vec!["col_a".to_string(), "col_b".to_string()]
+        );
+        assert_eq!(db.vram_used_bytes(), 8_192);
+
+        // Heat col_a so col_b becomes the colder column.
+        db.execute_sql(
+            "SELECT COUNT(*) FROM t WHERE col_a >= 5",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+
+        // Query touching col_a and col_c -> must evict col_b (colder) and upload col_c!
+        db.execute_sql(
+            "SELECT SUM(col_c) FROM t WHERE col_a >= 5",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        assert_eq!(
+            db.vram_resident_columns(seg_id),
+            vec!["col_a".to_string(), "col_c".to_string()]
+        );
+        assert_eq!(db.vram_used_bytes(), 8_192);
+
+        // Dropping the table releases all per-column VRAM budget.
+        drop(db);
+        assert_eq!(budget.used(), 0);
     }
 }
