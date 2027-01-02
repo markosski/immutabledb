@@ -1679,6 +1679,7 @@ impl ImmutableDb {
             Some(pf) => Some(pf.bind(params)?),
             None => None,
         };
+        let bound_group_by = plan.bind_group_by(&self.schema, params)?;
         let bound_aggs = plan.bind_aggs(&self.schema, params)?;
 
         let manifest = self.manifest.load();
@@ -1716,7 +1717,7 @@ impl ImmutableDb {
                     self.execute_gpu_aggs_batch(
                         &gpu_entries,
                         bound_filter.as_ref(),
-                        &plan.group_by,
+                        &bound_group_by,
                         &bound_aggs,
                         strategy,
                     )
@@ -1729,7 +1730,7 @@ impl ImmutableDb {
                 self.execute_cpu_aggs_batch(
                     &cpu_entries,
                     bound_filter.as_ref(),
-                    &plan.group_by,
+                    &bound_group_by,
                     &bound_aggs,
                     strategy,
                 )
@@ -2100,7 +2101,7 @@ impl ImmutableDb {
         &self,
         entries: &[Arc<SegmentEntry>],
         filter: Option<&Filter>,
-        group_by: &[String],
+        group_by: &[crate::expr::BoundGroupKey],
         aggs: &[AggPlanItem],
         strategy: Strategy,
     ) -> Result<SegmentAggOutput, String> {
@@ -2224,7 +2225,7 @@ impl ImmutableDb {
         &self,
         entries: &[Arc<SegmentEntry>],
         filter: Option<&Filter>,
-        group_by: &[String],
+        group_by: &[crate::expr::BoundGroupKey],
         aggs: &[AggPlanItem],
         strategy: Strategy,
     ) -> Result<SegmentAggOutput, String> {

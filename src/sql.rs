@@ -1,12 +1,16 @@
 use crate::backend::AggPlanItem;
 use crate::engine::VramPriority;
-use crate::expr::{AggKind, AggValue, ArithOp, Expr, ExprShape};
+use crate::expr::{
+    AggKind, AggValue, ArithOp, BoundGroupKey, DatePart, Expr, ExprShape, GroupKeyExpr,
+    TemporalUnit,
+};
 use crate::query::{CompareOp, Filter, Predicate};
-use crate::storage::{ColumnSpec, ColumnType, Row, ScalarValue, TableSchema};
+use crate::storage::{ColumnSpec, ColumnType, Row, ScalarValue, TableSchema, days_from_civil};
 use sqlparser::ast::{
     self, BinaryOperator, ColumnOption, CopyOption, CopySource, CopyTarget, DataType,
-    Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, OrderByExpr,
-    SelectItem, SetExpr, Statement, TableConstraint, TableFactor, UnaryOperator, Value,
+    DateTimeField, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    OrderByExpr, SelectItem, SetExpr, Statement, TableConstraint, TableFactor, UnaryOperator,
+    Value,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -187,7 +191,7 @@ pub struct OrderByItem {
 #[derive(Debug, Clone)]
 pub struct SelectPlan {
     pub projections: Vec<ProjectionItem>,
-    pub group_by: Vec<String>,
+    pub group_by: Vec<GroupKeyExpr>,
     pub aggs: Vec<AggDef>,
     pub filter: Option<ParamFilter>,
     pub order_by: Vec<OrderByItem>,
@@ -201,6 +205,17 @@ impl SelectPlan {
     /// Returns `true` when this query is a row-level projection (no `GROUP BY` and no aggregates).
     pub fn is_row_scan(&self) -> bool {
         self.group_by.is_empty() && self.aggs.is_empty()
+    }
+
+    pub fn bind_group_by(
+        &self,
+        schema: &TableSchema,
+        params: &[i64],
+    ) -> Result<Vec<BoundGroupKey>, String> {
+        self.group_by
+            .iter()
+            .map(|g| g.bind(schema, params))
+            .collect()
     }
 
     pub fn bind_aggs(&self, schema: &TableSchema, params: &[i64]) -> Result<Vec<AggPlanItem>, String> {
@@ -403,21 +418,122 @@ pub fn parse_sql(sql: &str, schema: &TableSchema) -> Result<ParsedSql, String> {
     }
 }
 
+fn is_agg_function_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "COUNT" | "SUM" | "MIN" | "MAX" | "AVG"
+    )
+}
+
+fn parse_date_part_field(field: &DateTimeField) -> Result<DatePart, String> {
+    match field {
+        DateTimeField::Year => Ok(DatePart::Year),
+        DateTimeField::Month => Ok(DatePart::Month),
+        DateTimeField::Day => Ok(DatePart::Day),
+        DateTimeField::Hour => Ok(DatePart::Hour),
+        DateTimeField::Minute => Ok(DatePart::Minute),
+        DateTimeField::Second => Ok(DatePart::Second),
+        other => Err(format!(
+            "unsupported EXTRACT field '{other}' (supported: YEAR, MONTH, DAY, HOUR, MINUTE, SECOND)"
+        )),
+    }
+}
+
+fn parse_date_part_func_name(name: &str) -> Option<DatePart> {
+    match name.to_ascii_uppercase().as_str() {
+        "YEAR" => Some(DatePart::Year),
+        "MONTH" => Some(DatePart::Month),
+        "DAY" => Some(DatePart::Day),
+        "HOUR" => Some(DatePart::Hour),
+        "MINUTE" => Some(DatePart::Minute),
+        "SECOND" => Some(DatePart::Second),
+        _ => None,
+    }
+}
+
+fn infer_temporal_unit(expr: &SqlExpr, schema: &TableSchema) -> Result<TemporalUnit, String> {
+    match expr {
+        SqlExpr::Identifier(id) => match col_type_of(schema, &id.value)? {
+            ColumnType::Date => Ok(TemporalUnit::Days),
+            ColumnType::Timestamp => Ok(TemporalUnit::Seconds),
+            other => Err(format!(
+                "EXTRACT requires a DATE or TIMESTAMP column, got '{}' ({other:?})",
+                id.value
+            )),
+        },
+        SqlExpr::Nested(inner) => infer_temporal_unit(inner, schema),
+        other => Err(format!(
+            "EXTRACT currently requires a DATE or TIMESTAMP column argument, got '{other}'"
+        )),
+    }
+}
+
 fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, String> {
     let SetExpr::Select(sel) = q.body.as_ref() else {
         return Err("only SELECT queries are supported".into());
     };
 
-    // GROUP BY columns
-    let group_by: Vec<String> = match &sel.group_by {
+    // Helper: look up a non-aggregate SELECT projection expression by explicit alias or 1-based ordinal.
+    let select_non_agg_expr_at = |idx: usize| -> Option<&SqlExpr> {
+        let item = sel.projection.get(idx)?;
+        let e = match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+            _ => return None,
+        };
+        if let SqlExpr::Function(f) = e {
+            if is_agg_function_name(&f.name.to_string()) {
+                return None;
+            }
+        }
+        Some(e)
+    };
+    let select_expr_by_alias = |name: &str| -> Option<&SqlExpr> {
+        for item in &sel.projection {
+            if let SelectItem::ExprWithAlias { expr, alias } = item {
+                if alias.value == name {
+                    if let SqlExpr::Function(f) = expr {
+                        if is_agg_function_name(&f.name.to_string()) {
+                            return None;
+                        }
+                    }
+                    return Some(expr);
+                }
+            }
+        }
+        None
+    };
+
+    // GROUP BY expressions (columns, arithmetic expressions, constants, EXTRACT / YEAR..SECOND,
+    // SELECT aliases, or 1-based SELECT ordinals).
+    let group_by: Vec<GroupKeyExpr> = match &sel.group_by {
         GroupByExpr::Expressions(exprs, _) => exprs
             .iter()
             .map(|e| match e {
                 SqlExpr::Identifier(id) => {
-                    ensure_col_exists(schema, &id.value)?;
-                    Ok(id.value.clone())
+                    if schema.columns.iter().any(|c| c.name == id.value) {
+                        Ok(GroupKeyExpr::column(&id.value))
+                    } else if let Some(aliased) = select_expr_by_alias(&id.value) {
+                        Ok(GroupKeyExpr::new(convert_arith_expr(aliased, schema)?))
+                    } else {
+                        Err(format!("unknown column '{}' in GROUP BY", id.value))
+                    }
                 }
-                _ => Err(format!("unsupported GROUP BY expression: {e}")),
+                SqlExpr::Value(Value::Number(n, _)) => {
+                    if let Ok(pos) = n.parse::<usize>() {
+                        if pos >= 1 {
+                            if let Some(proj_expr) = select_non_agg_expr_at(pos - 1) {
+                                return Ok(GroupKeyExpr::new(convert_arith_expr(
+                                    proj_expr, schema,
+                                )?));
+                            }
+                        }
+                    }
+                    let v: i64 = n
+                        .parse()
+                        .map_err(|_| format!("non-integer literal '{n}' in GROUP BY"))?;
+                    Ok(GroupKeyExpr::new(Expr::Literal(v)))
+                }
+                other => Ok(GroupKeyExpr::new(convert_arith_expr(other, schema)?)),
             })
             .collect::<Result<Vec<_>, _>>()?,
         GroupByExpr::All(_) => return Err("GROUP BY ALL is not supported".into()),
@@ -430,11 +546,11 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
     let mut tier2_shapes = Vec::new();
 
     let has_agg = sel.projection.iter().any(|item| match item {
-        SelectItem::UnnamedExpr(SqlExpr::Function(_))
+        SelectItem::UnnamedExpr(SqlExpr::Function(f))
         | SelectItem::ExprWithAlias {
-            expr: SqlExpr::Function(_),
+            expr: SqlExpr::Function(f),
             ..
-        } => true,
+        } => is_agg_function_name(&f.name.to_string()),
         _ => false,
     });
     let is_aggregate_query = !group_by.is_empty() || has_agg;
@@ -497,31 +613,16 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
                 _ => return Err(format!("unsupported SELECT item: {item}")),
             };
 
-            match expr {
-                SqlExpr::Identifier(id) => {
-                    let gidx = group_by
-                        .iter()
-                        .position(|g| g == &id.value)
-                        .ok_or_else(|| {
-                            format!(
-                                "column '{}' in SELECT must appear in GROUP BY or an aggregate function",
-                                id.value
-                            )
-                        })?;
-                    projections.push(ProjectionItem::GroupCol {
-                        alias: explicit_alias.unwrap_or_else(|| id.value.clone()),
-                        group_idx: gidx,
-                    });
-                }
-                SqlExpr::Function(func) => {
-                    let fname = func.name.to_string().to_ascii_uppercase();
+            if let SqlExpr::Function(func) = expr {
+                let fname = func.name.to_string().to_ascii_uppercase();
+                if is_agg_function_name(&fname) {
                     let kind = match fname.as_str() {
                         "COUNT" => AggKind::Count,
                         "SUM" => AggKind::Sum,
                         "MIN" => AggKind::Min,
                         "MAX" => AggKind::Max,
                         "AVG" => AggKind::Avg,
-                        _ => return Err(format!("unsupported aggregate function: {fname}")),
+                        _ => unreachable!(),
                     };
 
                     let agg_expr = match kind {
@@ -558,9 +659,27 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
                         expr: agg_expr,
                     });
                     projections.push(ProjectionItem::Agg { alias, agg_idx });
+                    continue;
                 }
-                _ => return Err(format!("unsupported SELECT expression: {expr}")),
             }
+
+            let parsed_expr = convert_arith_expr(expr, schema)?;
+            let gidx = group_by
+                .iter()
+                .position(|g| g.expr == parsed_expr)
+                .ok_or_else(|| {
+                    format!(
+                        "expression '{expr}' in SELECT must appear in GROUP BY or an aggregate function"
+                    )
+                })?;
+            let alias = explicit_alias.unwrap_or_else(|| match expr {
+                SqlExpr::Identifier(id) => id.value.clone(),
+                other => other.to_string(),
+            });
+            projections.push(ProjectionItem::GroupCol {
+                alias,
+                group_idx: gidx,
+            });
         }
     }
 
@@ -579,7 +698,8 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
                     .iter()
                     .position(|p| match p {
                         ProjectionItem::GroupCol { alias, group_idx } => {
-                            alias == &id.value || group_by[*group_idx] == id.value
+                            alias == &id.value
+                                || group_by[*group_idx].as_simple_column() == Some(id.value.as_str())
                         }
                         ProjectionItem::Agg { alias, .. } => alias == &id.value,
                         ProjectionItem::Column { alias, column } => {
@@ -599,17 +719,33 @@ fn plan_select(q: &ast::Query, schema: &TableSchema) -> Result<SelectPlan, Strin
                 }
                 other => {
                     let target = other.to_string();
-                    projections
-                        .iter()
-                        .position(|p| match p {
-                            ProjectionItem::Agg { alias, .. }
-                            | ProjectionItem::Expr { alias, .. }
-                            | ProjectionItem::GroupCol { alias, .. }
-                            | ProjectionItem::Column { alias, .. } => {
-                                alias.eq_ignore_ascii_case(&target)
-                            }
-                        })
-                        .ok_or_else(|| format!("unsupported ORDER BY expression: {other}"))?
+                    let by_alias = projections.iter().position(|p| match p {
+                        ProjectionItem::Agg { alias, .. }
+                        | ProjectionItem::Expr { alias, .. }
+                        | ProjectionItem::GroupCol { alias, .. }
+                        | ProjectionItem::Column { alias, .. } => {
+                            alias.eq_ignore_ascii_case(&target)
+                        }
+                    });
+                    if let Some(idx) = by_alias {
+                        idx
+                    } else if let Ok(parsed) = convert_arith_expr(other, schema) {
+                        projections
+                            .iter()
+                            .position(|p| match p {
+                                ProjectionItem::GroupCol { group_idx, .. } => {
+                                    group_by[*group_idx].expr == parsed
+                                }
+                                ProjectionItem::Expr { expr: pe, .. } => pe == &parsed,
+                                ProjectionItem::Column { column, .. } => {
+                                    parsed.as_simple_column() == Some(column.as_str())
+                                }
+                                ProjectionItem::Agg { .. } => false,
+                            })
+                            .ok_or_else(|| format!("unsupported ORDER BY expression: {other}"))?
+                    } else {
+                        return Err(format!("unsupported ORDER BY expression: {other}"));
+                    }
                 }
             };
             order_by.push(OrderByItem {
@@ -692,7 +828,88 @@ fn convert_arith_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<Expr, Stri
                 right: Box::new(convert_arith_expr(right, schema)?),
             })
         }
+        SqlExpr::Extract {
+            field,
+            expr: inner,
+            ..
+        } => {
+            let part = parse_date_part_field(field)?;
+            let unit = infer_temporal_unit(inner, schema)?;
+            Ok(Expr::Extract {
+                part,
+                unit,
+                expr: Box::new(convert_arith_expr(inner, schema)?),
+            })
+        }
+        SqlExpr::Function(func) => {
+            let fname = func.name.to_string();
+            let Some(part) = parse_date_part_func_name(&fname) else {
+                return Err(format!("unsupported scalar function: {fname}"));
+            };
+            let args = match &func.args {
+                FunctionArguments::List(list) => &list.args,
+                _ => return Err(format!("{fname}() requires 1 argument")),
+            };
+            if args.len() != 1 {
+                return Err(format!("{fname}() requires exactly 1 argument"));
+            }
+            let inner_sql = match &args[0] {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e,
+                _ => return Err(format!("unsupported argument in {fname}()")),
+            };
+            let unit = infer_temporal_unit(inner_sql, schema)?;
+            Ok(Expr::Extract {
+                part,
+                unit,
+                expr: Box::new(convert_arith_expr(inner_sql, schema)?),
+            })
+        }
         other => Err(format!("unsupported expression: {other}")),
+    }
+}
+
+/// Detect `EXTRACT(YEAR FROM col)` or `YEAR(col)` over a `DATE`/`TIMESTAMP` column for WHERE range pushdown.
+fn try_extract_year_col(expr: &SqlExpr, schema: &TableSchema) -> Option<(String, ColumnType)> {
+    let inner = match expr {
+        SqlExpr::Extract {
+            field: DateTimeField::Year,
+            expr,
+            ..
+        } => expr.as_ref(),
+        SqlExpr::Function(func) if func.name.to_string().eq_ignore_ascii_case("YEAR") => {
+            let FunctionArguments::List(list) = &func.args else {
+                return None;
+            };
+            if list.args.len() != 1 {
+                return None;
+            }
+            match &list.args[0] {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e,
+                _ => return None,
+            }
+        }
+        SqlExpr::Nested(n) => return try_extract_year_col(n, schema),
+        _ => return None,
+    };
+    let col = extract_ident(inner).ok()?;
+    let ct = col_type_of(schema, &col).ok()?;
+    match ct {
+        ColumnType::Date | ColumnType::Timestamp => Some((col, ct)),
+        _ => None,
+    }
+}
+
+fn year_range_bounds(year: i32, col_type: ColumnType) -> Result<(i64, i64), String> {
+    match col_type {
+        ColumnType::Date => Ok((
+            i64::from(days_from_civil(year, 1, 1)?),
+            i64::from(days_from_civil(year, 12, 31)?),
+        )),
+        ColumnType::Timestamp => Ok((
+            i64::from(days_from_civil(year, 1, 1)?) * 86_400,
+            i64::from(days_from_civil(year + 1, 1, 1)?) * 86_400 - 1,
+        )),
+        _ => unreachable!("year_range_bounds called on non-temporal column"),
     }
 }
 
@@ -711,6 +928,25 @@ fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilt
             low,
             high,
         } => {
+            if let Some((col, col_type)) = try_extract_year_col(expr, schema) {
+                let y_lo = i32::try_from(extract_i64_lit(low)?)
+                    .map_err(|_| "year literal out of i32 range".to_string())?;
+                let y_hi = i32::try_from(extract_i64_lit(high)?)
+                    .map_err(|_| "year literal out of i32 range".to_string())?;
+                let (lo_v, _) = year_range_bounds(y_lo, col_type)?;
+                let (_, hi_v) = year_range_bounds(y_hi, col_type)?;
+                let pred = ParamFilter::Pred(ParamPredicate::SignedInt {
+                    column: col,
+                    op: CompareOp::Between,
+                    value: FilterValue::LiteralI64(lo_v),
+                    high: Some(FilterValue::LiteralI64(hi_v)),
+                });
+                return Ok(if *negated {
+                    ParamFilter::Not(Box::new(pred))
+                } else {
+                    pred
+                });
+            }
             let col = extract_ident(expr)?;
             let col_type = col_type_of(schema, &col)?;
             if col_type == ColumnType::Bool {
@@ -744,6 +980,33 @@ fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilt
             list,
             negated,
         } => {
+            if let Some((col, col_type)) = try_extract_year_col(expr, schema) {
+                if list.is_empty() {
+                    return Err(format!("empty IN list for YEAR({col})"));
+                }
+                let mut ranges = Vec::with_capacity(list.len());
+                for item in list {
+                    let y = i32::try_from(extract_i64_lit(item)?)
+                        .map_err(|_| "year literal out of i32 range".to_string())?;
+                    let (lo_v, hi_v) = year_range_bounds(y, col_type)?;
+                    ranges.push(ParamFilter::Pred(ParamPredicate::SignedInt {
+                        column: col.clone(),
+                        op: CompareOp::Between,
+                        value: FilterValue::LiteralI64(lo_v),
+                        high: Some(FilterValue::LiteralI64(hi_v)),
+                    }));
+                }
+                let combined = if ranges.len() == 1 {
+                    ranges.pop().expect("non-empty IN list")
+                } else {
+                    ParamFilter::Or(ranges)
+                };
+                return Ok(if *negated {
+                    ParamFilter::Not(Box::new(combined))
+                } else {
+                    combined
+                });
+            }
             let col = extract_ident(expr)?;
             let col_type = col_type_of(schema, &col)?;
             if list.is_empty() {
@@ -806,6 +1069,60 @@ fn convert_filter_expr(expr: &SqlExpr, schema: &TableSchema) -> Result<ParamFilt
             | BinaryOperator::LtEq
             | BinaryOperator::Gt
             | BinaryOperator::GtEq => {
+                if let Some((col, col_type)) = try_extract_year_col(left, schema) {
+                    let y = i32::try_from(extract_i64_lit(right)?)
+                        .map_err(|_| "year literal out of i32 range".to_string())?;
+                    let (lo_v, hi_v) = year_range_bounds(y, col_type)?;
+                    return Ok(match op {
+                        BinaryOperator::Eq => ParamFilter::Pred(ParamPredicate::SignedInt {
+                            column: col,
+                            op: CompareOp::Between,
+                            value: FilterValue::LiteralI64(lo_v),
+                            high: Some(FilterValue::LiteralI64(hi_v)),
+                        }),
+                        BinaryOperator::NotEq => {
+                            ParamFilter::Not(Box::new(ParamFilter::Pred(
+                                ParamPredicate::SignedInt {
+                                    column: col,
+                                    op: CompareOp::Between,
+                                    value: FilterValue::LiteralI64(lo_v),
+                                    high: Some(FilterValue::LiteralI64(hi_v)),
+                                },
+                            )))
+                        }
+                        BinaryOperator::GtEq => ParamFilter::Pred(ParamPredicate::SignedInt {
+                            column: col,
+                            op: CompareOp::GtEq,
+                            value: FilterValue::LiteralI64(lo_v),
+                            high: None,
+                        }),
+                        BinaryOperator::Gt => {
+                            let (next_lo, _) = year_range_bounds(y + 1, col_type)?;
+                            ParamFilter::Pred(ParamPredicate::SignedInt {
+                                column: col,
+                                op: CompareOp::GtEq,
+                                value: FilterValue::LiteralI64(next_lo),
+                                high: None,
+                            })
+                        }
+                        BinaryOperator::LtEq => ParamFilter::Pred(ParamPredicate::SignedInt {
+                            column: col,
+                            op: CompareOp::LtEq,
+                            value: FilterValue::LiteralI64(hi_v),
+                            high: None,
+                        }),
+                        BinaryOperator::Lt => {
+                            let (_, prev_hi) = year_range_bounds(y - 1, col_type)?;
+                            ParamFilter::Pred(ParamPredicate::SignedInt {
+                                column: col,
+                                op: CompareOp::LtEq,
+                                value: FilterValue::LiteralI64(prev_hi),
+                                high: None,
+                            })
+                        }
+                        _ => unreachable!(),
+                    });
+                }
                 let col = extract_ident(left)?;
                 let col_type = col_type_of(schema, &col)?;
                 if col_type == ColumnType::Bool {
@@ -1686,7 +2003,7 @@ mod tests {
             panic!("expected select");
         };
         assert_eq!(t1.tier, ExecutionTier::Tier1PreCompiled);
-        assert_eq!(t1.group_by, vec!["state"]);
+        assert_eq!(t1.group_by, vec![GroupKeyExpr::column("state")]);
         assert_eq!(t1.aggs.len(), 5);
         assert_eq!(t1.limit, Some(5));
 

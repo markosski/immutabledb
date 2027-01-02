@@ -1,4 +1,4 @@
-use crate::expr::{AggKind, ExprShape, NormalizedExpr};
+use crate::expr::{AggKind, ExprShape, NormalizedExpr, TemporalUnit};
 use crate::storage::ColumnType;
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule};
 use cudarc::nvrtc::compile_ptx;
@@ -43,17 +43,36 @@ pub struct GroupedAggExprShape {
     pub body: NormalizedExpr,
 }
 
+/// Maximum VRAM scratch budget (bytes) for a GPU global-memory hash GROUP BY table.
+/// Keeps hash aggregation safe on 8 GB GPUs (e.g. RTX 4060); larger tables fall back to CPU.
+pub const GPU_HASH_GROUP_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Sentinel key used by single-key (`K == 1`) lock-free GPU hash GROUP BY.
+/// Rows whose actual key equals `GPU_HASH_EMPTY_KEY` accumulate into slot `cap`.
+pub const GPU_HASH_EMPTY_KEY: i64 = i64::MAX;
+
 /// Schema- and domain-parameterized shape for a general-purpose NVRTC
-/// perfect-hash `GROUP BY` kernel (handles 1..=N integer/bool key columns,
+/// perfect-hash `GROUP BY` kernel (handles 1..=N key expressions,
 /// arbitrary deduplicated aggregate expressions, and 0..=8 fused AND masks).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GroupedJitShape {
-    pub key_col_types: Vec<ColumnType>,
-    pub val_col_types: Vec<ColumnType>,
+    pub col_types: Vec<ColumnType>,
     pub num_consts: usize,
+    pub key_exprs: Vec<NormalizedExpr>,
     pub aggs: Vec<GroupedAggExprShape>,
     pub num_masks: usize,
     pub num_slots: usize,
+}
+
+/// Schema-parameterized shape for a GPU global-memory open-addressing hash `GROUP BY` kernel
+/// (handles high-cardinality 1..=N key expressions, arbitrary aggregate expressions, and 0..=8 masks).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HashGroupedJitShape {
+    pub col_types: Vec<ColumnType>,
+    pub num_consts: usize,
+    pub key_exprs: Vec<NormalizedExpr>,
+    pub aggs: Vec<GroupedAggExprShape>,
+    pub num_masks: usize,
 }
 
 impl GroupedJitShape {
@@ -77,6 +96,7 @@ impl GroupedJitShape {
 pub struct JitKernelCache {
     masked_entries: HashMap<MaskedAggJitKey, CompiledJitKernel>,
     grouped_entries: HashMap<GroupedJitShape, CompiledJitKernel>,
+    hash_grouped_entries: HashMap<HashGroupedJitShape, CompiledJitKernel>,
 }
 
 impl JitKernelCache {
@@ -85,11 +105,13 @@ impl JitKernelCache {
     }
 
     pub fn len(&self) -> usize {
-        self.masked_entries.len() + self.grouped_entries.len()
+        self.masked_entries.len() + self.grouped_entries.len() + self.hash_grouped_entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.masked_entries.is_empty() && self.grouped_entries.is_empty()
+        self.masked_entries.is_empty()
+            && self.grouped_entries.is_empty()
+            && self.hash_grouped_entries.is_empty()
     }
 
     pub fn contains(&self, shape: &ExprShape, num_masks: usize) -> bool {
@@ -164,6 +186,37 @@ impl JitKernelCache {
         );
         Ok((&self.grouped_entries[shape].func, true))
     }
+
+    /// Returns `(function, did_compile_now)` for a high-cardinality GPU global-memory hash `GROUP BY`.
+    pub fn get_or_compile_hash_grouped(
+        &mut self,
+        ctx: &Arc<CudaContext>,
+        shape: &HashGroupedJitShape,
+    ) -> Result<(&CudaFunction, bool), String> {
+        if self.hash_grouped_entries.contains_key(shape) {
+            return Ok((&self.hash_grouped_entries[shape].func, false));
+        }
+
+        let src = generate_hash_grouped_agg_kernel(shape);
+        let ptx = compile_ptx(&src).map_err(|e| {
+            format!("Tier 2 hash-grouped NVRTC compilation failed: {e}\n--- CUDA SRC ---\n{src}")
+        })?;
+        let module = ctx
+            .load_module(ptx)
+            .map_err(|e| format!("Tier 2 hash-grouped load_module failed: {e}"))?;
+        let func = module
+            .load_function("jit_hash_grouped_agg")
+            .map_err(|e| format!("Tier 2 hash-grouped load_function failed: {e}"))?;
+
+        self.hash_grouped_entries.insert(
+            shape.clone(),
+            CompiledJitKernel {
+                _module: module,
+                func,
+            },
+        );
+        Ok((&self.hash_grouped_entries[shape].func, true))
+    }
 }
 
 fn col_ptr_type(ct: ColumnType) -> &'static str {
@@ -177,21 +230,6 @@ fn col_ptr_type(ct: ColumnType) -> &'static str {
         ColumnType::I16 => "const int16_t*",
         ColumnType::I32 | ColumnType::Date => "const int32_t*",
         ColumnType::I64 | ColumnType::Timestamp => "const int64_t*",
-    }
-}
-
-fn emit_key_read_cuda(idx: usize, ct: ColumnType) -> String {
-    match ct {
-        ColumnType::Bool => format!("((uint64_t)((gk{idx}[r >> 6] >> (r & 63)) & 1ULL))"),
-        ColumnType::U8 | ColumnType::U16 | ColumnType::U32 | ColumnType::U64 => {
-            format!("((uint64_t)gk{idx}[r])")
-        }
-        ColumnType::I8
-        | ColumnType::I16
-        | ColumnType::I32
-        | ColumnType::I64
-        | ColumnType::Date
-        | ColumnType::Timestamp => format!("((uint64_t)(int64_t)gk{idx}[r])"),
     }
 }
 
@@ -221,6 +259,14 @@ fn emit_expr_cuda(expr: &NormalizedExpr, col_types: &[ColumnType]) -> String {
                 _ => format!("(({l}) {} ({r}))", op.cuda_symbol()),
             }
         }
+        NormalizedExpr::Extract { part, unit, expr } => {
+            let inner = emit_expr_cuda(expr, col_types);
+            let code = part.cuda_code();
+            match unit {
+                TemporalUnit::Days => format!("extract_civil_part(({inner}), {code})"),
+                TemporalUnit::Seconds => format!("extract_ts_part(({inner}), {code})"),
+            }
+        }
     }
 }
 
@@ -232,6 +278,36 @@ typedef signed char int8_t;
 typedef short int16_t;
 typedef int int32_t;
 typedef long long int64_t;
+
+__device__ __forceinline__ int64_t extract_civil_part(int64_t days, int part) {
+    if (part >= 3) return 0LL;
+    int64_t z = days + 719468LL;
+    int64_t era = (z >= 0LL ? z : z - 146096LL) / 146097LL;
+    uint64_t doe = (uint64_t)(z - era * 146097LL);
+    uint64_t yoe = (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
+    int64_t y = (int64_t)yoe + era * 400LL;
+    uint64_t doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
+    uint64_t mp = (5ULL * doy + 2ULL) / 153ULL;
+    uint64_t d = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
+    uint64_t m = mp < 10ULL ? mp + 3ULL : mp - 9ULL;
+    y += (m <= 2ULL ? 1LL : 0LL);
+    if (part == 0) return y;
+    if (part == 1) return (int64_t)m;
+    return (int64_t)d;
+}
+
+__device__ __forceinline__ int64_t extract_ts_part(int64_t secs, int part) {
+    int64_t rem = secs % 86400LL;
+    int64_t days = secs / 86400LL;
+    if (rem < 0LL) {
+        rem += 86400LL;
+        days -= 1LL;
+    }
+    if (part == 3) return rem / 3600LL;
+    if (part == 4) return (rem % 3600LL) / 60LL;
+    if (part == 5) return rem % 60LL;
+    return extract_civil_part(days, part);
+}
 
 __device__ __forceinline__ void atomic_min_i64(int64_t* addr, int64_t val) {
     unsigned long long* uaddr = (unsigned long long*)addr;
@@ -422,14 +498,11 @@ pub fn generate_grouped_agg_kernel(shape: &GroupedJitShape) -> String {
         params.push_str(&format!("    const uint64_t* __restrict__ mask{i},\n"));
     }
     params.push_str("    size_t num_rows,\n");
-    for (i, &ct) in shape.key_col_types.iter().enumerate() {
-        params.push_str(&format!("    {} __restrict__ gk{i},\n", col_ptr_type(ct)));
-    }
-    for i in 0..shape.key_col_types.len() {
+    for i in 0..shape.key_exprs.len() {
         params.push_str(&format!("    uint64_t kmin{i},\n"));
         params.push_str(&format!("    uint64_t kstride{i},\n"));
     }
-    for (i, &ct) in shape.val_col_types.iter().enumerate() {
+    for (i, &ct) in shape.col_types.iter().enumerate() {
         params.push_str(&format!("    {} __restrict__ c{i},\n", col_ptr_type(ct)));
     }
     for i in 0..shape.num_consts {
@@ -437,14 +510,14 @@ pub fn generate_grouped_agg_kernel(shape: &GroupedJitShape) -> String {
     }
     params.push_str("    int64_t* __restrict__ out_buf\n");
 
-    // Slot computation for row `r`: ((key0 - kmin0) * kstride0 + ...)
+    // Slot computation for row `r`: (((uint64_t)key0 - kmin0) * kstride0 + ...)
     let slot_terms: Vec<String> = shape
-        .key_col_types
+        .key_exprs
         .iter()
         .enumerate()
-        .map(|(i, &ct)| {
-            let rd = emit_key_read_cuda(i, ct);
-            format!("(({rd} - kmin{i}) * kstride{i})")
+        .map(|(i, kexpr)| {
+            let rd = emit_expr_cuda(kexpr, &shape.col_types);
+            format!("((((uint64_t)({rd})) - kmin{i}) * kstride{i})")
         })
         .collect();
     let slot_expr = if slot_terms.is_empty() {
@@ -456,7 +529,7 @@ pub fn generate_grouped_agg_kernel(shape: &GroupedJitShape) -> String {
     // Evaluate all unique aggregate expressions for row `r`.
     let mut eval_vals = String::new();
     for (a, agg) in shape.aggs.iter().enumerate() {
-        let code = emit_expr_cuda(&agg.body, &shape.val_col_types);
+        let code = emit_expr_cuda(&agg.body, &shape.col_types);
         eval_vals.push_str(&format!("            int64_t v{a} = {code};\n"));
     }
 
@@ -673,10 +746,192 @@ extern "C" __global__ void jit_grouped_agg(
     }
 }
 
+/// Generate a CUDA C kernel (`jit_hash_grouped_agg`) for high-cardinality global-memory
+/// open-addressing hash `GROUP BY` (1..=N key expressions, arbitrary aggregate expressions,
+/// and 0..=8 fused AND bitmaps).
+///
+/// - For `K == 1`: 100% lock-free `atomicCAS` on `ht_keys[slot]` with a dedicated sentinel
+///   slot at index `ht_cap` for rows whose key equals `GPU_HASH_EMPTY_KEY`.
+/// - For `K >= 2`: `ht_state` (`0 = EMPTY, 1 = WRITING, 2 = READY`) with `__threadfence()`
+///   and an `overflow_flag` that cleanly signals host retry / CPU fallback if probe length
+///   exceeds `MAX_PROBES`.
+pub fn generate_hash_grouped_agg_kernel(shape: &HashGroupedJitShape) -> String {
+    let num_keys = shape.key_exprs.len();
+    assert!(num_keys >= 1, "hash grouped kernel requires >= 1 key");
+
+    let mut params = String::new();
+    for i in 0..shape.num_masks {
+        params.push_str(&format!("    const uint64_t* __restrict__ mask{i},\n"));
+    }
+    params.push_str("    size_t num_rows,\n");
+    for (i, &ct) in shape.col_types.iter().enumerate() {
+        params.push_str(&format!("    {} __restrict__ c{i},\n", col_ptr_type(ct)));
+    }
+    for i in 0..shape.num_consts {
+        params.push_str(&format!("    int64_t k{i},\n"));
+    }
+    params.push_str("    uint32_t ht_cap,\n");
+    params.push_str("    uint32_t* __restrict__ ht_state,\n");
+    params.push_str("    int64_t* __restrict__ ht_keys,\n");
+    params.push_str("    uint64_t* __restrict__ ht_cnt,\n");
+    params.push_str("    int64_t* __restrict__ ht_aggs,\n");
+    params.push_str("    uint32_t* __restrict__ overflow_flag\n");
+
+    let mask_guard_open = if shape.num_masks == 0 {
+        String::new()
+    } else {
+        let mask_expr = (0..shape.num_masks)
+            .map(|i| format!("mask{i}[w]"))
+            .collect::<Vec<_>>()
+            .join(" & ");
+        format!(
+            "        size_t w = r >> 6;\n        uint64_t m = {mask_expr};\n        if ((m >> (r & 63)) & 1ULL) {{\n"
+        )
+    };
+    let mask_guard_close = if shape.num_masks == 0 {
+        String::new()
+    } else {
+        "        }\n".to_string()
+    };
+
+    let mut eval_keys = String::new();
+    for (i, kexpr) in shape.key_exprs.iter().enumerate() {
+        let code = emit_expr_cuda(kexpr, &shape.col_types);
+        eval_keys.push_str(&format!("            int64_t gk{i} = {code};\n"));
+    }
+
+    let mut eval_vals = String::new();
+    for (a, agg) in shape.aggs.iter().enumerate() {
+        let code = emit_expr_cuda(&agg.body, &shape.col_types);
+        eval_vals.push_str(&format!("            int64_t v{a} = {code};\n"));
+    }
+
+    let out_stride_expr = if num_keys == 1 {
+        "((size_t)ht_cap + 1ULL)"
+    } else {
+        "((size_t)ht_cap)"
+    };
+    let mut agg_updates =
+        "            atomicAdd((unsigned long long*)&ht_cnt[found_slot], 1ULL);\n".to_string();
+    for (a, agg) in shape.aggs.iter().enumerate() {
+        let dst = format!("&ht_aggs[(size_t){a} * {out_stride_expr} + found_slot]");
+        match agg.kind {
+            GroupedAggOpKind::Sum => {
+                agg_updates.push_str(&format!(
+                    "            atomicAdd((unsigned long long*)({dst}), (unsigned long long)v{a});\n"
+                ));
+            }
+            GroupedAggOpKind::Min => {
+                agg_updates.push_str(&format!("            atomic_min_i64({dst}, v{a});\n"));
+            }
+            GroupedAggOpKind::Max => {
+                agg_updates.push_str(&format!("            atomic_max_i64({dst}, v{a});\n"));
+            }
+        }
+    }
+
+    let probe_body = if num_keys == 1 {
+        format!(
+            r#"            size_t found_slot = (size_t)ht_cap;
+            const int64_t EMPTY_K = {empty_k}LL;
+            if (gk0 != EMPTY_K) {{
+                uint64_t h = (uint64_t)gk0 * 0x9E3779B97F4A7C15ULL;
+                h ^= h >> 32;
+                uint32_t ht_mask = ht_cap - 1U;
+                uint32_t slot = (uint32_t)h & ht_mask;
+                bool ok = false;
+                for (uint32_t p = 0U; p < 128U; ++p) {{
+                    unsigned long long prev = atomicCAS(
+                        (unsigned long long*)&ht_keys[slot],
+                        (unsigned long long)EMPTY_K,
+                        (unsigned long long)gk0
+                    );
+                    if ((int64_t)prev == EMPTY_K || (int64_t)prev == gk0) {{
+                        found_slot = (size_t)slot;
+                        ok = true;
+                        break;
+                    }}
+                    slot = (slot + 1U) & ht_mask;
+                }}
+                if (!ok) {{
+                    atomicExch(overflow_flag, 1U);
+                    return;
+                }}
+            }}
+"#,
+            empty_k = GPU_HASH_EMPTY_KEY
+        )
+    } else {
+        let mut hash_mix = "            uint64_t h = 0x9E3779B97F4A7C15ULL;\n".to_string();
+        let mut write_keys = String::new();
+        let mut cmp_terms = Vec::with_capacity(num_keys);
+        for i in 0..num_keys {
+            hash_mix.push_str(&format!(
+                "            h = (h ^ (uint64_t)gk{i}) * 0xBF58476D1CE4E5B9ULL; h ^= h >> 27;\n"
+            ));
+            write_keys.push_str(&format!(
+                "                        ht_keys[(size_t)slot * {num_keys}ULL + {i}ULL] = gk{i};\n"
+            ));
+            cmp_terms.push(format!(
+                "ht_keys[(size_t)slot * {num_keys}ULL + {i}ULL] == gk{i}"
+            ));
+        }
+        let cmp_expr = cmp_terms.join(" && ");
+        format!(
+            r#"{hash_mix}            h ^= h >> 31;
+            uint32_t ht_mask = ht_cap - 1U;
+            uint32_t slot = (uint32_t)h & ht_mask;
+            size_t found_slot = 0ULL;
+            bool ok = false;
+            for (uint32_t p = 0U; p < 128U; ++p) {{
+                uint32_t st = atomicAdd(&ht_state[slot], 0U);
+                if (st == 0U) {{
+                    uint32_t old = atomicCAS(&ht_state[slot], 0U, 1U);
+                    if (old == 0U) {{
+{write_keys}                        __threadfence();
+                        atomicExch(&ht_state[slot], 2U);
+                        found_slot = (size_t)slot;
+                        ok = true;
+                        break;
+                    }}
+                    st = old;
+                }}
+                while (st == 1U) {{
+                    st = atomicAdd(&ht_state[slot], 0U);
+                }}
+                if (st == 2U && ({cmp_expr})) {{
+                    found_slot = (size_t)slot;
+                    ok = true;
+                    break;
+                }}
+                slot = (slot + 1U) & ht_mask;
+            }}
+            if (!ok) {{
+                atomicExch(overflow_flag, 1U);
+                return;
+            }}
+"#
+        )
+    };
+
+    format!(
+        r#"{CUDA_PREAMBLE}
+extern "C" __global__ void jit_hash_grouped_agg(
+{params}) {{
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)blockDim.x * gridDim.x;
+    for (size_t r = tid; r < num_rows; r += stride) {{
+        if (*overflow_flag != 0U) return;
+{mask_guard_open}{eval_keys}{eval_vals}{probe_body}{agg_updates}{mask_guard_close}    }}
+}}
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expr::ArithOp;
+    use crate::expr::{ArithOp, DatePart};
 
     #[test]
     fn generates_fused_multi_mask_and_unfiltered_masked_agg_kernels() {
@@ -704,17 +959,17 @@ mod tests {
     #[test]
     fn generates_register_and_shared_mode_grouped_kernels() {
         let reg_shape = GroupedJitShape {
-            key_col_types: vec![ColumnType::U8, ColumnType::U8],
-            val_col_types: vec![ColumnType::U8, ColumnType::U32],
+            col_types: vec![ColumnType::U8, ColumnType::U8, ColumnType::U8, ColumnType::U32],
             num_consts: 0,
+            key_exprs: vec![NormalizedExpr::Col(0), NormalizedExpr::Col(1)],
             aggs: vec![
                 GroupedAggExprShape {
                     kind: GroupedAggOpKind::Sum,
-                    body: NormalizedExpr::Col(0),
+                    body: NormalizedExpr::Col(2),
                 },
                 GroupedAggExprShape {
                     kind: GroupedAggOpKind::Max,
-                    body: NormalizedExpr::Col(1),
+                    body: NormalizedExpr::Col(3),
                 },
             ],
             num_masks: 2,
@@ -730,12 +985,16 @@ mod tests {
         assert!(reg_src.contains("kstride1"));
 
         let smem_shape = GroupedJitShape {
-            key_col_types: vec![ColumnType::U16],
-            val_col_types: vec![ColumnType::U32],
+            col_types: vec![ColumnType::Date, ColumnType::U32],
             num_consts: 0,
+            key_exprs: vec![NormalizedExpr::Extract {
+                part: DatePart::Year,
+                unit: TemporalUnit::Days,
+                expr: Box::new(NormalizedExpr::Col(0)),
+            }],
             aggs: vec![GroupedAggExprShape {
                 kind: GroupedAggOpKind::Sum,
-                body: NormalizedExpr::Col(0),
+                body: NormalizedExpr::Col(1),
             }],
             num_masks: 0,
             num_slots: 500,
@@ -745,5 +1004,38 @@ mod tests {
         assert!(!smem_src.contains("switch (g)"));
         assert!(smem_src.contains("__shared__ uint64_t s_cnt[500]"));
         assert!(smem_src.contains("__shared__ int64_t s_a0[500]"));
+        assert!(smem_src.contains("extract_civil_part"));
+
+        let hash1 = HashGroupedJitShape {
+            col_types: vec![ColumnType::I64],
+            num_consts: 0,
+            key_exprs: vec![NormalizedExpr::Col(0)],
+            aggs: vec![],
+            num_masks: 0,
+        };
+        let h1_src = generate_hash_grouped_agg_kernel(&hash1);
+        assert!(h1_src.contains("jit_hash_grouped_agg"));
+        assert!(h1_src.contains("atomicCAS"));
+
+        let hash2 = HashGroupedJitShape {
+            col_types: vec![ColumnType::I32, ColumnType::I32],
+            num_consts: 1,
+            key_exprs: vec![
+                NormalizedExpr::Col(0),
+                NormalizedExpr::Binary {
+                    left: Box::new(NormalizedExpr::Col(0)),
+                    op: ArithOp::Sub,
+                    right: Box::new(NormalizedExpr::Const(0)),
+                },
+            ],
+            aggs: vec![GroupedAggExprShape {
+                kind: GroupedAggOpKind::Sum,
+                body: NormalizedExpr::Col(1),
+            }],
+            num_masks: 1,
+        };
+        let h2_src = generate_hash_grouped_agg_kernel(&hash2);
+        assert!(h2_src.contains("__threadfence()"));
+        assert!(h2_src.contains("overflow_flag"));
     }
 }

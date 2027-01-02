@@ -3,15 +3,15 @@ pub mod jit;
 use crate::backend::{AggPlanItem, ExecutionBackend, ExecutionResult, SegmentAggOutput, Strategy};
 use crate::bitmap::Bitmap;
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
-use crate::expr::{AggKind, BoundExpr, ExprShape, NormalizedExpr, PartialAggState};
+use crate::expr::{AggKind, BoundExpr, BoundGroupKey, ExprShape, NormalizedExpr, PartialAggState};
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
 use crate::storage::ColumnType;
 use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
-use crate::zonemap::{ColumnZoneMap, SegmentZoneMap};
+use crate::zonemap::SegmentZoneMap;
 use jit::{
-    GroupedAggExprShape, GroupedAggOpKind, GroupedJitShape, MAX_FUSED_MASKS,
-    SHARED_GROUP_MAX_WORDS,
+    GroupedAggExprShape, GroupedAggOpKind, GroupedJitShape, HashGroupedJitShape,
+    GPU_HASH_EMPTY_KEY, GPU_HASH_GROUP_MAX_BYTES, MAX_FUSED_MASKS, SHARED_GROUP_MAX_WORDS,
 };
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtrMut, DriverError,
@@ -33,7 +33,13 @@ const KERNEL_NAMES: &[&str] = &[
     "bitmap_and2_popcount",
     "bitmap_and3_popcount",
     "eval_u8_to_bitmap",
+    "eval_u16_to_bitmap",
     "eval_u32_to_bitmap",
+    "eval_u64_to_bitmap",
+    "eval_i8_to_bitmap",
+    "eval_i16_to_bitmap",
+    "eval_i32_to_bitmap",
+    "eval_i64_to_bitmap",
     "fused_scan_u8_bool2_count",
     "fused_scan_u8_bool2_sum_u32",
     "masked_sum_u32",
@@ -370,6 +376,20 @@ impl CudaBackend {
                         drop(_guard);
                         Ok((out, *raw_bytes))
                     }
+                    Some(CudaColumn::U16 { raw, raw_bytes, .. }) => {
+                        let f = self.func("eval_u16_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw)
+                            .arg(&op_i)
+                            .arg(value)
+                            .arg(&hi)
+                            .arg(&out_ptr)
+                            .arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_u16_to_bitmap failed: {e}"))?;
+                        drop(_guard);
+                        Ok((out, *raw_bytes))
+                    }
                     Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
                         let f = self.func("eval_u32_to_bitmap");
                         let mut bld = self.stream.launch_builder(f);
@@ -384,12 +404,94 @@ impl CudaBackend {
                         drop(_guard);
                         Ok((out, *raw_bytes))
                     }
+                    Some(CudaColumn::U64 { raw, raw_bytes, .. }) => {
+                        let f = self.func("eval_u64_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw)
+                            .arg(&op_i)
+                            .arg(value)
+                            .arg(&hi)
+                            .arg(&out_ptr)
+                            .arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_u64_to_bitmap failed: {e}"))?;
+                        drop(_guard);
+                        Ok((out, *raw_bytes))
+                    }
                     _ => Err(format!("missing int column on GPU: {column}")),
                 }
             }
-            Predicate::SignedInt { column, .. } => Err(format!(
-                "raw signed predicate on GPU requires BSI for column: {column}"
-            )),
+            Predicate::SignedInt {
+                column,
+                op,
+                value,
+                high,
+            } => {
+                let mut out = self.alloc_zero_bitmap(res.num_words)?;
+                let op_i = Self::op_code(*op);
+                let hi = high.unwrap_or(*value);
+                let num_rows = res.num_rows;
+                let (out_ptr, _guard) = out.device_ptr_mut(&self.stream);
+                match res.columns.get(column) {
+                    Some(CudaColumn::I8 { raw, raw_bytes, .. }) => {
+                        let f = self.func("eval_i8_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw)
+                            .arg(&op_i)
+                            .arg(value)
+                            .arg(&hi)
+                            .arg(&out_ptr)
+                            .arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_i8_to_bitmap failed: {e}"))?;
+                        drop(_guard);
+                        Ok((out, *raw_bytes))
+                    }
+                    Some(CudaColumn::I16 { raw, raw_bytes, .. }) => {
+                        let f = self.func("eval_i16_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw)
+                            .arg(&op_i)
+                            .arg(value)
+                            .arg(&hi)
+                            .arg(&out_ptr)
+                            .arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_i16_to_bitmap failed: {e}"))?;
+                        drop(_guard);
+                        Ok((out, *raw_bytes))
+                    }
+                    Some(CudaColumn::I32 { raw, raw_bytes, .. }) => {
+                        let f = self.func("eval_i32_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw)
+                            .arg(&op_i)
+                            .arg(value)
+                            .arg(&hi)
+                            .arg(&out_ptr)
+                            .arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_i32_to_bitmap failed: {e}"))?;
+                        drop(_guard);
+                        Ok((out, *raw_bytes))
+                    }
+                    Some(CudaColumn::I64 { raw, raw_bytes, .. }) => {
+                        let f = self.func("eval_i64_to_bitmap");
+                        let mut bld = self.stream.launch_builder(f);
+                        bld.arg(raw)
+                            .arg(&op_i)
+                            .arg(value)
+                            .arg(&hi)
+                            .arg(&out_ptr)
+                            .arg(&num_rows);
+                        unsafe { bld.launch(Self::grid_for_rows(num_rows)) }
+                            .map_err(|e| format!("eval_i64_to_bitmap failed: {e}"))?;
+                        drop(_guard);
+                        Ok((out, *raw_bytes))
+                    }
+                    _ => Err(format!("missing signed int column on GPU: {column}")),
+                }
+            }
         }
     }
 
@@ -1885,7 +1987,7 @@ pub(crate) struct GpuGroupDomain {
 
 impl GpuGroupDomain {
     pub(crate) fn from_zone_maps(
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         zone_maps: &[&SegmentZoneMap],
         max_slots: usize,
     ) -> Option<Self> {
@@ -1896,7 +1998,7 @@ impl GpuGroupDomain {
         let mut ranges = Vec::with_capacity(group_by.len());
         let mut total_slots = 1usize;
 
-        for col in group_by {
+        for key in group_by {
             let mut min_v = i64::MAX;
             let mut max_v = i64::MIN;
             let mut saw_any = false;
@@ -1904,25 +2006,10 @@ impl GpuGroupDomain {
                 if zm.num_rows == 0 {
                     continue;
                 }
-                match zm.columns.get(col)? {
-                    ColumnZoneMap::Int { min, max } => {
-                        let lo = i64::try_from(*min).ok()?;
-                        let hi = i64::try_from(*max).ok()?;
-                        min_v = min_v.min(lo);
-                        max_v = max_v.max(hi);
-                        saw_any = true;
-                    }
-                    ColumnZoneMap::SignedInt { min, max } => {
-                        min_v = min_v.min(*min);
-                        max_v = max_v.max(*max);
-                        saw_any = true;
-                    }
-                    ColumnZoneMap::Bool { .. } => {
-                        min_v = min_v.min(0);
-                        max_v = max_v.max(1);
-                        saw_any = true;
-                    }
-                }
+                let (lo, hi) = key.zone_map_bounds(zm)?;
+                min_v = min_v.min(lo);
+                max_v = max_v.max(hi);
+                saw_any = true;
             }
             if !saw_any || max_v < min_v {
                 return None;
@@ -2031,6 +2118,11 @@ fn remap_normalized_expr(
             op: *op,
             right: Box::new(remap_normalized_expr(right, col_map, const_offset)),
         },
+        NormalizedExpr::Extract { part, unit, expr } => NormalizedExpr::Extract {
+            part: *part,
+            unit: *unit,
+            expr: Box::new(remap_normalized_expr(expr, col_map, const_offset)),
+        },
     }
 }
 
@@ -2044,10 +2136,10 @@ enum GroupedOutMap {
 }
 
 struct PreparedGroupedJitPlan {
-    key_col_types: Vec<ColumnType>,
-    val_col_names: Vec<String>,
-    val_col_types: Vec<ColumnType>,
+    col_names: Vec<String>,
+    col_types: Vec<ColumnType>,
     consts: Vec<i64>,
+    key_exprs: Vec<NormalizedExpr>,
     unique_aggs: Vec<GroupedAggExprShape>,
     out_map: Vec<GroupedOutMap>,
 }
@@ -2055,38 +2147,41 @@ struct PreparedGroupedJitPlan {
 impl PreparedGroupedJitPlan {
     fn build(
         res: &CudaResidentSegment,
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         aggs: &[AggPlanItem],
     ) -> Result<Option<Self>, String> {
-        let mut key_col_types = Vec::with_capacity(group_by.len());
-        for col in group_by {
-            let Some(c) = res.columns.get(col) else {
-                return Ok(None);
-            };
-            key_col_types.push(cuda_col_type(c));
-        }
-
-        let mut val_col_names: Vec<String> = Vec::new();
-        let mut val_col_types: Vec<ColumnType> = Vec::new();
-        let mut val_col_idx: HashMap<String, usize> = HashMap::new();
+        let mut col_names: Vec<String> = Vec::new();
+        let mut col_types: Vec<ColumnType> = Vec::new();
+        let mut col_idx: HashMap<String, usize> = HashMap::new();
         let mut consts: Vec<i64> = Vec::new();
+        let mut key_exprs: Vec<NormalizedExpr> = Vec::with_capacity(group_by.len());
         let mut unique_aggs: Vec<GroupedAggExprShape> = Vec::new();
         let mut out_map: Vec<GroupedOutMap> = Vec::with_capacity(aggs.len());
 
         let mut intern_col = |name: &str| -> Result<usize, String> {
-            if let Some(&idx) = val_col_idx.get(name) {
+            if let Some(&idx) = col_idx.get(name) {
                 return Ok(idx);
             }
             let c = res
                 .columns
                 .get(name)
                 .ok_or_else(|| format!("missing column '{name}' on GPU for grouped JIT"))?;
-            let idx = val_col_names.len();
-            val_col_names.push(name.to_string());
-            val_col_types.push(cuda_col_type(c));
-            val_col_idx.insert(name.to_string(), idx);
+            let idx = col_names.len();
+            col_names.push(name.to_string());
+            col_types.push(cuda_col_type(c));
+            col_idx.insert(name.to_string(), idx);
             Ok(idx)
         };
+
+        for key in group_by {
+            let mut kmap = Vec::with_capacity(key.col_names.len());
+            for cn in &key.col_names {
+                kmap.push(intern_col(cn)?);
+            }
+            let const_offset = consts.len();
+            consts.extend_from_slice(&key.consts);
+            key_exprs.push(remap_normalized_expr(&key.body, &kmap, const_offset));
+        }
 
         for agg in aggs {
             if agg.kind == AggKind::Count {
@@ -2103,13 +2198,13 @@ impl PreparedGroupedJitPlan {
                 let idx = intern_col(cn)?;
                 NormalizedExpr::Col(idx)
             } else if let Some(bound) = &agg.bound {
-                let mut col_map = Vec::with_capacity(bound.col_names.len());
+                let mut cmap = Vec::with_capacity(bound.col_names.len());
                 for cn in &bound.col_names {
-                    col_map.push(intern_col(cn)?);
+                    cmap.push(intern_col(cn)?);
                 }
                 let const_offset = consts.len();
                 consts.extend_from_slice(&bound.consts);
-                remap_normalized_expr(&bound.shape.body, &col_map, const_offset)
+                remap_normalized_expr(&bound.shape.body, &cmap, const_offset)
             } else {
                 return Ok(None);
             };
@@ -2135,10 +2230,10 @@ impl PreparedGroupedJitPlan {
         }
 
         Ok(Some(Self {
-            key_col_types,
-            val_col_names,
-            val_col_types,
+            col_names,
+            col_types,
             consts,
+            key_exprs,
             unique_aggs,
             out_map,
         }))
@@ -2150,13 +2245,79 @@ impl PreparedGroupedJitPlan {
 
     fn shape_for(&self, num_masks: usize, num_slots: usize) -> GroupedJitShape {
         GroupedJitShape {
-            key_col_types: self.key_col_types.clone(),
-            val_col_types: self.val_col_types.clone(),
+            col_types: self.col_types.clone(),
             num_consts: self.consts.len(),
+            key_exprs: self.key_exprs.clone(),
             aggs: self.unique_aggs.clone(),
             num_masks,
             num_slots,
         }
+    }
+
+    fn hash_shape_for(&self, num_masks: usize) -> HashGroupedJitShape {
+        HashGroupedJitShape {
+            col_types: self.col_types.clone(),
+            num_consts: self.consts.len(),
+            key_exprs: self.key_exprs.clone(),
+            aggs: self.unique_aggs.clone(),
+            num_masks,
+        }
+    }
+
+    fn hash_table_bytes(&self, cap: usize) -> usize {
+        let num_keys = self.key_exprs.len();
+        let stride = if num_keys == 1 { cap + 1 } else { cap };
+        let state_bytes = if num_keys == 1 { 4 } else { cap * 4 };
+        let keys_bytes = cap * num_keys * 8;
+        let cnt_bytes = stride * 8;
+        let agg_bytes = stride * self.unique_aggs.len().max(1) * 8;
+        state_bytes + keys_bytes + cnt_bytes + agg_bytes
+    }
+
+    fn decode_hash_out(
+        &self,
+        cap: usize,
+        host_keys: &[i64],
+        host_cnt: &[u64],
+        host_aggs: &[i64],
+    ) -> HashMap<Vec<i64>, Vec<PartialAggState>> {
+        let num_keys = self.key_exprs.len();
+        let stride = if num_keys == 1 { cap + 1 } else { cap };
+        let mut groups = HashMap::new();
+        for slot in 0..stride {
+            let cnt = host_cnt[slot];
+            if cnt == 0 {
+                continue;
+            }
+            let key_vec = if num_keys == 1 {
+                if slot == cap {
+                    vec![GPU_HASH_EMPTY_KEY]
+                } else {
+                    vec![host_keys[slot]]
+                }
+            } else {
+                host_keys[slot * num_keys..(slot + 1) * num_keys].to_vec()
+            };
+            let mut states = Vec::with_capacity(self.out_map.len());
+            for &m in &self.out_map {
+                let st = match m {
+                    GroupedOutMap::Count => PartialAggState::Count(cnt),
+                    GroupedOutMap::Sum(u) => PartialAggState::Sum {
+                        sum: host_aggs[u * stride + slot],
+                        count: cnt,
+                    },
+                    GroupedOutMap::Avg(u) => PartialAggState::Avg {
+                        sum: i128::from(host_aggs[u * stride + slot]),
+                        count: cnt,
+                    },
+                    GroupedOutMap::Min(u) => PartialAggState::Min(Some(host_aggs[u * stride + slot])),
+                    GroupedOutMap::Max(u) => PartialAggState::Max(Some(host_aggs[u * stride + slot])),
+                };
+                states.push(st);
+            }
+            groups.insert(key_vec, states);
+        }
+        groups
     }
 
     fn alloc_out_buf(
@@ -2312,7 +2473,7 @@ impl CudaBackend {
         &mut self,
         segments: &[(&CudaResidentSegment, &SegmentZoneMap)],
         filter: Option<&Filter>,
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         aggs: &[AggPlanItem],
         strategy: Strategy,
     ) -> Result<Option<SegmentAggOutput>, String> {
@@ -2455,7 +2616,6 @@ impl CudaBackend {
                             let (gb, compiled) = self.launch_jit_grouped_agg_into(
                                 res,
                                 &resolved_mask,
-                                group_by,
                                 &domain,
                                 &plan,
                                 &mut out_buf,
@@ -2539,7 +2699,7 @@ impl CudaBackend {
         zone_map: Option<&SegmentZoneMap>,
         group_domain: Option<&GpuGroupDomain>,
         filter: Option<&Filter>,
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         aggs: &[AggPlanItem],
         strategy: Strategy,
     ) -> Result<Option<SegmentAggOutput>, String> {
@@ -2716,22 +2876,43 @@ impl CudaBackend {
 
         // Fallback Tier 1 single-column u8 GROUP BY when no zone map was supplied.
         if group_by.len() == 1 {
-            let mask_arc = self.materialize_gpu_mask(res, &resolved_mask)?;
-            if let Some((groups, gb)) =
-                self.gpu_grouped_agg_u8(res, mask_arc.as_ref(), &group_by[0], aggs)?
-            {
-                bytes_accessed += gb;
-                return Ok(Some(SegmentAggOutput {
-                    groups,
-                    bytes_accessed,
-                    cache_hits: hits,
-                    cache_misses: misses,
-                    jit_compiled,
-                }));
+            if let Some(col_name) = group_by[0].as_simple_column() {
+                let mask_arc = self.materialize_gpu_mask(res, &resolved_mask)?;
+                if let Some((groups, gb)) =
+                    self.gpu_grouped_agg_u8(res, mask_arc.as_ref(), col_name, aggs)?
+                {
+                    bytes_accessed += gb;
+                    return Ok(Some(SegmentAggOutput {
+                        groups,
+                        bytes_accessed,
+                        cache_hits: hits,
+                        cache_misses: misses,
+                        jit_compiled,
+                    }));
+                }
             }
         }
 
-        // High-cardinality GROUP BY shape on GPU -> signal caller to run CPU fallback seamlessly.
+        // High-cardinality GPU global-memory hash GROUP BY (Phase 2).
+        // Automatically enforces the VRAM scratch budget (`GPU_HASH_GROUP_MAX_BYTES`)
+        // and falls back cleanly to CPU on overflow or budget exceedance.
+        if let Some((groups, gb, compiled)) =
+            self.gpu_jit_hash_grouped_agg(res, &resolved_mask, group_by, aggs)?
+        {
+            bytes_accessed += gb;
+            if compiled {
+                jit_compiled += 1;
+            }
+            return Ok(Some(SegmentAggOutput {
+                groups,
+                bytes_accessed,
+                cache_hits: hits,
+                cache_misses: misses,
+                jit_compiled,
+            }));
+        }
+
+        // Exceeded VRAM scratch budget or probe limit -> caller runs CPU fallback seamlessly.
         Ok(None)
     }
 
@@ -2950,7 +3131,6 @@ impl CudaBackend {
         &mut self,
         res: &CudaResidentSegment,
         resolved_mask: &GpuResolvedMask,
-        group_by: &[String],
         domain: &GpuGroupDomain,
         plan: &PreparedGroupedJitPlan,
         out_buf: &mut CudaSlice<i64>,
@@ -2976,52 +3156,11 @@ impl CudaBackend {
         }
         bld.arg(&num_rows);
 
-        for col in group_by {
-            match res.columns.get(col) {
-                Some(CudaColumn::Bool { bitmap, byte_len }) => {
-                    bytes_accessed += *byte_len;
-                    bld.arg(bitmap.as_ref());
-                }
-                Some(CudaColumn::U8 { raw, raw_bytes, .. }) => {
-                    bytes_accessed += *raw_bytes;
-                    bld.arg(raw);
-                }
-                Some(CudaColumn::U16 { raw, raw_bytes, .. }) => {
-                    bytes_accessed += *raw_bytes;
-                    bld.arg(raw);
-                }
-                Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
-                    bytes_accessed += *raw_bytes;
-                    bld.arg(raw);
-                }
-                Some(CudaColumn::U64 { raw, raw_bytes, .. }) => {
-                    bytes_accessed += *raw_bytes;
-                    bld.arg(raw);
-                }
-                Some(CudaColumn::I8 { raw, raw_bytes, .. }) => {
-                    bytes_accessed += *raw_bytes;
-                    bld.arg(raw);
-                }
-                Some(CudaColumn::I16 { raw, raw_bytes, .. }) => {
-                    bytes_accessed += *raw_bytes;
-                    bld.arg(raw);
-                }
-                Some(CudaColumn::I32 { raw, raw_bytes, .. }) => {
-                    bytes_accessed += *raw_bytes;
-                    bld.arg(raw);
-                }
-                Some(CudaColumn::I64 { raw, raw_bytes, .. }) => {
-                    bytes_accessed += *raw_bytes;
-                    bld.arg(raw);
-                }
-                None => return Err(format!("missing group key column '{col}' on GPU")),
-            }
-        }
         for i in 0..domain.mins.len() {
             bld.arg(&domain.mins[i]);
             bld.arg(&domain.strides[i]);
         }
-        for name in &plan.val_col_names {
+        for name in &plan.col_names {
             match res.columns.get(name) {
                 Some(CudaColumn::Bool { bitmap, byte_len }) => {
                     bytes_accessed += *byte_len;
@@ -3059,7 +3198,7 @@ impl CudaBackend {
                     bytes_accessed += *raw_bytes;
                     bld.arg(raw);
                 }
-                None => return Err(format!("missing value column '{name}' on GPU")),
+                None => return Err(format!("missing column '{name}' on GPU")),
             }
         }
         for k in &plan.consts {
@@ -3093,7 +3232,7 @@ impl CudaBackend {
         &mut self,
         res: &CudaResidentSegment,
         resolved_mask: &GpuResolvedMask,
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         domain: &GpuGroupDomain,
         aggs: &[AggPlanItem],
     ) -> Result<Option<(HashMap<Vec<i64>, Vec<PartialAggState>>, usize, bool)>, String> {
@@ -3104,20 +3243,202 @@ impl CudaBackend {
             return Ok(None);
         }
         let mut out_buf = plan.alloc_out_buf(&self.stream, domain.total_slots)?;
-        let (bytes_accessed, compiled) = self.launch_jit_grouped_agg_into(
-            res,
-            resolved_mask,
-            group_by,
-            domain,
-            &plan,
-            &mut out_buf,
-        )?;
+        let (bytes_accessed, compiled) =
+            self.launch_jit_grouped_agg_into(res, resolved_mask, domain, &plan, &mut out_buf)?;
         let host = self
             .stream
             .clone_dtoh(&out_buf)
             .map_err(|e| format!("dtoh grouped out_buf failed: {e}"))?;
         let groups = plan.decode_out_buf(&host, domain);
         Ok(Some((groups, bytes_accessed, compiled)))
+    }
+
+    fn gpu_jit_hash_grouped_agg(
+        &mut self,
+        res: &CudaResidentSegment,
+        resolved_mask: &GpuResolvedMask,
+        group_by: &[BoundGroupKey],
+        aggs: &[AggPlanItem],
+    ) -> Result<Option<(HashMap<Vec<i64>, Vec<PartialAggState>>, usize, bool)>, String> {
+        let Some(plan) = PreparedGroupedJitPlan::build(res, group_by, aggs)? else {
+            return Ok(None);
+        };
+        let num_keys = plan.key_exprs.len();
+        if num_keys == 0 {
+            return Ok(None);
+        }
+
+        let shape = plan.hash_shape_for(resolved_mask.num_masks());
+        let (func, compiled) = self
+            .jit_cache
+            .get_or_compile_hash_grouped(&self.ctx, &shape)?;
+        let func = func.clone();
+
+        // Start with a conservative power-of-two capacity (`next_power_of_two(num_rows.min(65536) * 2)`)
+        // and double on overflow up to the VRAM scratch budget (`GPU_HASH_GROUP_MAX_BYTES`).
+        let mut cap = res.num_rows.clamp(1_024, 262_144).next_power_of_two() * 2;
+        if plan.hash_table_bytes(cap) > GPU_HASH_GROUP_MAX_BYTES {
+            cap = 65_536;
+            if plan.hash_table_bytes(cap) > GPU_HASH_GROUP_MAX_BYTES {
+                return Ok(None);
+            }
+        }
+
+        let num_rows = res.num_rows;
+        let num_aggs = plan.unique_aggs.len().max(1);
+
+        loop {
+            if plan.hash_table_bytes(cap) > GPU_HASH_GROUP_MAX_BYTES {
+                return Ok(None);
+            }
+            let stride = if num_keys == 1 { cap + 1 } else { cap };
+            let mut ht_state: CudaSlice<u32> = self
+                .stream
+                .alloc_zeros(if num_keys == 1 { 1 } else { cap })
+                .map_err(|e| format!("alloc ht_state failed: {e}"))?;
+            let mut ht_keys: CudaSlice<i64> = if num_keys == 1 {
+                let init = vec![GPU_HASH_EMPTY_KEY; cap];
+                self.stream
+                    .clone_htod(&init)
+                    .map_err(|e| format!("htod ht_keys failed: {e}"))?
+            } else {
+                self.stream
+                    .alloc_zeros(cap * num_keys)
+                    .map_err(|e| format!("alloc ht_keys failed: {e}"))?
+            };
+            let mut ht_cnt: CudaSlice<u64> = self
+                .stream
+                .alloc_zeros(stride)
+                .map_err(|e| format!("alloc ht_cnt failed: {e}"))?;
+            let mut ht_aggs: CudaSlice<i64> = {
+                let mut init = vec![0i64; num_aggs * stride];
+                for (a, u) in plan.unique_aggs.iter().enumerate() {
+                    let v = match u.kind {
+                        GroupedAggOpKind::Sum => 0i64,
+                        GroupedAggOpKind::Min => i64::MAX,
+                        GroupedAggOpKind::Max => i64::MIN,
+                    };
+                    if v != 0 {
+                        init[a * stride..(a + 1) * stride].fill(v);
+                    }
+                }
+                self.stream
+                    .clone_htod(&init)
+                    .map_err(|e| format!("htod ht_aggs failed: {e}"))?
+            };
+            let mut overflow_flag: CudaSlice<u32> = self
+                .stream
+                .alloc_zeros(1)
+                .map_err(|e| format!("alloc overflow_flag failed: {e}"))?;
+
+            let mut bytes_accessed = resolved_mask.num_masks() * res.num_words * 8;
+            let ht_cap_u32 = u32::try_from(cap).map_err(|_| "ht_cap overflow".to_string())?;
+
+            let mut bld = self.stream.launch_builder(&func);
+            match resolved_mask {
+                GpuResolvedMask::All => {}
+                GpuResolvedMask::Single(m) => {
+                    bld.arg(m.as_ref());
+                }
+                GpuResolvedMask::AndAll(ms) => {
+                    for m in ms {
+                        bld.arg(m.as_ref());
+                    }
+                }
+            }
+            bld.arg(&num_rows);
+            for name in &plan.col_names {
+                match res.columns.get(name) {
+                    Some(CudaColumn::Bool { bitmap, byte_len }) => {
+                        bytes_accessed += *byte_len;
+                        bld.arg(bitmap.as_ref());
+                    }
+                    Some(CudaColumn::U8 { raw, raw_bytes, .. }) => {
+                        bytes_accessed += *raw_bytes;
+                        bld.arg(raw);
+                    }
+                    Some(CudaColumn::U16 { raw, raw_bytes, .. }) => {
+                        bytes_accessed += *raw_bytes;
+                        bld.arg(raw);
+                    }
+                    Some(CudaColumn::U32 { raw, raw_bytes, .. }) => {
+                        bytes_accessed += *raw_bytes;
+                        bld.arg(raw);
+                    }
+                    Some(CudaColumn::U64 { raw, raw_bytes, .. }) => {
+                        bytes_accessed += *raw_bytes;
+                        bld.arg(raw);
+                    }
+                    Some(CudaColumn::I8 { raw, raw_bytes, .. }) => {
+                        bytes_accessed += *raw_bytes;
+                        bld.arg(raw);
+                    }
+                    Some(CudaColumn::I16 { raw, raw_bytes, .. }) => {
+                        bytes_accessed += *raw_bytes;
+                        bld.arg(raw);
+                    }
+                    Some(CudaColumn::I32 { raw, raw_bytes, .. }) => {
+                        bytes_accessed += *raw_bytes;
+                        bld.arg(raw);
+                    }
+                    Some(CudaColumn::I64 { raw, raw_bytes, .. }) => {
+                        bytes_accessed += *raw_bytes;
+                        bld.arg(raw);
+                    }
+                    None => return Err(format!("missing column '{name}' on GPU")),
+                }
+            }
+            for k in &plan.consts {
+                bld.arg(k);
+            }
+            bld.arg(&ht_cap_u32);
+            bld.arg(&mut ht_state);
+            bld.arg(&mut ht_keys);
+            bld.arg(&mut ht_cnt);
+            bld.arg(&mut ht_aggs);
+            bld.arg(&mut overflow_flag);
+
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    num_rows.div_ceil(BLOCK_SIZE as usize).min(1024).max(1) as u32,
+                    1,
+                    1,
+                ),
+                block_dim: (BLOCK_SIZE, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { bld.launch(cfg) }
+                .map_err(|e| format!("Tier 2 jit_hash_grouped_agg launch failed: {e}"))?;
+
+            let ovf = self
+                .stream
+                .clone_dtoh(&overflow_flag)
+                .map_err(|e| format!("dtoh overflow_flag failed: {e}"))?;
+            if ovf[0] != 0 {
+                let next_cap = cap.saturating_mul(2);
+                if next_cap == cap || plan.hash_table_bytes(next_cap) > GPU_HASH_GROUP_MAX_BYTES {
+                    return Ok(None);
+                }
+                cap = next_cap;
+                continue;
+            }
+
+            let host_keys = self
+                .stream
+                .clone_dtoh(&ht_keys)
+                .map_err(|e| format!("dtoh ht_keys failed: {e}"))?;
+            let host_cnt = self
+                .stream
+                .clone_dtoh(&ht_cnt)
+                .map_err(|e| format!("dtoh ht_cnt failed: {e}"))?;
+            let host_aggs = self
+                .stream
+                .clone_dtoh(&ht_aggs)
+                .map_err(|e| format!("dtoh ht_aggs failed: {e}"))?;
+
+            let groups = plan.decode_hash_out(cap, &host_keys, &host_cnt, &host_aggs);
+            return Ok(Some((groups, bytes_accessed, compiled)));
+        }
     }
 
     fn gpu_grouped_agg_u8(

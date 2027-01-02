@@ -3,13 +3,13 @@ use crate::bitmap::{AlignedVec, Bitmap};
 use crate::cache::{BitmapCache, CacheKey, CachePolicy, CacheStats};
 use crate::expr::{
     eval_masked_expr_agg_cpu, eval_masked_expr_agg_cpu_range, eval_masked_expr_agg_cpu_seq,
-    eval_norm_batch_contig, eval_norm_batch_sel, AggKind, NormalizedExpr, PartialAggState,
-    EXPR_BATCH,
+    eval_norm_batch_contig, eval_norm_batch_sel, AggKind, BoundGroupKey, NormalizedExpr,
+    PartialAggState, EXPR_BATCH,
 };
 use crate::query::{Aggregation, CompareOp, Filter, Predicate, Query};
 use crate::segment::{ColumnData, Segment};
 use crate::tpch::{TpchQ1Group, TpchQ1Result, DATE_1994_01_01, DATE_1995_01_01, DATE_1998_09_02};
-use crate::zonemap::{ColumnZoneMap, SegmentZoneMap};
+use crate::zonemap::SegmentZoneMap;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -76,7 +76,7 @@ impl CpuBackend {
         &mut self,
         resident: &CpuResidentSegment,
         filter: Option<&Filter>,
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         aggs: &[AggPlanItem],
         strategy: Strategy,
     ) -> Result<SegmentAggOutput, String> {
@@ -198,7 +198,7 @@ impl CpuBackend {
     pub(crate) fn execute_morsel_range_into(
         seg: &Segment,
         mask: &ResolvedMask,
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         aggs: &[AggPlanItem],
         dedup: &DedupAggPlan,
         ws: usize,
@@ -226,7 +226,7 @@ impl CpuBackend {
         seg: &Segment,
         zone_map: Option<&SegmentZoneMap>,
         filter: Option<&Filter>,
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         aggs: &[AggPlanItem],
         dedup: &DedupAggPlan,
         strategy: Strategy,
@@ -253,7 +253,7 @@ impl CpuBackend {
         seg: &Segment,
         zone_map: Option<&SegmentZoneMap>,
         filter: Option<&Filter>,
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         aggs: &[AggPlanItem],
         strategy: Strategy,
     ) -> Result<SegmentAggOutput, String> {
@@ -612,7 +612,7 @@ fn execute_aggs_with_mask(
     seg: &Segment,
     zone_map: Option<&SegmentZoneMap>,
     mask: Option<&Bitmap>,
-    group_by: &[String],
+    group_by: &[BoundGroupKey],
     aggs: &[AggPlanItem],
     mut bytes_accessed: usize,
     hits: u64,
@@ -1053,6 +1053,68 @@ fn masked_minmax_range_resolved(
     Ok(best)
 }
 
+enum BoundKeyEval<'a> {
+    Col(&'a ColumnData),
+    Expr(Vec<&'a ColumnData>, &'a [i64], &'a NormalizedExpr),
+}
+
+impl<'a> BoundKeyEval<'a> {
+    fn bind(seg: &'a Segment, key: &'a BoundGroupKey) -> Result<Self, String> {
+        if let Some(col_name) = key.as_simple_column() {
+            let c = seg
+                .column(col_name)
+                .ok_or_else(|| format!("missing GROUP BY column '{col_name}'"))?;
+            Ok(BoundKeyEval::Col(c))
+        } else {
+            let cols = key
+                .col_names
+                .iter()
+                .map(|cn| {
+                    seg.column(cn)
+                        .ok_or_else(|| format!("missing GROUP BY expression column '{cn}'"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(BoundKeyEval::Expr(cols, &key.consts, &key.body))
+        }
+    }
+
+    #[inline]
+    fn as_col(&self) -> Option<&'a ColumnData> {
+        match self {
+            BoundKeyEval::Col(c) => Some(*c),
+            BoundKeyEval::Expr(..) => None,
+        }
+    }
+
+    #[inline]
+    fn eval_contig(&self, base: usize, out: &mut [i64; EXPR_BATCH]) {
+        match self {
+            BoundKeyEval::Col(col) => {
+                for i in 0..EXPR_BATCH {
+                    out[i] = read_col_i64(col, base + i);
+                }
+            }
+            BoundKeyEval::Expr(cols, consts, body) => {
+                eval_norm_batch_contig(body, cols, consts, base, out);
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_sel(&self, sel: &[usize], out: &mut [i64; EXPR_BATCH]) {
+        match self {
+            BoundKeyEval::Col(col) => {
+                for (i, &r) in sel.iter().enumerate() {
+                    out[i] = read_col_i64(col, r);
+                }
+            }
+            BoundKeyEval::Expr(cols, consts, body) => {
+                eval_norm_batch_sel(body, cols, consts, sel, out);
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal word-range grouped accumulator helper"
@@ -1060,20 +1122,19 @@ fn masked_minmax_range_resolved(
 fn execute_grouped_range_into_acc(
     seg: &Segment,
     mask: &ResolvedMask,
-    group_by: &[String],
+    group_by: &[BoundGroupKey],
     aggs: &[AggPlanItem],
     dedup: &DedupAggPlan,
     ws: usize,
     we: usize,
     acc: &mut MorselAggAcc,
 ) -> Result<(), String> {
-    let group_cols: Vec<&ColumnData> = group_by
+    let group_evals: Vec<BoundKeyEval<'_>> = group_by
         .iter()
-        .map(|c| {
-            seg.column(c)
-                .ok_or_else(|| format!("missing GROUP BY column '{c}'"))
-        })
+        .map(|k| BoundKeyEval::bind(seg, k))
         .collect::<Result<Vec<_>, _>>()?;
+    let simple_cols: Option<Vec<&ColumnData>> =
+        group_evals.iter().map(|e| e.as_col()).collect();
 
     let unique_evals: Vec<BoundUniqueAgg<'_>> = dedup
         .unique_ops
@@ -1113,34 +1174,115 @@ fn execute_grouped_range_into_acc(
             unreachable!("grouped range requires a grouped accumulator")
         }
         GroupAccInner::Direct(table) => {
-            let c0 = group_cols[0];
-            let c1 = group_cols.get(1).copied();
             let spec = table.spec;
+            if let Some(group_cols) = &simple_cols {
+                let c0 = group_cols[0];
+                let c1 = group_cols.get(1).copied();
 
-            // Fused single-pass fast path for 2×U8 direct-indexed GROUP BY with 3 SUM columns
-            // (e.g., TPC-H Q1: (u8, u8) -> COUNT + SUM(u8, u32, u8)). Eliminates the `slots[64]`
-            // stack array and fuses 5 separate loops into 1 pass over each 64-row word.
-            if let (
-                ColumnData::U8 { raw: g0, .. },
-                Some(ColumnData::U8 { raw: g1, .. }),
-                [UniqueOpKind::Sum, UniqueOpKind::Sum, UniqueOpKind::Sum],
-                [BoundUniqueAgg::Col(ColumnData::U8 { raw: a0, .. }), BoundUniqueAgg::Col(ColumnData::U32 { raw: a1, .. }), BoundUniqueAgg::Col(ColumnData::U8 { raw: a2, .. })],
-            ) = (c0, c1, table.soa.op_kinds.as_slice(), unique_evals.as_slice())
-            {
-                let g0 = g0.as_slice();
-                let g1 = g1.as_slice();
-                let a0 = a0.as_slice();
-                let a1 = a1.as_slice();
-                let a2 = a2.as_slice();
-                let min0 = spec.min0 as usize;
-                let min1 = spec.min1 as usize;
-                let stride = spec.range1;
-                let counts = table.soa.counts.as_mut_slice();
-                let (head, tail) = table.soa.values.split_at_mut(1);
-                let (mid, last) = tail.split_at_mut(1);
-                let v0 = head[0].as_mut_slice();
-                let v1 = mid[0].as_mut_slice();
-                let v2 = last[0].as_mut_slice();
+                // Fused single-pass fast path for 2×U8 direct-indexed GROUP BY with 3 SUM columns
+                // (e.g., TPC-H Q1: (u8, u8) -> COUNT + SUM(u8, u32, u8)). Eliminates the `slots[64]`
+                // stack array and fuses 5 separate loops into 1 pass over each 64-row word.
+                if let (
+                    ColumnData::U8 { raw: g0, .. },
+                    Some(ColumnData::U8 { raw: g1, .. }),
+                    [UniqueOpKind::Sum, UniqueOpKind::Sum, UniqueOpKind::Sum],
+                    [BoundUniqueAgg::Col(ColumnData::U8 { raw: a0, .. }), BoundUniqueAgg::Col(ColumnData::U32 { raw: a1, .. }), BoundUniqueAgg::Col(ColumnData::U8 { raw: a2, .. })],
+                ) = (c0, c1, table.soa.op_kinds.as_slice(), unique_evals.as_slice())
+                {
+                    let g0 = g0.as_slice();
+                    let g1 = g1.as_slice();
+                    let a0 = a0.as_slice();
+                    let a1 = a1.as_slice();
+                    let a2 = a2.as_slice();
+                    let min0 = spec.min0 as usize;
+                    let min1 = spec.min1 as usize;
+                    let stride = spec.range1;
+                    let counts = table.soa.counts.as_mut_slice();
+                    let (head, tail) = table.soa.values.split_at_mut(1);
+                    let (mid, last) = tail.split_at_mut(1);
+                    let v0 = head[0].as_mut_slice();
+                    let v1 = mid[0].as_mut_slice();
+                    let v2 = last[0].as_mut_slice();
+
+                    for w in ws..we {
+                        let mut m = word_at(w);
+                        if m == 0 {
+                            continue;
+                        }
+                        let base = w * 64;
+                        if base + 64 <= num_rows {
+                            let sg0 = &g0[base..base + 64];
+                            let sg1 = &g1[base..base + 64];
+                            let sa0 = &a0[base..base + 64];
+                            let sa1 = &a1[base..base + 64];
+                            let sa2 = &a2[base..base + 64];
+                            if m == u64::MAX {
+                                for i in 0..64 {
+                                    let s =
+                                        (sg0[i] as usize - min0) * stride + (sg1[i] as usize - min1);
+                                    counts[s] += 1;
+                                    v0[s] = v0[s].wrapping_add(sa0[i] as i64);
+                                    v1[s] = v1[s].wrapping_add(sa1[i] as i64);
+                                    v2[s] = v2[s].wrapping_add(sa2[i] as i64);
+                                }
+                                continue;
+                            }
+                            if m.count_ones() >= 24 {
+                                let mut mb = m;
+                                for i in 0..64 {
+                                    let bit = mb & 1;
+                                    let keep = -(bit as i64);
+                                    let s =
+                                        (sg0[i] as usize - min0) * stride + (sg1[i] as usize - min1);
+                                    counts[s] += bit;
+                                    v0[s] = v0[s].wrapping_add((sa0[i] as i64) & keep);
+                                    v1[s] = v1[s].wrapping_add((sa1[i] as i64) & keep);
+                                    v2[s] = v2[s].wrapping_add((sa2[i] as i64) & keep);
+                                    mb >>= 1;
+                                }
+                                continue;
+                            }
+                        }
+                        while m != 0 {
+                            let r = base + m.trailing_zeros() as usize;
+                            let s = (g0[r] as usize - min0) * stride + (g1[r] as usize - min1);
+                            counts[s] += 1;
+                            v0[s] = v0[s].wrapping_add(a0[r] as i64);
+                            v1[s] = v1[s].wrapping_add(a1[r] as i64);
+                            v2[s] = v2[s].wrapping_add(a2[r] as i64);
+                            m &= m - 1;
+                        }
+                    }
+                    return Ok(());
+                }
+
+                let mut sel = [0usize; EXPR_BATCH];
+                let mut sel_len = 0usize;
+                let mut slots = [0usize; EXPR_BATCH];
+                let mut vals = [0i64; EXPR_BATCH];
+
+                let flush_sel = |soa: &mut SoaAccumulators,
+                                 sel: &[usize],
+                                 slots: &mut [usize; EXPR_BATCH],
+                                 vals: &mut [i64; EXPR_BATCH]| {
+                    let n = sel.len();
+                    if n == 0 {
+                        return;
+                    }
+                    fill_direct_slots_sel(spec, c0, c1, sel, slots);
+                    soa.add_counts_sel(&slots[..n]);
+                    for (u_idx, eval) in unique_evals.iter().enumerate() {
+                        match eval {
+                            BoundUniqueAgg::Col(col) => {
+                                soa.update_col_sel(u_idx, col, sel, &slots[..n]);
+                            }
+                            BoundUniqueAgg::Expr(cols, consts, body) => {
+                                eval_norm_batch_sel(body, cols, consts, sel, vals);
+                                soa.update_vals_sel(u_idx, &vals[..n], &slots[..n]);
+                            }
+                        }
+                    }
+                };
 
                 for w in ws..we {
                     let mut m = word_at(w);
@@ -1148,156 +1290,247 @@ fn execute_grouped_range_into_acc(
                         continue;
                     }
                     let base = w * 64;
-                    if base + 64 <= num_rows {
-                        let sg0 = &g0[base..base + 64];
-                        let sg1 = &g1[base..base + 64];
-                        let sa0 = &a0[base..base + 64];
-                        let sa1 = &a1[base..base + 64];
-                        let sa2 = &a2[base..base + 64];
+                    if base + EXPR_BATCH <= num_rows {
                         if m == u64::MAX {
-                            for i in 0..64 {
-                                let s =
-                                    (sg0[i] as usize - min0) * stride + (sg1[i] as usize - min1);
-                                counts[s] += 1;
-                                v0[s] = v0[s].wrapping_add(sa0[i] as i64);
-                                v1[s] = v1[s].wrapping_add(sa1[i] as i64);
-                                v2[s] = v2[s].wrapping_add(sa2[i] as i64);
+                            fill_direct_slots_contig(spec, c0, c1, base, &mut slots);
+                            table.soa.add_counts_contig(&slots);
+                            for (u_idx, eval) in unique_evals.iter().enumerate() {
+                                match eval {
+                                    BoundUniqueAgg::Col(col) => {
+                                        table.soa.update_col_contig(u_idx, col, base, &slots);
+                                    }
+                                    BoundUniqueAgg::Expr(cols, consts, body) => {
+                                        eval_norm_batch_contig(body, cols, consts, base, &mut vals);
+                                        table.soa.update_vals_contig(u_idx, &vals, &slots);
+                                    }
+                                }
                             }
                             continue;
                         }
                         if m.count_ones() >= 24 {
-                            let mut mb = m;
-                            for i in 0..64 {
-                                let bit = mb & 1;
-                                let keep = -(bit as i64);
-                                let s =
-                                    (sg0[i] as usize - min0) * stride + (sg1[i] as usize - min1);
-                                counts[s] += bit;
-                                v0[s] = v0[s].wrapping_add((sa0[i] as i64) & keep);
-                                v1[s] = v1[s].wrapping_add((sa1[i] as i64) & keep);
-                                v2[s] = v2[s].wrapping_add((sa2[i] as i64) & keep);
-                                mb >>= 1;
+                            fill_direct_slots_contig(spec, c0, c1, base, &mut slots);
+                            table.soa.add_counts_dense_masked(&slots, m);
+                            for (u_idx, eval) in unique_evals.iter().enumerate() {
+                                match eval {
+                                    BoundUniqueAgg::Col(col) => {
+                                        table.soa.update_col_dense_masked(u_idx, col, base, &slots, m);
+                                    }
+                                    BoundUniqueAgg::Expr(cols, consts, body) => {
+                                        eval_norm_batch_contig(body, cols, consts, base, &mut vals);
+                                        table.soa.update_vals_dense_masked(u_idx, &vals, &slots, m);
+                                    }
+                                }
                             }
                             continue;
                         }
                     }
                     while m != 0 {
-                        let r = base + m.trailing_zeros() as usize;
-                        let s = (g0[r] as usize - min0) * stride + (g1[r] as usize - min1);
-                        counts[s] += 1;
-                        v0[s] = v0[s].wrapping_add(a0[r] as i64);
-                        v1[s] = v1[s].wrapping_add(a1[r] as i64);
-                        v2[s] = v2[s].wrapping_add(a2[r] as i64);
+                        let tz = m.trailing_zeros() as usize;
+                        sel[sel_len] = base + tz;
+                        sel_len += 1;
+                        if sel_len == EXPR_BATCH {
+                            flush_sel(&mut table.soa, &sel[..EXPR_BATCH], &mut slots, &mut vals);
+                            sel_len = 0;
+                        }
                         m &= m - 1;
                     }
                 }
-                return Ok(());
-            }
-
-            let mut sel = [0usize; EXPR_BATCH];
-            let mut sel_len = 0usize;
-            let mut slots = [0usize; EXPR_BATCH];
-            let mut vals = [0i64; EXPR_BATCH];
-
-            let flush_sel = |soa: &mut SoaAccumulators,
-                             sel: &[usize],
-                             slots: &mut [usize; EXPR_BATCH],
-                             vals: &mut [i64; EXPR_BATCH]| {
-                let n = sel.len();
-                if n == 0 {
-                    return;
+                if sel_len > 0 {
+                    flush_sel(&mut table.soa, &sel[..sel_len], &mut slots, &mut vals);
                 }
-                fill_direct_slots_sel(spec, c0, c1, sel, slots);
-                soa.add_counts_sel(&slots[..n]);
-                for (u_idx, eval) in unique_evals.iter().enumerate() {
-                    match eval {
-                        BoundUniqueAgg::Col(col) => {
-                            soa.update_col_sel(u_idx, col, sel, &slots[..n]);
+            } else {
+                // Computed direct-index GROUP BY keys (e.g. `YEAR(EventDate)`, `MONTH(EventDate)`, constants).
+                let k0 = &group_evals[0];
+                let k1 = group_evals.get(1);
+                let mut sel = [0usize; EXPR_BATCH];
+                let mut sel_len = 0usize;
+                let mut kb0 = [0i64; EXPR_BATCH];
+                let mut kb1 = [0i64; EXPR_BATCH];
+                let mut slots = [0usize; EXPR_BATCH];
+                let mut vals = [0i64; EXPR_BATCH];
+
+                let compute_slots = |n: usize,
+                                     kb0: &[i64; EXPR_BATCH],
+                                     kb1: &[i64; EXPR_BATCH],
+                                     slots: &mut [usize; EXPR_BATCH]| {
+                    if spec.num_cols == 1 {
+                        for i in 0..n {
+                            slots[i] = kb0[i].wrapping_sub(spec.min0) as usize;
                         }
-                        BoundUniqueAgg::Expr(cols, consts, body) => {
-                            eval_norm_batch_sel(body, cols, consts, sel, vals);
-                            soa.update_vals_sel(u_idx, &vals[..n], &slots[..n]);
+                    } else {
+                        for i in 0..n {
+                            let s0 = kb0[i].wrapping_sub(spec.min0) as usize;
+                            let s1 = kb1[i].wrapping_sub(spec.min1) as usize;
+                            slots[i] = s0 * spec.range1 + s1;
                         }
                     }
-                }
-            };
+                };
 
-            for w in ws..we {
-                let mut m = word_at(w);
-                if m == 0 {
-                    continue;
-                }
-                let base = w * 64;
-                if base + EXPR_BATCH <= num_rows {
-                    if m == u64::MAX {
-                        fill_direct_slots_contig(spec, c0, c1, base, &mut slots);
-                        table.soa.add_counts_contig(&slots);
-                        for (u_idx, eval) in unique_evals.iter().enumerate() {
-                            match eval {
-                                BoundUniqueAgg::Col(col) => {
-                                    table.soa.update_col_contig(u_idx, col, base, &slots);
+                let flush_sel = |soa: &mut SoaAccumulators,
+                                 sel: &[usize],
+                                 kb0: &mut [i64; EXPR_BATCH],
+                                 kb1: &mut [i64; EXPR_BATCH],
+                                 slots: &mut [usize; EXPR_BATCH],
+                                 vals: &mut [i64; EXPR_BATCH]| {
+                    let n = sel.len();
+                    if n == 0 {
+                        return;
+                    }
+                    k0.eval_sel(sel, kb0);
+                    if let Some(k1) = k1 {
+                        k1.eval_sel(sel, kb1);
+                    }
+                    compute_slots(n, kb0, kb1, slots);
+                    soa.add_counts_sel(&slots[..n]);
+                    for (u_idx, eval) in unique_evals.iter().enumerate() {
+                        match eval {
+                            BoundUniqueAgg::Col(col) => {
+                                soa.update_col_sel(u_idx, col, sel, &slots[..n]);
+                            }
+                            BoundUniqueAgg::Expr(cols, consts, body) => {
+                                eval_norm_batch_sel(body, cols, consts, sel, vals);
+                                soa.update_vals_sel(u_idx, &vals[..n], &slots[..n]);
+                            }
+                        }
+                    }
+                };
+
+                for w in ws..we {
+                    let mut m = word_at(w);
+                    if m == 0 {
+                        continue;
+                    }
+                    let base = w * 64;
+                    if base + EXPR_BATCH <= num_rows && (m == u64::MAX || m.count_ones() >= 24) {
+                        k0.eval_contig(base, &mut kb0);
+                        if let Some(k1) = k1 {
+                            k1.eval_contig(base, &mut kb1);
+                        }
+                        compute_slots(EXPR_BATCH, &kb0, &kb1, &mut slots);
+                        if m == u64::MAX {
+                            table.soa.add_counts_contig(&slots);
+                            for (u_idx, eval) in unique_evals.iter().enumerate() {
+                                match eval {
+                                    BoundUniqueAgg::Col(col) => {
+                                        table.soa.update_col_contig(u_idx, col, base, &slots);
+                                    }
+                                    BoundUniqueAgg::Expr(cols, consts, body) => {
+                                        eval_norm_batch_contig(body, cols, consts, base, &mut vals);
+                                        table.soa.update_vals_contig(u_idx, &vals, &slots);
+                                    }
                                 }
-                                BoundUniqueAgg::Expr(cols, consts, body) => {
-                                    eval_norm_batch_contig(body, cols, consts, base, &mut vals);
-                                    table.soa.update_vals_contig(u_idx, &vals, &slots);
+                            }
+                        } else {
+                            table.soa.add_counts_dense_masked(&slots, m);
+                            for (u_idx, eval) in unique_evals.iter().enumerate() {
+                                match eval {
+                                    BoundUniqueAgg::Col(col) => {
+                                        table.soa.update_col_dense_masked(u_idx, col, base, &slots, m);
+                                    }
+                                    BoundUniqueAgg::Expr(cols, consts, body) => {
+                                        eval_norm_batch_contig(body, cols, consts, base, &mut vals);
+                                        table.soa.update_vals_dense_masked(u_idx, &vals, &slots, m);
+                                    }
                                 }
                             }
                         }
                         continue;
                     }
-                    // Dense word fast path (>= 24/64 set bits): contiguous loads + branchless
-                    // mask application avoids the serial `trailing_zeros` dependency chain.
-                    if m.count_ones() >= 24 {
-                        fill_direct_slots_contig(spec, c0, c1, base, &mut slots);
-                        table.soa.add_counts_dense_masked(&slots, m);
-                        for (u_idx, eval) in unique_evals.iter().enumerate() {
-                            match eval {
-                                BoundUniqueAgg::Col(col) => {
-                                    table.soa.update_col_dense_masked(u_idx, col, base, &slots, m);
-                                }
-                                BoundUniqueAgg::Expr(cols, consts, body) => {
-                                    eval_norm_batch_contig(body, cols, consts, base, &mut vals);
-                                    table.soa.update_vals_dense_masked(u_idx, &vals, &slots, m);
-                                }
-                            }
+                    while m != 0 {
+                        let tz = m.trailing_zeros() as usize;
+                        sel[sel_len] = base + tz;
+                        sel_len += 1;
+                        if sel_len == EXPR_BATCH {
+                            flush_sel(
+                                &mut table.soa,
+                                &sel[..EXPR_BATCH],
+                                &mut kb0,
+                                &mut kb1,
+                                &mut slots,
+                                &mut vals,
+                            );
+                            sel_len = 0;
                         }
-                        continue;
+                        m &= m - 1;
                     }
                 }
-                while m != 0 {
-                    let tz = m.trailing_zeros() as usize;
-                    sel[sel_len] = base + tz;
-                    sel_len += 1;
-                    if sel_len == EXPR_BATCH {
-                        flush_sel(&mut table.soa, &sel[..EXPR_BATCH], &mut slots, &mut vals);
-                        sel_len = 0;
-                    }
-                    m &= m - 1;
+                if sel_len > 0 {
+                    flush_sel(
+                        &mut table.soa,
+                        &sel[..sel_len],
+                        &mut kb0,
+                        &mut kb1,
+                        &mut slots,
+                        &mut vals,
+                    );
                 }
-            }
-            if sel_len > 0 {
-                flush_sel(&mut table.soa, &sel[..sel_len], &mut slots, &mut vals);
             }
         }
         GroupAccInner::Hash(table) => {
-            let c0 = group_cols[0];
-            let c1 = group_cols.get(1).copied();
             let mut sel = [0usize; EXPR_BATCH];
             let mut sel_len = 0usize;
             let mut keys = [0u128; EXPR_BATCH];
             let mut slots = [0usize; EXPR_BATCH];
             let mut vals = [0i64; EXPR_BATCH];
+            let mut kb0 = [0i64; EXPR_BATCH];
+            let mut kb1 = [0i64; EXPR_BATCH];
+
+            let fill_keys_sel = |sel: &[usize],
+                                 keys: &mut [u128; EXPR_BATCH],
+                                 kb0: &mut [i64; EXPR_BATCH],
+                                 kb1: &mut [i64; EXPR_BATCH]| {
+                if let Some(group_cols) = &simple_cols {
+                    fill_packed_keys_sel(group_cols[0], group_cols.get(1).copied(), sel, keys);
+                } else {
+                    let n = sel.len();
+                    group_evals[0].eval_sel(sel, kb0);
+                    if let Some(k1) = group_evals.get(1) {
+                        k1.eval_sel(sel, kb1);
+                        for i in 0..n {
+                            keys[i] = (kb0[i] as u64 as u128) | ((kb1[i] as u64 as u128) << 64);
+                        }
+                    } else {
+                        for i in 0..n {
+                            keys[i] = kb0[i] as u64 as u128;
+                        }
+                    }
+                }
+            };
+
+            let fill_keys_contig = |base: usize,
+                                    keys: &mut [u128; EXPR_BATCH],
+                                    kb0: &mut [i64; EXPR_BATCH],
+                                    kb1: &mut [i64; EXPR_BATCH]| {
+                if let Some(group_cols) = &simple_cols {
+                    fill_packed_keys_contig(group_cols[0], group_cols.get(1).copied(), base, keys);
+                } else {
+                    group_evals[0].eval_contig(base, kb0);
+                    if let Some(k1) = group_evals.get(1) {
+                        k1.eval_contig(base, kb1);
+                        for i in 0..EXPR_BATCH {
+                            keys[i] = (kb0[i] as u64 as u128) | ((kb1[i] as u64 as u128) << 64);
+                        }
+                    } else {
+                        for i in 0..EXPR_BATCH {
+                            keys[i] = kb0[i] as u64 as u128;
+                        }
+                    }
+                }
+            };
 
             let flush_sel = |table: &mut FastGroupTable,
                              sel: &[usize],
                              keys: &mut [u128; EXPR_BATCH],
+                             kb0: &mut [i64; EXPR_BATCH],
+                             kb1: &mut [i64; EXPR_BATCH],
                              slots: &mut [usize; EXPR_BATCH],
                              vals: &mut [i64; EXPR_BATCH]| {
                 let n = sel.len();
                 if n == 0 {
                     return;
                 }
-                fill_packed_keys_sel(c0, c1, sel, keys);
+                fill_keys_sel(sel, keys, kb0, kb1);
+                table.reserve(n);
                 for i in 0..n {
                     slots[i] = table.get_or_insert_slot(keys[i]);
                 }
@@ -1322,7 +1555,8 @@ fn execute_grouped_range_into_acc(
                 }
                 let base = w * 64;
                 if m == u64::MAX && base + EXPR_BATCH <= num_rows {
-                    fill_packed_keys_contig(c0, c1, base, &mut keys);
+                    fill_keys_contig(base, &mut keys, &mut kb0, &mut kb1);
+                    table.reserve(EXPR_BATCH);
                     for i in 0..EXPR_BATCH {
                         slots[i] = table.get_or_insert_slot(keys[i]);
                     }
@@ -1345,79 +1579,133 @@ fn execute_grouped_range_into_acc(
                     sel[sel_len] = base + tz;
                     sel_len += 1;
                     if sel_len == EXPR_BATCH {
-                        flush_sel(table, &sel[..EXPR_BATCH], &mut keys, &mut slots, &mut vals);
+                        flush_sel(
+                            table,
+                            &sel[..EXPR_BATCH],
+                            &mut keys,
+                            &mut kb0,
+                            &mut kb1,
+                            &mut slots,
+                            &mut vals,
+                        );
                         sel_len = 0;
                     }
                     m &= m - 1;
                 }
             }
             if sel_len > 0 {
-                flush_sel(table, &sel[..sel_len], &mut keys, &mut slots, &mut vals);
+                flush_sel(
+                    table,
+                    &sel[..sel_len],
+                    &mut keys,
+                    &mut kb0,
+                    &mut kb1,
+                    &mut slots,
+                    &mut vals,
+                );
             }
         }
-        GroupAccInner::General(local) => {
-            let agg_kinds: Vec<AggKind> = aggs.iter().map(|a| a.kind).collect();
-            let mut key_buf: Vec<i64> = vec![0; group_cols.len()];
+        GroupAccInner::General(table) => {
+            let num_k = group_evals.len();
+            let mut sel = [0usize; EXPR_BATCH];
+            let mut sel_len = 0usize;
+            let mut kbufs: Vec<[i64; EXPR_BATCH]> = vec![[0i64; EXPR_BATCH]; num_k];
+            let mut key_row: Vec<i64> = vec![0; num_k];
+            let mut slots = [0usize; EXPR_BATCH];
+            let mut vals = [0i64; EXPR_BATCH];
+
+            let flush_sel = |table: &mut FlatKeyGroupTable,
+                             sel: &[usize],
+                             kbufs: &mut [[i64; EXPR_BATCH]],
+                             key_row: &mut [i64],
+                             slots: &mut [usize; EXPR_BATCH],
+                             vals: &mut [i64; EXPR_BATCH]| {
+                let n = sel.len();
+                if n == 0 {
+                    return;
+                }
+                for (ki, eval) in group_evals.iter().enumerate() {
+                    eval.eval_sel(sel, &mut kbufs[ki]);
+                }
+                table.reserve(n);
+                for i in 0..n {
+                    for ki in 0..num_k {
+                        key_row[ki] = kbufs[ki][i];
+                    }
+                    slots[i] = table.get_or_insert_slot(key_row);
+                }
+                table.soa.add_counts_sel(&slots[..n]);
+                for (u_idx, eval) in unique_evals.iter().enumerate() {
+                    match eval {
+                        BoundUniqueAgg::Col(col) => {
+                            table.soa.update_col_sel(u_idx, col, sel, &slots[..n]);
+                        }
+                        BoundUniqueAgg::Expr(cols, consts, body) => {
+                            eval_norm_batch_sel(body, cols, consts, sel, vals);
+                            table.soa.update_vals_sel(u_idx, &vals[..n], &slots[..n]);
+                        }
+                    }
+                }
+            };
+
             for w in ws..we {
                 let mut m = word_at(w);
                 if m == 0 {
                     continue;
                 }
                 let base = w * 64;
-                while m != 0 {
-                    let tz = m.trailing_zeros() as usize;
-                    let r = base + tz;
-                    for (gi, col) in group_cols.iter().enumerate() {
-                        key_buf[gi] = read_col_i64(col, r);
+                if m == u64::MAX && base + EXPR_BATCH <= num_rows {
+                    for (ki, eval) in group_evals.iter().enumerate() {
+                        eval.eval_contig(base, &mut kbufs[ki]);
                     }
-                    let entry = if let Some(existing) = local.get_mut(key_buf.as_slice()) {
-                        existing
-                    } else {
-                        local.entry(key_buf.clone()).or_insert_with(|| {
-                            agg_kinds
-                                .iter()
-                                .map(|&k| PartialAggState::empty(k))
-                                .collect()
-                        })
-                    };
-                    for (idx, a) in aggs.iter().enumerate() {
-                        match a.kind {
-                            AggKind::Count => {
-                                if let PartialAggState::Count(cnt) = &mut entry[idx] {
-                                    *cnt += 1;
-                                }
+                    table.reserve(EXPR_BATCH);
+                    for i in 0..EXPR_BATCH {
+                        for ki in 0..num_k {
+                            key_row[ki] = kbufs[ki][i];
+                        }
+                        slots[i] = table.get_or_insert_slot(&key_row);
+                    }
+                    table.soa.add_counts_contig(&slots);
+                    for (u_idx, eval) in unique_evals.iter().enumerate() {
+                        match eval {
+                            BoundUniqueAgg::Col(col) => {
+                                table.soa.update_col_contig(u_idx, col, base, &slots);
                             }
-                            _ => {
-                                let v = if let Some(col_name) =
-                                    a.expr.as_ref().and_then(|e| e.as_simple_column())
-                                {
-                                    let col = seg
-                                        .column(col_name)
-                                        .ok_or_else(|| format!("missing agg column '{col_name}'"))?;
-                                    read_col_i64(col, r)
-                                } else if let Some(b) = &a.bound {
-                                    let cols = b
-                                        .col_names
-                                        .iter()
-                                        .map(|cn| {
-                                            seg.column(cn).ok_or_else(|| {
-                                                format!("missing expr column '{cn}'")
-                                            })
-                                        })
-                                        .collect::<Result<Vec<_>, _>>()?;
-                                    eval_norm_inline(&b.shape.body, &cols, &b.consts, r)
-                                } else {
-                                    return Err(format!(
-                                        "missing expression for aggregate '{}'",
-                                        a.alias
-                                    ));
-                                };
-                                update_partial(&mut entry[idx], v);
+                            BoundUniqueAgg::Expr(cols, consts, body) => {
+                                eval_norm_batch_contig(body, cols, consts, base, &mut vals);
+                                table.soa.update_vals_contig(u_idx, &vals, &slots);
                             }
                         }
                     }
+                    continue;
+                }
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    sel[sel_len] = base + tz;
+                    sel_len += 1;
+                    if sel_len == EXPR_BATCH {
+                        flush_sel(
+                            table,
+                            &sel[..EXPR_BATCH],
+                            &mut kbufs,
+                            &mut key_row,
+                            &mut slots,
+                            &mut vals,
+                        );
+                        sel_len = 0;
+                    }
                     m &= m - 1;
                 }
+            }
+            if sel_len > 0 {
+                flush_sel(
+                    table,
+                    &sel[..sel_len],
+                    &mut kbufs,
+                    &mut key_row,
+                    &mut slots,
+                    &mut vals,
+                );
             }
         }
     }
@@ -3372,13 +3660,13 @@ pub(crate) struct DirectGroupSpec {
 
 impl DirectGroupSpec {
     pub(crate) fn from_zone_maps(
-        group_by: &[String],
+        group_by: &[BoundGroupKey],
         zone_maps: &[&SegmentZoneMap],
     ) -> Option<Self> {
         if group_by.is_empty() || group_by.len() > 2 || zone_maps.is_empty() {
             return None;
         }
-        let col_bounds = |col: &str| -> Option<(i64, i64)> {
+        let key_bounds = |key: &BoundGroupKey| -> Option<(i64, i64)> {
             let mut min_v = i64::MAX;
             let mut max_v = i64::MIN;
             let mut saw_any = false;
@@ -3386,25 +3674,10 @@ impl DirectGroupSpec {
                 if zm.num_rows == 0 {
                     continue;
                 }
-                match zm.columns.get(col)? {
-                    ColumnZoneMap::Int { min, max } => {
-                        let lo = i64::try_from(*min).ok()?;
-                        let hi = i64::try_from(*max).ok()?;
-                        min_v = min_v.min(lo);
-                        max_v = max_v.max(hi);
-                        saw_any = true;
-                    }
-                    ColumnZoneMap::SignedInt { min, max } => {
-                        min_v = min_v.min(*min);
-                        max_v = max_v.max(*max);
-                        saw_any = true;
-                    }
-                    ColumnZoneMap::Bool { .. } => {
-                        min_v = min_v.min(0);
-                        max_v = max_v.max(1);
-                        saw_any = true;
-                    }
-                }
+                let (lo, hi) = key.zone_map_bounds(zm)?;
+                min_v = min_v.min(lo);
+                max_v = max_v.max(hi);
+                saw_any = true;
             }
             if saw_any && max_v >= min_v {
                 Some((min_v, max_v))
@@ -3413,7 +3686,7 @@ impl DirectGroupSpec {
             }
         };
 
-        let (min0, max0) = col_bounds(&group_by[0])?;
+        let (min0, max0) = key_bounds(&group_by[0])?;
         let span0 = (i128::from(max0) - i128::from(min0)) + 1;
         let range0 = usize::try_from(span0).ok()?;
         if range0 == 0 || range0 > DIRECT_GROUP_MAX_SLOTS {
@@ -3430,7 +3703,7 @@ impl DirectGroupSpec {
             });
         }
 
-        let (min1, max1) = col_bounds(&group_by[1])?;
+        let (min1, max1) = key_bounds(&group_by[1])?;
         let span1 = (i128::from(max1) - i128::from(min1)) + 1;
         let range1 = usize::try_from(span1).ok()?;
         let total_slots = range0.checked_mul(range1)?;
@@ -4199,6 +4472,13 @@ impl FastGroupTable {
     }
 
     #[inline]
+    fn reserve(&mut self, additional: usize) {
+        while (self.len + additional) * 10 >= self.keys.len() * 7 {
+            self.grow();
+        }
+    }
+
+    #[inline]
     fn get_or_insert_slot(&mut self, key: u128) -> usize {
         if (self.len + 1) * 10 >= self.keys.len() * 7 {
             self.grow();
@@ -4279,11 +4559,136 @@ impl FastGroupTable {
     }
 }
 
+/// Flat open-addressing hash table for multi-key (`>= 3` columns) high-cardinality `GROUP BY`
+/// (e.g. ClickBench Q35 `(ClientIP, ClientIP-1, ClientIP-2, ClientIP-3)` and Q40).
+/// Stores keys contiguously in a single `Vec<i64>` with zero per-row heap allocations.
+struct FlatKeyGroupTable {
+    keys: Vec<i64>,
+    occupied: Vec<bool>,
+    soa: SoaAccumulators,
+    len: usize,
+    mask: usize,
+    num_group_cols: usize,
+}
+
+impl FlatKeyGroupTable {
+    fn new(num_group_cols: usize, op_kinds: &[UniqueOpKind]) -> Self {
+        let cap = 64usize;
+        Self {
+            keys: vec![0; cap * num_group_cols],
+            occupied: vec![false; cap],
+            soa: SoaAccumulators::new(cap, op_kinds),
+            len: 0,
+            mask: cap - 1,
+            num_group_cols,
+        }
+    }
+
+    #[inline(always)]
+    fn hash_slice(key: &[i64]) -> usize {
+        let mut h = 0x9E37_79B9_7F4A_7C15u64;
+        for &v in key {
+            h = (h ^ (v as u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h ^= h >> 27;
+        }
+        (h ^ (h >> 31)) as usize
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        while (self.len + additional) * 10 >= self.occupied.len() * 7 {
+            self.grow();
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_slot(&mut self, key: &[i64]) -> usize {
+        let cap = self.occupied.len();
+        if (self.len + 1) * 10 >= cap * 7 {
+            self.grow();
+        }
+        let k = self.num_group_cols;
+        let mut idx = Self::hash_slice(key) & self.mask;
+        loop {
+            let base = idx * k;
+            if !self.occupied[idx] {
+                self.occupied[idx] = true;
+                self.keys[base..base + k].copy_from_slice(key);
+                self.soa.reset_slot(idx);
+                self.len += 1;
+                return idx;
+            }
+            if &self.keys[base..base + k] == key {
+                return idx;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let old_cap = self.occupied.len();
+        let new_cap = old_cap * 2;
+        let new_mask = new_cap - 1;
+        let k = self.num_group_cols;
+        let mut new_keys = vec![0i64; new_cap * k];
+        let mut new_occ = vec![false; new_cap];
+        let mut new_soa = SoaAccumulators::new(new_cap, &self.soa.op_kinds);
+
+        for old_idx in 0..old_cap {
+            if !self.occupied[old_idx] {
+                continue;
+            }
+            let old_slice = &self.keys[old_idx * k..(old_idx + 1) * k];
+            let mut idx = Self::hash_slice(old_slice) & new_mask;
+            while new_occ[idx] {
+                idx = (idx + 1) & new_mask;
+            }
+            new_occ[idx] = true;
+            new_keys[idx * k..(idx + 1) * k].copy_from_slice(old_slice);
+            new_soa.counts[idx] = self.soa.counts[old_idx];
+            for u in 0..self.soa.values.len() {
+                new_soa.values[u][idx] = self.soa.values[u][old_idx];
+            }
+        }
+
+        self.keys = new_keys;
+        self.occupied = new_occ;
+        self.soa = new_soa;
+        self.mask = new_mask;
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        let k = self.num_group_cols;
+        for slot in 0..other.occupied.len() {
+            if !other.occupied[slot] {
+                continue;
+            }
+            let key = &other.keys[slot * k..(slot + 1) * k];
+            let dst_slot = self.get_or_insert_slot(key);
+            self.soa.merge_slot_from(dst_slot, &other.soa, slot);
+        }
+    }
+
+    fn into_hashmap(self, plan: &DedupAggPlan) -> HashMap<Vec<i64>, Vec<PartialAggState>> {
+        let k = self.num_group_cols;
+        let mut out = HashMap::with_capacity(self.len);
+        for slot in 0..self.occupied.len() {
+            if !self.occupied[slot] || self.soa.counts[slot] == 0 {
+                continue;
+            }
+            let key_vec = self.keys[slot * k..(slot + 1) * k].to_vec();
+            out.insert(key_vec, self.soa.emit_partial_states(slot, plan));
+        }
+        out
+    }
+}
+
 enum GroupAccInner {
     Ungrouped(Option<Vec<PartialAggState>>),
     Direct(DirectGroupTable),
     Hash(FastGroupTable),
-    General(HashMap<Vec<i64>, Vec<PartialAggState>>),
+    General(FlatKeyGroupTable),
 }
 
 /// Reusable thread-local morsel aggregate accumulator shared across all morsels
@@ -4309,7 +4714,7 @@ impl MorselAggAcc {
         } else if num_group_cols <= 2 {
             GroupAccInner::Hash(FastGroupTable::new(num_group_cols, &dedup.op_kinds))
         } else {
-            GroupAccInner::General(HashMap::new())
+            GroupAccInner::General(FlatKeyGroupTable::new(num_group_cols, &dedup.op_kinds))
         };
         Self {
             bytes_accessed: 0,
@@ -4340,20 +4745,7 @@ impl MorselAggAcc {
             }
             (GroupAccInner::Direct(a), GroupAccInner::Direct(b)) => a.merge_from(&b),
             (GroupAccInner::Hash(a), GroupAccInner::Hash(b)) => a.merge_from(&b),
-            (GroupAccInner::General(a), GroupAccInner::General(b)) => {
-                for (k, states) in b {
-                    match a.get_mut(&k) {
-                        Some(existing) => {
-                            for (dst, src) in existing.iter_mut().zip(states) {
-                                dst.merge(src);
-                            }
-                        }
-                        None => {
-                            a.insert(k, states);
-                        }
-                    }
-                }
-            }
+            (GroupAccInner::General(a), GroupAccInner::General(b)) => a.merge_from(&b),
             _ => unreachable!("mismatched MorselAggAcc variants during merge"),
         }
     }
@@ -4369,7 +4761,7 @@ impl MorselAggAcc {
             }
             GroupAccInner::Direct(t) => t.into_hashmap(dedup),
             GroupAccInner::Hash(t) => t.into_hashmap(dedup),
-            GroupAccInner::General(m) => m,
+            GroupAccInner::General(t) => t.into_hashmap(dedup),
         };
         SegmentAggOutput {
             groups,
@@ -4377,51 +4769,6 @@ impl MorselAggAcc {
             cache_hits: self.cache_hits,
             cache_misses: self.cache_misses,
             jit_compiled: self.jit_compiled,
-        }
-    }
-}
-
-#[inline]
-fn eval_norm_inline(expr: &NormalizedExpr, cols: &[&ColumnData], consts: &[i64], row: usize) -> i64 {
-    match expr {
-        NormalizedExpr::Col(idx) => read_col_i64(cols[*idx], row),
-        NormalizedExpr::Const(idx) => consts[*idx],
-        NormalizedExpr::Binary { left, op, right } => {
-            let l = eval_norm_inline(left, cols, consts, row);
-            let r = eval_norm_inline(right, cols, consts, row);
-            match op {
-                crate::expr::ArithOp::Add => l.wrapping_add(r),
-                crate::expr::ArithOp::Sub => l.wrapping_sub(r),
-                crate::expr::ArithOp::Mul => l.wrapping_mul(r),
-                crate::expr::ArithOp::Div => {
-                    if r == 0 {
-                        0
-                    } else {
-                        l / r
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-fn update_partial(state: &mut PartialAggState, v: i64) {
-    match state {
-        PartialAggState::Count(c) => *c += 1,
-        PartialAggState::Sum { sum, count } => {
-            *sum = sum.wrapping_add(v);
-            *count += 1;
-        }
-        PartialAggState::Avg { sum, count } => {
-            *sum = sum.wrapping_add(i128::from(v));
-            *count += 1;
-        }
-        PartialAggState::Min(cur) => {
-            *cur = Some(cur.map_or(v, |x| x.min(v)));
-        }
-        PartialAggState::Max(cur) => {
-            *cur = Some(cur.map_or(v, |x| x.max(v)));
         }
     }
 }

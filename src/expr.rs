@@ -1,10 +1,79 @@
 use crate::bitmap::Bitmap;
 use crate::segment::{ColumnData, Segment};
-use crate::storage::{ColumnType, TableSchema};
+use crate::storage::{ColumnType, TableSchema, civil_from_days};
+use crate::zonemap::{ColumnZoneMap, SegmentZoneMap};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
+
+/// Calendar / clock field extracted by `EXTRACT(part FROM expr)` or MySQL-style aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DatePart {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+impl DatePart {
+    /// Numeric tag passed to CUDA `extract_civil_part` / `extract_ts_part` helpers.
+    pub fn cuda_code(self) -> i32 {
+        match self {
+            DatePart::Year => 0,
+            DatePart::Month => 1,
+            DatePart::Day => 2,
+            DatePart::Hour => 3,
+            DatePart::Minute => 4,
+            DatePart::Second => 5,
+        }
+    }
+}
+
+/// Internal storage unit of a temporal expression input to `EXTRACT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TemporalUnit {
+    /// Days since 1970-01-01 (`DATE`, stored as `i32`).
+    Days,
+    /// Seconds since 1970-01-01 00:00:00 UTC (`TIMESTAMP`, stored as `i64`).
+    Seconds,
+}
+
+/// Extract a calendar/clock component from a `DATE` (days) or `TIMESTAMP` (seconds) value.
+#[inline]
+pub fn extract_temporal_part(val: i64, unit: TemporalUnit, part: DatePart) -> i64 {
+    match unit {
+        TemporalUnit::Days => match part {
+            DatePart::Hour | DatePart::Minute | DatePart::Second => 0,
+            DatePart::Year | DatePart::Month | DatePart::Day => {
+                let (y, m, d) = civil_from_days(val as i32);
+                match part {
+                    DatePart::Year => i64::from(y),
+                    DatePart::Month => i64::from(m),
+                    DatePart::Day => i64::from(d),
+                    _ => unreachable!(),
+                }
+            }
+        },
+        TemporalUnit::Seconds => match part {
+            DatePart::Hour => val.rem_euclid(86_400) / 3_600,
+            DatePart::Minute => (val.rem_euclid(86_400) % 3_600) / 60,
+            DatePart::Second => val.rem_euclid(60),
+            DatePart::Year | DatePart::Month | DatePart::Day => {
+                let days = val.div_euclid(86_400) as i32;
+                let (y, m, d) = civil_from_days(days);
+                match part {
+                    DatePart::Year => i64::from(y),
+                    DatePart::Month => i64::from(m),
+                    DatePart::Day => i64::from(d),
+                    _ => unreachable!(),
+                }
+            }
+        },
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArithOp {
@@ -36,6 +105,11 @@ pub enum Expr {
         op: ArithOp,
         right: Box<Expr>,
     },
+    Extract {
+        part: DatePart,
+        unit: TemporalUnit,
+        expr: Box<Expr>,
+    },
 }
 
 impl Expr {
@@ -59,6 +133,58 @@ impl Expr {
             Expr::Binary { left, right, .. } => {
                 left.referenced_columns(out);
                 right.referenced_columns(out);
+            }
+            Expr::Extract { expr, .. } => expr.referenced_columns(out),
+        }
+    }
+
+    /// Compute conservative `(min, max)` integer bounds for this expression given a segment zone map.
+    /// Used to qualify computed `GROUP BY` keys (e.g. `YEAR(EventDate)`, `MONTH(EventDate)`, constants)
+    /// for direct-index / shared-memory perfect-hash aggregation.
+    pub fn zone_map_bounds(&self, zm: &SegmentZoneMap) -> Option<(i64, i64)> {
+        if zm.num_rows == 0 {
+            return None;
+        }
+        match self {
+            Expr::Column(name) => match zm.columns.get(name)? {
+                ColumnZoneMap::Int { min, max } => {
+                    Some((i64::try_from(*min).ok()?, i64::try_from(*max).ok()?))
+                }
+                ColumnZoneMap::SignedInt { min, max } => Some((*min, *max)),
+                ColumnZoneMap::Bool { has_false, has_true } => {
+                    let lo = if *has_false { 0 } else { 1 };
+                    let hi = if *has_true { 1 } else { 0 };
+                    Some((lo, hi))
+                }
+            },
+            Expr::Literal(v) => Some((*v, *v)),
+            Expr::Param(_) => None,
+            Expr::Extract { part, unit, expr } => match part {
+                DatePart::Year => {
+                    let (lo, hi) = expr.zone_map_bounds(zm)?;
+                    let y_lo = extract_temporal_part(lo, *unit, DatePart::Year);
+                    let y_hi = extract_temporal_part(hi, *unit, DatePart::Year);
+                    Some((y_lo.min(y_hi), y_lo.max(y_hi)))
+                }
+                DatePart::Month => Some((1, 12)),
+                DatePart::Day => Some((1, 31)),
+                DatePart::Hour => match unit {
+                    TemporalUnit::Days => Some((0, 0)),
+                    TemporalUnit::Seconds => Some((0, 23)),
+                },
+                DatePart::Minute | DatePart::Second => match unit {
+                    TemporalUnit::Days => Some((0, 0)),
+                    TemporalUnit::Seconds => Some((0, 59)),
+                },
+            },
+            Expr::Binary { left, op, right } => {
+                let (l_lo, l_hi) = left.zone_map_bounds(zm)?;
+                let (r_lo, r_hi) = right.zone_map_bounds(zm)?;
+                match op {
+                    ArithOp::Add => Some((l_lo.checked_add(r_lo)?, l_hi.checked_add(r_hi)?)),
+                    ArithOp::Sub => Some((l_lo.checked_sub(r_hi)?, l_hi.checked_sub(r_lo)?)),
+                    ArithOp::Mul | ArithOp::Div => None,
+                }
             }
         }
     }
@@ -176,6 +302,13 @@ impl Expr {
                     schema, params, col_names, col_types, col_index, consts,
                 )?),
             }),
+            Expr::Extract { part, unit, expr } => Ok(NormalizedExpr::Extract {
+                part: *part,
+                unit: *unit,
+                expr: Box::new(expr.normalize(
+                    schema, params, col_names, col_types, col_index, consts,
+                )?),
+            }),
         }
     }
 
@@ -223,7 +356,84 @@ impl Expr {
                     schema, col_names, col_types, col_index, consts,
                 )?),
             }),
+            Expr::Extract { part, unit, expr } => Ok(NormalizedExpr::Extract {
+                part: *part,
+                unit: *unit,
+                expr: Box::new(expr.normalize_with_dummy_params(
+                    schema, col_names, col_types, col_index, consts,
+                )?),
+            }),
         }
+    }
+}
+
+/// Unbound `GROUP BY` key expression (column, arithmetic expression, constant, or `EXTRACT`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GroupKeyExpr {
+    pub expr: Expr,
+}
+
+impl GroupKeyExpr {
+    pub fn column(name: impl Into<String>) -> Self {
+        Self {
+            expr: Expr::Column(name.into()),
+        }
+    }
+
+    pub fn new(expr: Expr) -> Self {
+        Self { expr }
+    }
+
+    pub fn as_simple_column(&self) -> Option<&str> {
+        self.expr.as_simple_column()
+    }
+
+    pub fn referenced_columns(&self, out: &mut Vec<String>) {
+        self.expr.referenced_columns(out);
+    }
+
+    pub fn bind(&self, schema: &TableSchema, params: &[i64]) -> Result<BoundGroupKey, String> {
+        let mut col_names = Vec::new();
+        let mut col_types = Vec::new();
+        let mut col_index = HashMap::new();
+        let mut consts = Vec::new();
+
+        let body = self.expr.normalize(
+            schema,
+            params,
+            &mut col_names,
+            &mut col_types,
+            &mut col_index,
+            &mut consts,
+        )?;
+
+        Ok(BoundGroupKey {
+            expr: self.expr.clone(),
+            body,
+            col_names,
+            col_types,
+            consts,
+        })
+    }
+}
+
+/// Schema-bound `GROUP BY` key ready for CPU or CUDA evaluation.
+#[derive(Debug, Clone)]
+pub struct BoundGroupKey {
+    pub expr: Expr,
+    pub body: NormalizedExpr,
+    pub col_names: Vec<String>,
+    pub col_types: Vec<ColumnType>,
+    pub consts: Vec<i64>,
+}
+
+impl BoundGroupKey {
+    pub fn as_simple_column(&self) -> Option<&str> {
+        self.expr.as_simple_column()
+    }
+
+    pub fn zone_map_bounds(&self, zm: &SegmentZoneMap) -> Option<(i64, i64)> {
+        self.expr.zone_map_bounds(zm)
     }
 }
 
@@ -244,6 +454,11 @@ pub enum NormalizedExpr {
         left: Box<NormalizedExpr>,
         op: ArithOp,
         right: Box<NormalizedExpr>,
+    },
+    Extract {
+        part: DatePart,
+        unit: TemporalUnit,
+        expr: Box<NormalizedExpr>,
     },
 }
 
@@ -404,6 +619,10 @@ pub(crate) fn eval_norm_row(
                 }
             }
         }
+        NormalizedExpr::Extract { part, unit, expr } => {
+            let v = eval_norm_row(expr, cols, consts, row);
+            extract_temporal_part(v, *unit, *part)
+        }
     }
 }
 
@@ -507,6 +726,12 @@ pub(crate) fn eval_norm_batch_contig(
                 }
             }
         }
+        NormalizedExpr::Extract { part, unit, expr } => {
+            eval_norm_batch_contig(expr, cols, consts, base, out);
+            for slot in out.iter_mut() {
+                *slot = extract_temporal_part(*slot, *unit, *part);
+            }
+        }
     }
 }
 
@@ -605,6 +830,12 @@ pub(crate) fn eval_norm_batch_sel(
                         out[i] = if r == 0 { 0 } else { out[i] / r };
                     }
                 }
+            }
+        }
+        NormalizedExpr::Extract { part, unit, expr } => {
+            eval_norm_batch_sel(expr, cols, consts, sel, out);
+            for slot in &mut out[..len] {
+                *slot = extract_temporal_part(*slot, *unit, *part);
             }
         }
     }

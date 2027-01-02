@@ -1599,4 +1599,267 @@ mod tests {
         let _ = fs::remove_file(&csv_path);
         let _ = fs::remove_dir_all(&data_dir);
     }
+
+    #[test]
+    fn clickbench_phase2_hash_group_by_key_exprs_and_extract_end_to_end() {
+        let data_dir =
+            std::env::temp_dir().join(format!("immutabledb_cb_phase2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let csv_path = data_dir.join("hits_p2.csv");
+        {
+            let mut f = fs::File::create(&csv_path).unwrap();
+            writeln!(
+                f,
+                "WatchID,UserID,ClientIP,AdvEngineID,ResolutionWidth,IsRefresh,EventDate,EventTime"
+            )
+            .unwrap();
+            // 6 rows split across 3 segments (2 rows/seg), spanning 2013 & 2014 and high-cardinality IDs.
+            writeln!(f, "10000000001,9000000000001,1000000,0,1920,0,2013-07-01,2013-07-01 08:15:30").unwrap();
+            writeln!(f, "10000000002,9000000000001,1000000,2,1280,1,2013-07-15,2013-07-15 08:45:10").unwrap();
+            writeln!(f, "10000000003,9000000000002,2000000,0,1440,0,2013-08-05,2013-08-05 14:30:05").unwrap();
+            writeln!(f, "10000000004,9000000000003,1000000,2,1600,0,2014-01-10,2014-01-10 23:59:59").unwrap();
+            writeln!(f, "10000000005,9000000000001,3000000,5,1920,1,2014-01-20,2014-01-20 00:00:00").unwrap();
+            writeln!(f, "10000000006,9000000000002,2000000,0,1280,0,2014-06-30,2014-06-30 14:10:00").unwrap();
+        }
+
+        let cfg = EngineConfig {
+            target_segment_rows: 2,
+            enable_cuda: false,
+            ..EngineConfig::default()
+        };
+        let mut cat = Catalog::open(data_dir.clone(), cfg).unwrap();
+        cat.execute_sql(
+            "CREATE TABLE hits ( \
+                WatchID BIGINT PRIMARY KEY, \
+                UserID BIGINT, \
+                ClientIP INT, \
+                AdvEngineID SMALLINT, \
+                ResolutionWidth SMALLINT, \
+                IsRefresh SMALLINT, \
+                EventDate DATE, \
+                EventTime TIMESTAMP \
+            )",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        cat.execute_sql(
+            &format!(
+                "COPY hits FROM '{}' (FORMAT CSV, HEADER true)",
+                csv_path.display()
+            ),
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        cat.execute_sql("OPTIMIZE hits", Strategy::BsiWithCache)
+            .unwrap();
+
+        for strat in Strategy::ALL {
+            // 1. Q15-style high-cardinality 1-key hash GROUP BY (UserID BIGINT)
+            let CatalogResponse::Query(q15) = cat
+                .execute_sql(
+                    "SELECT UserID, COUNT(*) FROM hits GROUP BY UserID ORDER BY COUNT(*) DESC, UserID ASC",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q15.rows,
+                vec![
+                    vec![AggValue::Int(9_000_000_000_001), AggValue::Int(3)],
+                    vec![AggValue::Int(9_000_000_000_002), AggValue::Int(2)],
+                    vec![AggValue::Int(9_000_000_000_003), AggValue::Int(1)],
+                ],
+                "Q15 failed for {strat}"
+            );
+
+            // 2. Q35-style 4-key computed arithmetic GROUP BY (FlatKeyGroupTable)
+            let CatalogResponse::Query(q35) = cat
+                .execute_sql(
+                    "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c \
+                     FROM hits \
+                     GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 \
+                     ORDER BY c DESC, ClientIP - 1 ASC",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q35.rows,
+                vec![
+                    vec![
+                        AggValue::Int(1_000_000),
+                        AggValue::Int(999_999),
+                        AggValue::Int(999_998),
+                        AggValue::Int(999_997),
+                        AggValue::Int(3),
+                    ],
+                    vec![
+                        AggValue::Int(2_000_000),
+                        AggValue::Int(1_999_999),
+                        AggValue::Int(1_999_998),
+                        AggValue::Int(1_999_997),
+                        AggValue::Int(2),
+                    ],
+                    vec![
+                        AggValue::Int(3_000_000),
+                        AggValue::Int(2_999_999),
+                        AggValue::Int(2_999_998),
+                        AggValue::Int(2_999_997),
+                        AggValue::Int(1),
+                    ],
+                ],
+                "Q35 failed for {strat}"
+            );
+
+            // 3. Constant literal in GROUP BY (`SELECT 1, AdvEngineID, COUNT(*) ... GROUP BY 1, AdvEngineID`)
+            let CatalogResponse::Query(q_const) = cat
+                .execute_sql(
+                    "SELECT 1, AdvEngineID, COUNT(*) FROM hits GROUP BY 1, AdvEngineID ORDER BY AdvEngineID ASC",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q_const.rows,
+                vec![
+                    vec![AggValue::Int(1), AggValue::Int(0), AggValue::Int(3)],
+                    vec![AggValue::Int(1), AggValue::Int(2), AggValue::Int(2)],
+                    vec![AggValue::Int(1), AggValue::Int(5), AggValue::Int(1)],
+                ],
+                "const GROUP BY failed for {strat}"
+            );
+
+            // 4. EXTRACT(YEAR/MONTH FROM EventDate) + WHERE YEAR(EventDate) = 2013 pushdown + GROUP BY alias
+            let CatalogResponse::Query(q_ext_date) = cat
+                .execute_sql(
+                    "SELECT EXTRACT(YEAR FROM EventDate) AS y, MONTH(EventDate) AS m, COUNT(*) AS c \
+                     FROM hits \
+                     WHERE YEAR(EventDate) = 2013 \
+                     GROUP BY y, m \
+                     ORDER BY y ASC, m ASC",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q_ext_date.rows,
+                vec![
+                    vec![AggValue::Int(2013), AggValue::Int(7), AggValue::Int(2)],
+                    vec![AggValue::Int(2013), AggValue::Int(8), AggValue::Int(1)],
+                ],
+                "EXTRACT DATE + YEAR pushdown failed for {strat}"
+            );
+
+            // 5. EXTRACT(HOUR FROM EventTime) + WHERE EXTRACT(YEAR FROM EventTime) >= 2014 pushdown
+            let CatalogResponse::Query(q_ext_ts) = cat
+                .execute_sql(
+                    "SELECT HOUR(EventTime) AS h, COUNT(*) AS c \
+                     FROM hits \
+                     WHERE EXTRACT(YEAR FROM EventTime) >= 2014 \
+                     GROUP BY HOUR(EventTime) \
+                     ORDER BY h ASC",
+                    strat,
+                )
+                .unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(
+                q_ext_ts.rows,
+                vec![
+                    vec![AggValue::Int(0), AggValue::Int(1)],
+                    vec![AggValue::Int(14), AggValue::Int(1)],
+                    vec![AggValue::Int(23), AggValue::Int(1)],
+                ],
+                "EXTRACT TIMESTAMP failed for {strat}"
+            );
+        }
+
+        let _ = fs::remove_file(&csv_path);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn high_cardinality_hash_group_by_survives_mid_batch_rehash() {
+        let data_dir =
+            std::env::temp_dir().join(format!("immutabledb_hash_rehash_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let n = 2_000i64;
+        let csv_path = data_dir.join("unique_rows.csv");
+        {
+            let mut f = fs::File::create(&csv_path).unwrap();
+            writeln!(f, "id,k1,k2").unwrap();
+            for i in 0..n {
+                writeln!(f, "{},{},{}", i + 1, 100_000 + i, 200_000 + i).unwrap();
+            }
+        }
+
+        let cfg = EngineConfig {
+            target_segment_rows: 1_000,
+            enable_cuda: false,
+            ..EngineConfig::default()
+        };
+        let mut cat = Catalog::open(data_dir.clone(), cfg).unwrap();
+        cat.execute_sql(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, k1 BIGINT, k2 INT)",
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        cat.execute_sql(
+            &format!(
+                "COPY t FROM '{}' (FORMAT CSV, HEADER true)",
+                csv_path.display()
+            ),
+            Strategy::BsiWithCache,
+        )
+        .unwrap();
+        cat.execute_sql("OPTIMIZE t", Strategy::BsiWithCache)
+            .unwrap();
+
+        // 1-key FastGroupTable (crosses multiple grow() thresholds mid-batch)
+        let CatalogResponse::Query(q1) = cat
+            .execute_sql(
+                "SELECT k1, COUNT(*) AS c FROM t GROUP BY k1 ORDER BY c DESC LIMIT 5",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(q1.rows.len(), 5);
+        for row in &q1.rows {
+            assert_eq!(row[1], AggValue::Int(1), "unique k1 must have count 1");
+        }
+
+        // 4-key FlatKeyGroupTable (crosses multiple grow() thresholds mid-batch)
+        let CatalogResponse::Query(q4) = cat
+            .execute_sql(
+                "SELECT k2, k2 - 1, k2 - 2, k2 - 3, COUNT(*) AS c \
+                 FROM t GROUP BY k2, k2 - 1, k2 - 2, k2 - 3 ORDER BY c DESC LIMIT 5",
+                Strategy::BsiWithCache,
+            )
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(q4.rows.len(), 5);
+        for row in &q4.rows {
+            assert_eq!(row[4], AggValue::Int(1), "unique 4-key tuple must have count 1");
+        }
+
+        let _ = fs::remove_file(&csv_path);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
 }

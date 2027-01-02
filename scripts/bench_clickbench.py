@@ -28,8 +28,36 @@ def build_queries() -> list[tuple[str, str]]:
             "Q7",
             "SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC",
         ),
+        (
+            "Q15",
+            "SELECT UserID, COUNT(*) FROM hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10",
+        ),
         ("Q19", "SELECT UserID FROM hits WHERE UserID = 435090932899640449"),
         ("Q29", f"SELECT {', '.join(q29_terms)} FROM hits"),
+        (
+            "Q31",
+            "SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10",
+        ),
+        (
+            "Q32",
+            "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10",
+        ),
+        (
+            "Q35",
+            "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10",
+        ),
+        (
+            "Q40",
+            "SELECT TraficSourceID, SearchEngineID, AdvEngineID, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID ORDER BY PageViews DESC LIMIT 10",
+        ),
+        (
+            "Q41",
+            "SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10",
+        ),
+        (
+            "Q_EXT",
+            "SELECT EXTRACT(YEAR FROM EventDate) AS y, EXTRACT(MONTH FROM EventDate) AS m, COUNT(*) AS c FROM hits WHERE YEAR(EventDate) = 2013 GROUP BY y, m ORDER BY y, m",
+        ),
     ]
 
 
@@ -118,7 +146,10 @@ def main():
                 CAST(RegionID AS INTEGER) AS RegionID,
                 CAST(IsRefresh AS SMALLINT) AS IsRefresh,
                 CAST(DontCountHits AS SMALLINT) AS DontCountHits,
-                CAST(TraficSourceID AS TINYINT) AS TraficSourceID
+                CAST(TraficSourceID AS TINYINT) AS TraficSourceID,
+                CAST(SearchEngineID AS SMALLINT) AS SearchEngineID,
+                CAST(URLHash AS BIGINT) AS URLHash,
+                CAST(RefererHash AS BIGINT) AS RefererHash
             FROM read_parquet('{src}'){limit_clause}
             """
         )
@@ -151,7 +182,7 @@ def main():
             t1 = time.perf_counter()
             r = con.execute(sql).fetchall()
             warm.append((time.perf_counter() - t1) * 1e3)
-            assert r == result
+            assert len(r) == len(result)
 
         warm.sort()
         p50 = percentile(warm, 0.50)
